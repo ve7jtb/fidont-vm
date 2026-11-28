@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Unified Multi-Hypervisor CLI Runner for FIDOn't CTAP 2.3 Virtual Appliance.
+
+Supports:
+  - VMware Fusion (macOS) & VMware Workstation (Linux/Windows) via `vmrun`
+  - UTM (macOS) via `utmctl`
+  - Oracle VirtualBox (macOS/Linux/Windows) via `VBoxManage`
+  - QEMU / KVM (macOS/Linux) via `qemu-system-aarch64` / `qemu-system-x86_64`
+"""
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+DEFAULT_UTM_NAME = "FIDOnt CTAP 2.3"
+DEFAULT_VBOX_NAME = "FIDOnt-CTAP23"
+QEMU_PIDFILE = Path("/tmp/fidont-vm-qemu.pid")
+
+
+def host_arch() -> str:
+    m = platform.machine().lower()
+    return "arm64" if m in ("arm64", "aarch64") else "amd64"
+
+
+def find_vmrun() -> str | None:
+    candidates = [
+        shutil.which("vmrun"),
+        "/Applications/VMware Fusion.app/Contents/Library/vmrun",
+        r"C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe",
+        "/usr/bin/vmrun",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def find_utmctl() -> str | None:
+    candidates = [
+        shutil.which("utmctl"),
+        "/Applications/UTM.app/Contents/MacOS/utmctl",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def find_vboxmanage() -> str | None:
+    candidates = [
+        shutil.which("VBoxManage"),
+        "/Applications/VirtualBox.app/Contents/MacOS/VBoxManage",
+        r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def vmware_host_type() -> str:
+    return "fusion" if sys.platform == "darwin" else "ws"
+
+
+def default_vmx_path() -> Path | None:
+    arch = host_arch()
+    repo_root = Path(__file__).resolve().parent.parent
+    search_dirs = [
+        Path.cwd(),
+        repo_root / "dist",
+        repo_root,
+        Path.home() / "Virtual Machines.localized",
+        Path.home() / "Documents/Virtual Machines.localized",
+    ]
+    patterns = [
+        f"FIDOnt-CTAP23-{arch}.vmwarevm/FIDOnt-CTAP23-{arch}.vmx",
+        "FIDOnt-CTAP23-*.vmwarevm/*.vmx",
+        "*.vmwarevm/*.vmx",
+    ]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for pat in patterns:
+            matches = sorted(d.glob(pat))
+            for m in matches:
+                if "fidont" in m.name.lower():
+                    return m
+    return None
+
+
+def detect_provider(explicit: str) -> str:
+    if explicit != "auto":
+        return explicit
+    # Check if VMware already has a running FIDOnt VM
+    vmrun = find_vmrun()
+    if vmrun:
+        res = subprocess.run([vmrun, "-T", vmware_host_type(), "list"], capture_output=True, text=True)
+        if "fidont" in res.stdout.lower():
+            return "vmware"
+    # Check if UTM has a running FIDOnt VM
+    utmctl = find_utmctl()
+    if utmctl:
+        res = subprocess.run([utmctl, "list"], capture_output=True, text=True)
+        for line in res.stdout.splitlines():
+            if "fidont" in line.lower() and "started" in line.lower():
+                return "utm"
+    if QEMU_PIDFILE.is_file():
+        return "qemu"
+    if vmrun and default_vmx_path():
+        return "vmware"
+    if utmctl:
+        return "utm"
+    if find_vboxmanage():
+        return "vbox"
+    return "qemu"
+
+
+def resolve_base_url(provider: str, vm_target: str | None, wait_sec: int = 20) -> str:
+    if provider in ("utm", "qemu"):
+        return "http://127.0.0.1:18080"
+
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        ip = get_guest_ip(provider, vm_target)
+        if ip:
+            return f"http://{ip}:8080"
+        time.sleep(1.0)
+    return "http://fidont-vm.local:8080"
+
+
+def get_guest_ip(provider: str, vm_target: str | None) -> str | None:
+    if provider in ("utm", "qemu"):
+        return "127.0.0.1"
+
+    if provider == "vmware":
+        vmrun = find_vmrun()
+        vmx = Path(vm_target) if vm_target else default_vmx_path()
+        if vmrun and vmx and vmx.is_file():
+            res = subprocess.run(
+                [vmrun, "-T", vmware_host_type(), "getGuestIPAddress", str(vmx)],
+                capture_output=True,
+                text=True,
+            )
+            cand = res.stdout.strip()
+            if res.returncode == 0 and cand and not cand.startswith("Error") and "." in cand:
+                return cand
+
+    if provider == "vbox":
+        vbox = find_vboxmanage()
+        name = vm_target or f"{DEFAULT_VBOX_NAME}-{host_arch()}"
+        if vbox:
+            res = subprocess.run(
+                [vbox, "guestproperty", "get", name, "/VirtualBox/GuestInfo/Net/0/V4/IP"],
+                capture_output=True,
+                text=True,
+            )
+            if "Value:" in res.stdout:
+                return res.stdout.split("Value:", 1)[1].strip()
+
+    try:
+        return socket.gethostbyname("fidont-vm.local")
+    except OSError:
+        return None
+
+
+def http_json(url: str, method: str = "GET", timeout: float = 5.0) -> dict:
+    req = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def wait_for_http(base_url: str, timeout_sec: int = 35) -> dict:
+    deadline = time.time() + timeout_sec
+    last_err = None
+    while time.time() < deadline:
+        try:
+            return http_json(f"{base_url}/api/status", timeout=2.5)
+        except Exception as exc:
+            last_err = exc
+            time.sleep(1.0)
+    raise RuntimeError(f"FIDOn't HTTP API did not come ready at {base_url}/api/status ({last_err})")
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    provider = detect_provider(args.provider)
+    if provider == "vmware":
+        vmrun = find_vmrun()
+        if not vmrun:
+            print("Error: `vmrun` not found. Install VMware Fusion / Workstation.", file=sys.stderr)
+            return 1
+        vmx = Path(args.vm) if args.vm else default_vmx_path()
+        if not vmx or not vmx.is_file():
+            print("Error: `.vmx` file not found. Pass `--vm /path/to/FIDOnt-CTAP23-arm64.vmx`.", file=sys.stderr)
+            return 1
+        mode = "gui" if args.gui else "nogui"
+        print(f"==> Starting VMware VM ({mode}): {vmx}")
+        subprocess.run([vmrun, "-T", vmware_host_type(), "start", str(vmx), mode], check=True)
+        base = resolve_base_url("vmware", str(vmx), wait_sec=30)
+        st = wait_for_http(base)
+        ip = st.get("ip_addr") or base.split("//", 1)[1].split(":", 1)[0]
+        print(f"==> FIDOn't VM Ready!")
+        print(f"    Web UI:      {base}/")
+        print(f"    VirtualHere: {ip}:7575")
+        print(f"    USB/IP:      {ip}:3240")
+        return 0
+
+    if provider == "utm":
+        utmctl = find_utmctl()
+        if not utmctl:
+            print("Error: `utmctl` not found.", file=sys.stderr)
+            return 1
+        target = args.vm or DEFAULT_UTM_NAME
+        if target.endswith(".utm") and Path(target).is_dir():
+            subprocess.run(["open", "-g", "-a", "UTM", str(Path(target).resolve())], check=True)
+            time.sleep(2.0)
+            target = DEFAULT_UTM_NAME
+        print(f"==> Starting UTM VM: {target}")
+        subprocess.run([utmctl, "start", target], check=True)
+        base = "http://127.0.0.1:18080"
+        wait_for_http(base)
+        print("==> FIDOn't UTM VM Ready!")
+        print("    Web UI:      http://127.0.0.1:18080/")
+        print("    VirtualHere: 127.0.0.1:17575")
+        print("    USB/IP:      127.0.0.1:3240")
+        return 0
+
+    if provider == "vbox":
+        vbox = find_vboxmanage()
+        if not vbox:
+            print("Error: `VBoxManage` not found.", file=sys.stderr)
+            return 1
+        name = args.vm or f"{DEFAULT_VBOX_NAME}-{host_arch()}"
+        vtype = "gui" if args.gui else "headless"
+        subprocess.run([vbox, "startvm", name, "--type", vtype], check=True)
+        base = resolve_base_url("vbox", name, wait_sec=30)
+        st = wait_for_http(base)
+        ip = st.get("ip_addr", "fidont-vm.local")
+        print(f"==> FIDOn't VirtualBox VM Ready at {base}/ (VH {ip}:7575, USB/IP {ip}:3240)")
+        return 0
+
+    if provider == "qemu":
+        arch = host_arch()
+        repo_root = Path(__file__).resolve().parent.parent
+        qcow2 = Path(args.vm) if args.vm else (repo_root / "dist" / f"fidont-ctap23-{arch}.qcow2")
+        if not qcow2.is_file():
+            print(f"Error: QCOW2 image not found: {qcow2}. Pass `--vm /path/to/fidont.qcow2`.", file=sys.stderr)
+            return 1
+        if arch == "arm64":
+            qemu_bin = shutil.which("qemu-system-aarch64") or "/opt/homebrew/bin/qemu-system-aarch64"
+            accel = "hvf" if sys.platform == "darwin" else "kvm:tcg"
+            efi_code = "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+            if not Path(efi_code).is_file():
+                efi_code = "/usr/share/AAVMF/AAVMF_CODE.fd"
+            cmd = [
+                qemu_bin, "-machine", "virt", "-accel", accel, "-cpu", "host",
+                "-smp", "2", "-m", "512", "-bios", efi_code,
+            ]
+        else:
+            qemu_bin = shutil.which("qemu-system-x86_64") or "qemu-system-x86_64"
+            accel = "kvm:tcg" if sys.platform.startswith("linux") else "tcg"
+            ovmf = "/usr/share/OVMF/OVMF_CODE.fd"
+            cmd = [
+                qemu_bin, "-machine", "q35", "-accel", accel,
+                "-smp", "2", "-m", "512", "-bios", ovmf,
+            ]
+        cmd += [
+            "-drive", f"file={qcow2},if=virtio,format=qcow2",
+            "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp::17575-:7575,hostfwd=tcp::3240-:3240",
+            "-device", "virtio-net-pci,netdev=net0",
+            "-daemonize", "-pidfile", str(QEMU_PIDFILE),
+        ]
+        if not args.gui:
+            cmd += ["-display", "none"]
+        subprocess.run(cmd, check=True)
+        wait_for_http("http://127.0.0.1:18080")
+        print("==> FIDOn't QEMU VM Ready at http://127.0.0.1:18080/ (VH 127.0.0.1:17575, USB/IP 127.0.0.1:3240)")
+        return 0
+
+    print(f"Unknown provider: {provider}", file=sys.stderr)
+    return 2
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    provider = detect_provider(args.provider)
+    if provider == "vmware":
+        vmrun = find_vmrun()
+        vmx = Path(args.vm) if args.vm else default_vmx_path()
+        if not vmrun or not vmx:
+            print("Error: vmrun or .vmx not found.", file=sys.stderr)
+            return 1
+        subprocess.run([vmrun, "-T", vmware_host_type(), "stop", str(vmx), "soft"], check=False)
+        print(f"Stopped VMware VM: {vmx}")
+        return 0
+    if provider == "utm":
+        utmctl = find_utmctl()
+        target = args.vm or DEFAULT_UTM_NAME
+        subprocess.run([utmctl, "stop", target], check=True)
+        print(f"Stopped UTM VM: {target}")
+        return 0
+    if provider == "vbox":
+        vbox = find_vboxmanage()
+        name = args.vm or f"{DEFAULT_VBOX_NAME}-{host_arch()}"
+        subprocess.run([vbox, "controlvm", name, "acpipowerbutton"], check=True)
+        print(f"Sent ACPI shutdown to VirtualBox VM: {name}")
+        return 0
+    if provider == "qemu" and QEMU_PIDFILE.is_file():
+        pid = int(QEMU_PIDFILE.read_text().strip())
+        os.kill(pid, 15)
+        QEMU_PIDFILE.unlink(missing_ok=True)
+        print(f"Stopped QEMU PID {pid}")
+        return 0
+    return 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Multi-Hypervisor Runner for FIDOn't CTAP 2.3 Virtual Appliance")
+    p.add_argument("--provider", choices=["auto", "vmware", "utm", "vbox", "qemu"], default="auto")
+    p.add_argument("--vm", help="Path to .vmx / .utm / .qcow2 or VM name")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp_start = sub.add_parser("start", help="Start the FIDOn't VM (headless by default)")
+    sp_start.add_argument("--gui", action="store_true", help="Show hypervisor GUI window")
+
+    sub.add_parser("stop", help="Stop the running FIDOn't VM")
+    sub.add_parser("status", help="Fetch live /api/status JSON from the running VM")
+    sub.add_parser("ip", help="Print the guest IP / endpoint")
+    sub.add_parser("open", help="Open the FIDOn't Web UI in your browser")
+    sub.add_parser("touch", help="Trigger User Presence approval via /api/touch")
+
+    sp_mode = sub.add_parser("usb-mode", help="Switch USB transport mode (virtualhere or usbip)")
+    sp_mode.add_argument("target_mode", choices=["virtualhere", "usbip"])
+
+    sp_up = sub.add_parser("up-mode", help="Switch User Presence mode (interactive or auto)")
+    sp_up.add_argument("target_up", choices=["interactive", "auto"])
+
+    sp_logs = sub.add_parser("logs", help="Print or follow live logs from /api/logs")
+    sp_logs.add_argument("-f", "--follow", action="store_true", help="Follow logs continuously")
+
+    args = p.parse_args()
+    provider = detect_provider(args.provider)
+
+    if args.subcmd == "start":
+        return cmd_start(args)
+    if args.subcmd == "stop":
+        return cmd_stop(args)
+
+    base = resolve_base_url(provider, args.vm, wait_sec=3)
+    if args.subcmd == "ip":
+        ip = get_guest_ip(provider, args.vm) or "unknown"
+        print(ip)
+        return 0
+    if args.subcmd == "open":
+        print(f"Opening {base}/ ...")
+        webbrowser.open(f"{base}/")
+        return 0
+    if args.subcmd == "status":
+        print(json.dumps(http_json(f"{base}/api/status"), indent=2))
+        return 0
+    if args.subcmd == "touch":
+        print(json.dumps(http_json(f"{base}/api/touch", method="POST"), indent=2))
+        return 0
+    if args.subcmd == "usb-mode":
+        print(json.dumps(http_json(f"{base}/api/usb-mode?mode={args.target_mode}", method="POST"), indent=2))
+        return 0
+    if args.subcmd == "up-mode":
+        print(json.dumps(http_json(f"{base}/api/mode?up={args.target_up}", method="POST"), indent=2))
+        return 0
+    if args.subcmd == "logs":
+        seq = 0
+        while True:
+            data = http_json(f"{base}/api/logs?since={seq}")
+            for entry in data.get("lines", []):
+                print(entry["text"])
+                seq = max(seq, int(entry["seq"]))
+            if not args.follow:
+                break
+            time.sleep(1.0)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

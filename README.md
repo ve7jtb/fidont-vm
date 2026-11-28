@@ -1,0 +1,218 @@
+# FIDOn't CTAP 2.3 — Multi-Hypervisor Virtual Authenticator (`arm64` & `amd64`)
+
+A compact (~120 MB), ready-to-run Debian Trixie `minbase` virtual machine appliance (`arm64` and `x86_64`) that runs **FIDOn't** (OpenSK CTAP 2.3 standalone authenticator) with a built-in Web Dashboard (`:8080`) and live transport switching between **VirtualHere (`:7575`)** and **Direct USB/IP (`:3240`)**.
+
+Pre-built packages are provided for **VMware Fusion & Workstation**, **UTM**, **Oracle VirtualBox**, **QEMU / KVM**, and **Raspberry Pi 5 / Pi 3B+**.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph Host["Host Machine (macOS / Windows / Linux)"]
+        Browser["Browser / Scripts\nhttp://<vm-endpoint>:8080"]
+        VHClient["VirtualHere Client\n<vm-endpoint>:7575"]
+        USBIPClient["Linux / Windows usbip\n<vm-endpoint>:3240"]
+    end
+
+    subgraph VM["FIDOn't Virtual Appliance (512 MB RAM, 2 vCPU)"]
+        FIDONT["fidont-pi\nOpenSK CTAP 2.3 + HTTP UI"]
+        HIDG["/dev/hidg0\nconfigfs FIDO2 HID (18d1:0239)"]
+        UDC_VH["dummy_hcd / usbip-vudc\nVirtualHere Mode"]
+        UDC_IP["usbip-vudc + usbipd\nDirect USB/IP Mode"]
+
+        FIDONT <--> HIDG
+        HIDG <--> UDC_VH
+        HIDG <--> UDC_IP
+    end
+
+    Browser <-->|"REST API & Touch / Debug"| FIDONT
+    VHClient <-->|"TCP :7575 (or :17575)"| UDC_VH
+    USBIPClient <-->|"TCP :3240"| UDC_IP
+```
+
+---
+
+## Supported CTAP 2.3 Capabilities
+
+- **Post-Quantum, Composite & Classical Algorithms (18 total)**:
+  - Post-Quantum: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `FN-DSA` (Falcon)
+  - PQ/Traditional Composites (ML-DSA + ECDSA/EdDSA)
+  - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
+- **CTAP 2.3 Extensions & Features**:
+  - Merkle Tree Certificates (`MTC`), `previewSign`, Enterprise Attestation, `credProtect`, `hmac-secret`, `largeBlobs`, `minPinLength`, Client PIN, and up to `150` discoverable resident credentials.
+- **Pre-Provisioned Out of the Box**:
+  - Ships with test batch & enterprise attestation certificates loaded in `/var/lib/fidont/store.bin` (`pin_set: false`), or re-provision anytime with OpenSK's `tools/configure.py` (`0x40` vendor command).
+
+---
+
+## Downloadable Release Packages
+
+Pick the archive matching your host CPU (`arm64` for Apple Silicon / ARM64 hosts; `amd64` for Intel/AMD x86_64 hosts):
+
+| Hypervisor | Apple Silicon / ARM64 | Intel / AMD (`x86_64`) | Notes |
+| :--- | :--- | :--- | :--- |
+| **VMware Fusion / Workstation** | `FIDOnt-CTAP23-arm64.vmwarevm.zip` | `FIDOnt-CTAP23-amd64.vmwarevm.zip` | Unzip & run via GUI or `vmrun ... nogui` (`open-vm-tools` included) |
+| **UTM (macOS)** | `FIDOnt-CTAP23-arm64.utm.zip` | `FIDOnt-CTAP23-amd64.utm.zip` | Double-click `.utm`; auto-forwards `18080`, `17575`, `3240` on `127.0.0.1` |
+| **OVA (VMware / VirtualBox / Proxmox)** | `FIDOnt-CTAP23-arm64.ova` | `FIDOnt-CTAP23-amd64.ova` | Standard OVF appliance (`512 MB` RAM, UEFI) |
+| **QEMU / KVM / libvirt** | `FIDOnt-CTAP23-arm64.qcow2.xz` | `FIDOnt-CTAP23-amd64.qcow2.xz` | Raw compressed VirtIO/NVMe UEFI disk (`qemu-guest-agent` included) |
+
+### Default Credentials
+- **Console Login**: username `root`, password `fidont`
+- **mDNS Hostname**: `fidont-vm.local`
+- **Web Dashboard**: `http://<guest-ip>:8080/` *(or `http://127.0.0.1:18080/` in UTM / QEMU user-net)* — no password required
+
+---
+
+## Quick Start with `bin/fidont-vm` (Unified Runner CLI)
+
+The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`utmctl`)**, **VirtualBox (`VBoxManage`)**, and **QEMU** from a single CLI:
+
+```bash
+# Start headless (auto-detects VMware, UTM, VirtualBox, or QEMU):
+./bin/fidont-vm start
+
+# Or target VMware Fusion/Workstation explicitly:
+./bin/fidont-vm --provider vmware --vm ./FIDOnt-CTAP23-arm64.vmwarevm/FIDOnt-CTAP23-arm64.vmx start
+
+# Inspect live authenticator & USB transport status:
+./bin/fidont-vm status
+
+# Open the Web UI in your default browser:
+./bin/fidont-vm open
+
+# Switch between VirtualHere (:7575) and Direct USB/IP (:3240):
+./bin/fidont-vm usb-mode usbip
+./bin/fidont-vm usb-mode virtualhere
+
+# Toggle User Presence mode (interactive button/web vs auto-approve for CI/conformance):
+./bin/fidont-vm up-mode auto
+./bin/fidont-vm up-mode interactive
+
+# Trigger a virtual touch or stream live CTAP logs:
+./bin/fidont-vm touch
+./bin/fidont-vm logs --follow
+
+# Graceful shutdown:
+./bin/fidont-vm stop
+```
+
+---
+
+## Hypervisor-Specific Setup
+
+### 1. VMware Fusion (macOS) & VMware Workstation (Windows / Linux)
+1. Extract `FIDOnt-CTAP23-arm64.vmwarevm.zip` (Apple Silicon) or `FIDOnt-CTAP23-amd64.vmwarevm.zip` (`x86_64`).
+2. Start headless with `vmrun` (or open in the VMware GUI):
+   ```bash
+   # macOS (VMware Fusion):
+   "/Applications/VMware Fusion.app/Contents/Library/vmrun" -T fusion start \
+     FIDOnt-CTAP23-arm64.vmwarevm/FIDOnt-CTAP23-arm64.vmx nogui
+
+   # Query the guest IP via open-vm-tools:
+   VM_IP=$("/Applications/VMware Fusion.app/Contents/Library/vmrun" -T fusion getGuestIPAddress \
+     FIDOnt-CTAP23-arm64.vmwarevm/FIDOnt-CTAP23-arm64.vmx -wait)
+   echo "Web UI: http://${VM_IP}:8080/  |  VirtualHere: ${VM_IP}:7575  |  USB/IP: ${VM_IP}:3240"
+   ```
+   *(On Windows/Linux VMware Workstation, replace `-T fusion` with `-T ws`.)*
+
+### 2. UTM (macOS)
+1. Extract `FIDOnt-CTAP23-arm64.utm.zip` and double-click `FIDOnt-CTAP23-arm64.utm` to register in UTM, then click **Play** (or `./bin/fidont-vm --provider utm start`).
+2. UTM's emulated network automatically forwards host ports:
+   - **Web Dashboard**: `http://127.0.0.1:18080/`
+   - **VirtualHere Hub**: `127.0.0.1:17575`
+   - **Direct USB/IP**: `127.0.0.1:3240`
+
+### 3. VirtualBox / Proxmox / ESXi (`.ova`)
+1. Import `FIDOnt-CTAP23-amd64.ova` or `FIDOnt-CTAP23-arm64.ova`:
+   ```bash
+   VBoxManage import FIDOnt-CTAP23-amd64.ova --vsys 0 --vmname FIDOnt-CTAP23-amd64
+   VBoxManage startvm FIDOnt-CTAP23-amd64 --type headless
+   ```
+2. Reach the appliance via `http://fidont-vm.local:8080/` (Bridged/Host-Only) or check the VM console banner for its DHCP IPv4 address.
+
+---
+
+## Attaching the Virtual USB Security Key to Your Host
+
+### Option A: VirtualHere (`:7575` / UTM `:17575`) — macOS, Windows & Linux
+1. Ensure the VM is in **VirtualHere** mode (the default on boot).
+2. Open **VirtualHere Client** on your host:
+   - On LAN / VMware Shared NAT, Bonjour/Avahi (`UseAVAHI=1`) discovers **`FIDOnt VM`** automatically, or add the hub manually (`Specify Hubs -> Add`):
+     - **VMware / Bridged**: `<vm-ip>:7575`
+     - **UTM / QEMU port-forward**: `127.0.0.1:17575`
+   - CLI shortcut on macOS:
+     ```bash
+     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
+     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "LIST"
+     ```
+3. Right-click **`Wasefire FIDOnt (VM)`** (`18d1:0239`) and click **Use this Device**.
+
+### Option B: Direct USB/IP (`:3240`) — Linux & Windows (`usbip-win2`)
+1. Switch the VM to **Direct USB/IP** mode in the Web UI (`http://<endpoint>/`) or via CLI:
+   ```bash
+   ./bin/fidont-vm usb-mode usbip
+   ```
+2. Attach from a Linux host:
+   ```bash
+   usbip list -r <vm-ip-or-127.0.0.1>
+   sudo modprobe vhci-hcd
+   sudo usbip attach -r <vm-ip-or-127.0.0.1> -d usbip-vudc.0
+   ```
+
+---
+
+## Web UI, REST API & Logging
+
+### REST Endpoints
+| Method & Path | Description |
+| :--- | :--- |
+| `GET /api/status` | Full JSON telemetry (AAGUID, certs, resident keys, PIN retries, UDC, VirtualHere/USB-IP status) |
+| `POST /api/touch` | Approve pending User Presence check |
+| `POST /api/deny` | Decline pending User Presence check |
+| `POST /api/mode?up=auto\|interactive&delay_ms=0` | Switch between interactive touch and unattended auto-approve |
+| `POST /api/usb-mode?mode=virtualhere\|usbip` | Dynamically switch virtual USB transport inside the VM |
+| `POST /api/service?target=virtualhere\|usbip&action=start\|stop\|restart` | Control transport daemons directly |
+| `POST /api/debug?enable=true\|false` | Toggle verbose CTAP HID / CBOR packet logging |
+| `GET /api/logs?since=<seq>` | Poll structured in-memory log ring buffer (latest `500` lines) |
+| `POST /api/logs/clear` | Clear the in-memory log ring buffer |
+| `POST /api/power-cycle` | Unbind/rebind UDC and trigger CTAP cold boot |
+| `POST /api/cold-boot` | Reset ephemeral CTAP RAM state while preserving `/var/lib/fidont/store.bin` |
+| `POST /api/factory-reset` | Wipe `/var/lib/fidont/store.bin` and restart clean |
+
+### Where Logs Go
+To keep the stripped disk image tiny and wear-free, logs are stored strictly in RAM:
+1. **Host HTTP Console & API**: Live viewer at `http://<endpoint>/` and JSON feed at `GET /api/logs?since=0` (`500`-line ring buffer).
+2. **Inside the Guest (`systemd-journald` volatile RAM, `16 MiB` cap)**:
+   - `journalctl -u fidont-pi -f` — Authenticator events & CTAP CBOR debug trace
+   - `journalctl -u fidont-usb-gadget` — `dummy_hcd` / `usbip-vudc` / `usbipd` transport logs
+   - `journalctl -u virtualhere -f` — VirtualHere server logs
+   - `dmesg -w` — Kernel USB gadget & `vhci_hcd` events
+
+---
+
+## Rebuilding Images & Bundles from Source
+
+1. **Compile `fidont-pi`** (against your `OpenSK` checkout containing `libraries/`):
+   ```bash
+   cargo build --release --target aarch64-unknown-linux-gnu
+   cargo build --release --target x86_64-unknown-linux-gnu
+   ```
+2. **Build `arm64` and `amd64` VM Disk Images** (on a Debian Trixie host with `mmdebstrap`, `qemu-utils`, and `qemu-user-static`):
+   ```bash
+   sudo ./vm-builder/build-vm-image.sh --arch arm64 --out-dir ./dist
+   sudo ./vm-builder/build-vm-image.sh --arch amd64 --out-dir ./dist
+   ```
+3. **Package `.utm.zip`, `.vmwarevm.zip`, `.ova`, `.qcow2.xz`, and `SHA256SUMS.txt`**:
+   ```bash
+   python3 ./vm-builder/package-all.py --dist-dir ./dist
+   ```
+
+---
+
+## License & Third-Party Notices
+
+- **FIDOn't / OpenSK Runner & Build Tooling**: Licensed under the [Apache License 2.0](./LICENSE).
+- **Debian GNU/Linux (`minbase` packages & Linux kernel)**: Respective Debian DFSG open-source licenses.
+- **VirtualHere USB Server (`vhusbdarm64` / `vhusbdx86_64`)**: Included in pre-built VM images for single-device evaluation convenience courtesy of VirtualHere Pty. Ltd. (see [virtualhere.com](https://www.virtualhere.com/) for commercial/multi-device licensing; use **Direct USB/IP (`:3240`)** for a 100% open-source transport).

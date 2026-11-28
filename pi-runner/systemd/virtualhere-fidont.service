@@ -1,0 +1,13 @@
+[Unit]
+Description=VirtualHere USB Server for FIDOn't (18d1:0239)
+After=network-online.target fidont-usb-gadget.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vhusbdarm64 -c /usr/local/etc/virtualhere/fidont-config.ini
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=FIDOn't USB HID FIDO2 Gadget (configfs)
+After=local-fs.target virtualhere.service virtualhere-fidont.service
+Before=fidont-pi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/fidont-pi
+ExecStart=/bin/bash -c '/usr/local/bin/fidont-usb-gadget.sh "${FIDONT_USB_MODE:-virtualhere}"'
+ExecStop=/usr/local/bin/fidont-usb-gadget.sh stop
+
+[Install]
+WantedBy=multi-user.target

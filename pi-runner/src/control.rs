@@ -1,0 +1,988 @@
+//! Shared authenticator control state + built-in HTTP dashboard, CTAP debug console,
+//! and VirtualHere (:7575) + USB/IP (:3240) + Gadget transport controls.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_LOG_LINES: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UpMode {
+    Interactive = 0,
+    Auto = 1,
+}
+
+impl UpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpMode::Interactive => "interactive",
+            UpMode::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "interactive" | "web" | "gpio" | "manual" => Some(UpMode::Interactive),
+            "auto" => Some(UpMode::Auto),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpDecision {
+    Approve,
+    Decline,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthenticatorSnapshot {
+    pub aaguid: String,
+    pub firmware_version: u64,
+    pub resident_keys: usize,
+    pub max_resident_keys: usize,
+    pub pin_set: bool,
+    pub pin_retries_remaining: u8,
+    pub max_pin_retries: u8,
+    pub min_pin_length: u8,
+    pub batch_cert_bytes: usize,
+    pub enterprise_cert_bytes: usize,
+    pub enterprise_enabled: bool,
+    pub signature_counter: u32,
+}
+
+impl Default for AuthenticatorSnapshot {
+    fn default() -> Self {
+        Self {
+            aaguid: "00000000-0000-0000-0000-000000000000".to_string(),
+            firmware_version: 256,
+            resident_keys: 0,
+            max_resident_keys: 150,
+            pin_set: false,
+            pin_retries_remaining: 8,
+            max_pin_retries: 8,
+            min_pin_length: 4,
+            batch_cert_bytes: 0,
+            enterprise_cert_bytes: 0,
+            enterprise_enabled: false,
+            signature_counter: 1,
+        }
+    }
+}
+
+pub struct LogRing {
+    next_seq: u64,
+    entries: VecDeque<(u64, String)>,
+}
+
+impl Default for LogRing {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            entries: VecDeque::with_capacity(MAX_LOG_LINES),
+        }
+    }
+}
+
+pub struct ControlState {
+    up_mode: AtomicU8,
+    pub auto_delay_ms: AtomicU64,
+    pub debug_enabled: AtomicBool,
+    pub waiting_for_up: AtomicBool,
+    pub winking: AtomicBool,
+    pub shutdown: AtomicBool,
+    pub hid_connected: AtomicBool,
+    pub cold_boot_requested: AtomicBool,
+    pub factory_reset_requested: AtomicBool,
+    pending_decision: Mutex<Option<(UpDecision, Instant)>>,
+    last_event: Mutex<String>,
+    gpio_button_info: Mutex<Option<String>>,
+    snapshot: Mutex<AuthenticatorSnapshot>,
+    logs: Mutex<LogRing>,
+    boot_instant: Instant,
+    gadget_script: PathBuf,
+}
+
+impl ControlState {
+    pub fn new(up_mode: UpMode, auto_delay_ms: u64, debug_enabled: bool, gadget_script: PathBuf) -> Self {
+        Self {
+            up_mode: AtomicU8::new(up_mode as u8),
+            auto_delay_ms: AtomicU64::new(auto_delay_ms),
+            debug_enabled: AtomicBool::new(debug_enabled),
+            waiting_for_up: AtomicBool::new(false),
+            winking: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            hid_connected: AtomicBool::new(false),
+            cold_boot_requested: AtomicBool::new(false),
+            factory_reset_requested: AtomicBool::new(false),
+            pending_decision: Mutex::new(None),
+            last_event: Mutex::new("Started".to_string()),
+            gpio_button_info: Mutex::new(None),
+            snapshot: Mutex::new(AuthenticatorSnapshot::default()),
+            logs: Mutex::new(LogRing::default()),
+            boot_instant: Instant::now(),
+            gadget_script,
+        }
+    }
+
+    pub fn up_mode(&self) -> UpMode {
+        match self.up_mode.load(Ordering::Relaxed) {
+            1 => UpMode::Auto,
+            _ => UpMode::Interactive,
+        }
+    }
+
+    pub fn set_up_mode(&self, mode: UpMode) {
+        self.up_mode.store(mode as u8, Ordering::Relaxed);
+        self.record_event(&format!("UP mode switched to {}", mode.as_str()));
+    }
+
+    pub fn set_debug_enabled(&self, enabled: bool) {
+        self.debug_enabled.store(enabled, Ordering::Relaxed);
+        self.record_event(&format!(
+            "Verbose OpenSK debug {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+    }
+
+    #[allow(dead_code)]
+    pub fn set_gpio_button_info(&self, info: Option<String>) {
+        *self.gpio_button_info.lock().unwrap() = info;
+    }
+
+    pub fn update_snapshot(&self, snap: AuthenticatorSnapshot) {
+        *self.snapshot.lock().unwrap() = snap;
+    }
+
+    pub fn push_log(&self, line: impl Into<String>) {
+        let raw = line.into();
+        let ts = format_hms_ms();
+        let formatted = format!("{ts} {raw}");
+        eprintln!("{formatted}");
+        let mut ring = self.logs.lock().unwrap();
+        let seq = ring.next_seq;
+        ring.next_seq += 1;
+        if ring.entries.len() >= MAX_LOG_LINES {
+            ring.entries.pop_front();
+        }
+        ring.entries.push_back((seq, formatted));
+    }
+
+    pub fn clear_logs(&self) {
+        let mut ring = self.logs.lock().unwrap();
+        ring.entries.clear();
+    }
+
+    pub fn logs_json(&self, since_seq: u64) -> String {
+        let ring = self.logs.lock().unwrap();
+        let mut items = String::new();
+        let mut first = true;
+        for (seq, text) in ring.entries.iter() {
+            if *seq > since_seq {
+                if !first {
+                    items.push(',');
+                }
+                first = false;
+                items.push_str(&format!("{{\"seq\":{},\"text\":\"{}\"}}", seq, json_escape(text)));
+            }
+        }
+        format!("{{\"next_seq\":{},\"lines\":[{}]}}", ring.next_seq, items)
+    }
+
+    pub fn begin_up_wait(&self) {
+        let mut guard = self.pending_decision.lock().unwrap();
+        if let Some((_, ts)) = *guard {
+            if ts.elapsed() > Duration::from_millis(1500) {
+                *guard = None;
+            }
+        }
+        drop(guard);
+        self.waiting_for_up.store(true, Ordering::Relaxed);
+        self.record_event("Waiting for user presence (Web Touch or GPIO)");
+    }
+
+    pub fn end_up_wait(&self) {
+        self.waiting_for_up.store(false, Ordering::Relaxed);
+    }
+
+    pub fn approve_up(&self, source: &str) {
+        *self.pending_decision.lock().unwrap() = Some((UpDecision::Approve, Instant::now()));
+        self.record_event(&format!("Touch triggered via {source}"));
+    }
+
+    pub fn decline_up(&self, source: &str) {
+        *self.pending_decision.lock().unwrap() = Some((UpDecision::Decline, Instant::now()));
+        self.record_event(&format!("Decline triggered via {source}"));
+    }
+
+    pub fn take_up_decision(&self) -> Option<UpDecision> {
+        let mut guard = self.pending_decision.lock().unwrap();
+        guard.take().map(|(d, _)| d)
+    }
+
+    pub fn record_event(&self, msg: &str) {
+        *self.last_event.lock().unwrap() = msg.to_string();
+        self.push_log(format!("[event] {msg}"));
+    }
+
+    fn run_gadget_subcmd(&self, subcmd: &str) -> Result<String, String> {
+        let output = Command::new(&self.gadget_script)
+            .arg(subcmd)
+            .output()
+            .map_err(|e| format!("Failed to run {}: {e}", self.gadget_script.display()))?;
+        if output.status.success() {
+            let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(if msg.is_empty() { "ok".to_string() } else { msg })
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Err(if !err.is_empty() { err } else { out })
+        }
+    }
+
+    pub fn trigger_usb_power_cycle(&self) -> Result<String, String> {
+        self.record_event("Triggering USB gadget power-cycle & cold boot...");
+        self.cold_boot_requested.store(true, Ordering::SeqCst);
+        match self.run_gadget_subcmd("power-cycle") {
+            Ok(msg) => {
+                self.record_event("USB gadget power-cycle complete");
+                Ok(msg)
+            }
+            Err(err) => {
+                self.push_log(format!("[usb] power-cycle failed: {err}"));
+                Err(format!("power-cycle failed: {err}"))
+            }
+        }
+    }
+
+    pub fn switch_usb_mode(&self, mode: &str) -> Result<String, String> {
+        if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
+            return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
+        }
+        self.record_event(&format!("Switching USB transport mode to '{mode}'..."));
+        self.cold_boot_requested.store(true, Ordering::SeqCst);
+
+        if mode != "stop" {
+            if let Ok(existing) = fs::read_to_string("/etc/default/fidont-pi") {
+                let mut found = false;
+                let mut updated: Vec<String> = existing
+                    .lines()
+                    .map(|l| {
+                        if l.starts_with("FIDONT_USB_MODE=") {
+                            found = true;
+                            format!("FIDONT_USB_MODE={mode}")
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect();
+                if !found {
+                    updated.push(format!("FIDONT_USB_MODE={mode}"));
+                }
+                let _ = fs::write("/etc/default/fidont-pi", updated.join("\n") + "\n");
+            }
+        }
+
+        match self.run_gadget_subcmd(mode) {
+            Ok(msg) => {
+                self.record_event(&format!("USB transport mode active: {mode}"));
+                Ok(msg)
+            }
+            Err(err) => {
+                self.push_log(format!("[usb] Mode switch failed: {err}"));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn control_daemon_service(&self, target: &str, action: &str) -> Result<String, String> {
+        let subcmd = match (target, action) {
+            ("virtualhere", "start") => "vh-start",
+            ("virtualhere", "stop") => "vh-stop",
+            ("virtualhere", "restart") => "vh-restart",
+            ("usbip", "start") => "usbip-start",
+            ("usbip", "stop") => "usbip-stop",
+            ("usbip", "restart") => "usbip-restart",
+            _ => return Err("invalid service target or action".to_string()),
+        };
+        self.record_event(&format!("Service {target}: {action}..."));
+        match self.run_gadget_subcmd(subcmd) {
+            Ok(msg) => {
+                self.record_event(&format!("{msg}"));
+                Ok(msg)
+            }
+            Err(err) => {
+                self.push_log(format!("[service] {target} {action} failed: {err}"));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn status_json(&self) -> String {
+        let last_event = json_escape(&self.last_event.lock().unwrap());
+        let gpio = json_escape(
+            &self
+                .gpio_button_info
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        let hostname = fs::read_to_string("/etc/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "fidont".to_string());
+        let ip_addr = detect_primary_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+        let usb_mode = fs::read_to_string("/run/fidont-usb-mode")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let usb_udc = fs::read_to_string("/sys/kernel/config/usb_gadget/fidont/UDC")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "none".to_string());
+        let gadget_capable = detect_hardware_gadget_capable();
+        let (vh_running, usbipd_running) = detect_daemons_running();
+        let vhci_loopback = detect_vhci_attached();
+        let snap = self.snapshot.lock().unwrap().clone();
+        let uptime_sec = self.boot_instant.elapsed().as_secs();
+
+        format!(
+            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"usb_mode\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            json_escape(&hostname),
+            json_escape(&ip_addr),
+            gadget_capable,
+            vh_running,
+            usbipd_running,
+            vhci_loopback,
+            self.up_mode().as_str(),
+            self.auto_delay_ms.load(Ordering::Relaxed),
+            self.debug_enabled.load(Ordering::Relaxed),
+            self.waiting_for_up.load(Ordering::Relaxed),
+            self.winking.load(Ordering::Relaxed),
+            self.hid_connected.load(Ordering::Relaxed),
+            json_escape(&usb_mode),
+            json_escape(&usb_udc),
+            gpio,
+            uptime_sec,
+            last_event,
+            json_escape(&snap.aaguid),
+            snap.firmware_version,
+            snap.resident_keys,
+            snap.max_resident_keys,
+            snap.pin_set,
+            snap.pin_retries_remaining,
+            snap.max_pin_retries,
+            snap.min_pin_length,
+            snap.batch_cert_bytes,
+            snap.enterprise_cert_bytes,
+            snap.enterprise_enabled,
+            snap.signature_counter
+        )
+    }
+}
+
+fn detect_daemons_running() -> (bool, bool) {
+    let mut vh = false;
+    let mut usbipd = false;
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                let c = comm.trim();
+                if c.starts_with("vhusbd") {
+                    vh = true;
+                } else if c.starts_with("usbipd") {
+                    usbipd = true;
+                }
+                if vh && usbipd {
+                    break;
+                }
+            }
+        }
+    }
+    (vh, usbipd)
+}
+
+fn detect_vhci_attached() -> bool {
+    for candidate in [
+        "/sys/devices/platform/vhci_hcd.0/status",
+        "/sys/devices/platform/vhci_hcd/status",
+    ] {
+        if let Ok(txt) = fs::read_to_string(candidate) {
+            // Port status 0006 = VDEV_ST_USED (attached)
+            for line in txt.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 3 && cols[2] != "0004" && cols[2] != "0000" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_hardware_gadget_capable() -> bool {
+    if let Ok(entries) = fs::read_dir("/sys/class/udc") {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if !n.starts_with("dummy_udc") && !n.starts_with("usbip-vudc") {
+                return true;
+            }
+        }
+    }
+    if let Ok(model_bytes) = fs::read("/proc/device-tree/model") {
+        let m = String::from_utf8_lossy(&model_bytes).to_ascii_lowercase();
+        if m.contains("raspberry pi 5")
+            || m.contains("raspberry pi 4")
+            || m.contains("raspberry pi zero")
+            || m.contains("model a")
+            || m.contains("compute module")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_primary_ipv4() -> Option<String> {
+    if let Ok(out) = Command::new("ip").args(["-4", "-o", "addr", "show", "scope", "global"]).output() {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                if let Some(pos) = line.find("inet ") {
+                    let rest = &line[pos + 5..];
+                    if let Some(cidr) = rest.split_whitespace().next() {
+                        if let Some(ip) = cidr.split('/').next() {
+                            if !ip.starts_with("127.") {
+                                return Some(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback UDP route probe (no packets sent)
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("10.255.255.255:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                return Some(local.ip().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn format_hms_ms() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = (total_secs / 3600) % 24;
+    format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}Z")
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let q = target.split_once('?')?.1;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn spawn_http_server(
+    bind_addr: String,
+    control: Arc<ControlState>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let listener = TcpListener::bind(&bind_addr)?;
+    listener.set_nonblocking(true)?;
+    control.push_log(format!("[http] Dashboard & CTAP console listening on http://{bind_addr}/"));
+
+    Ok(thread::spawn(move || {
+        while !control.shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    handle_client(&mut stream, &control);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }))
+}
+
+fn handle_client(stream: &mut std::net::TcpStream, control: &ControlState) {
+    let mut buf = [0u8; 2048];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
+
+    let (status, content_type, body) = match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
+        }
+        ("GET", "/api/status") => ("200 OK", "application/json", control.status_json()),
+        ("GET", "/api/logs") => {
+            let since = query_param(target, "since")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            ("200 OK", "application/json", control.logs_json(since))
+        }
+        ("POST", "/api/logs/clear") => {
+            control.clear_logs();
+            ("200 OK", "application/json", "{\"ok\":true}".to_string())
+        }
+        ("POST", "/api/touch") => {
+            control.approve_up("Web/HTTP");
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/deny") => {
+            control.decline_up("Web/HTTP");
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/mode") => {
+            if let Some(val) = query_param(target, "up") {
+                if let Some(mode) = UpMode::parse(val) {
+                    control.set_up_mode(mode);
+                    if let Some(delay) = query_param(target, "auto_delay_ms").and_then(|v| v.parse::<u64>().ok()) {
+                        control.auto_delay_ms.store(delay, Ordering::Relaxed);
+                    }
+                    ("200 OK", "application/json", control.status_json())
+                } else {
+                    ("400 Bad Request", "application/json", "{\"error\":\"invalid up mode\"}".to_string())
+                }
+            } else {
+                ("400 Bad Request", "application/json", "{\"error\":\"missing up=auto|interactive\"}".to_string())
+            }
+        }
+        ("POST", "/api/config") => {
+            if let Some(delay) = query_param(target, "auto_delay_ms").and_then(|v| v.parse::<u64>().ok()) {
+                control.auto_delay_ms.store(delay.min(10_000), Ordering::Relaxed);
+                control.record_event(&format!("Auto-UP delay set to {delay} ms"));
+            }
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/debug") => {
+            let enable = match query_param(target, "enable") {
+                Some("true" | "1" | "on") => true,
+                Some("false" | "0" | "off") => false,
+                _ => !control.debug_enabled.load(Ordering::Relaxed),
+            };
+            control.set_debug_enabled(enable);
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/soft-reboot") => {
+            control.record_event("Soft cold-boot requested via Web UI");
+            control.cold_boot_requested.store(true, Ordering::SeqCst);
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/factory-reset") => {
+            control.record_event("Credential & PIN factory reset requested via Web UI");
+            control.factory_reset_requested.store(true, Ordering::SeqCst);
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/usb-mode") => {
+            let mode = query_param(target, "mode").unwrap_or("");
+            match control.switch_usb_mode(mode) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/service") => {
+            let svc = query_param(target, "target").unwrap_or("");
+            let act = query_param(target, "action").unwrap_or("");
+            match control.control_daemon_service(svc, act) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/power-cycle") => match control.trigger_usb_power_cycle() {
+            Ok(msg) => (
+                "200 OK",
+                "application/json",
+                format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&msg)),
+            ),
+            Err(err) => (
+                "500 Internal Server Error",
+                "application/json",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+            ),
+        },
+        _ => ("404 Not Found", "application/json", "{\"error\":\"not found\"}".to_string()),
+    };
+
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+const INDEX_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIDOn't Authenticator — Console, VirtualHere &amp; USB/IP</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 18px; }
+  .header { max-width: 1320px; margin: 0 auto 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .header h1 { margin: 0; font-size: 1.3rem; letter-spacing: -0.01em; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+  .badge { padding: 5px 11px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #1e293b; border: 1px solid #334155; }
+  .badge.wait { background: #f59e0b; color: #0f172a; border-color: #fbbf24; animation: pulse 0.9s infinite; }
+  .badge.ok { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+  .badge.warn { background: #451a03; color: #fcd34d; border-color: #b45309; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+  .grid { max-width: 1320px; margin: 0 auto; display: grid; grid-template-columns: 450px 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: #111827; border: 1px solid #1f2937; border-radius: 14px; padding: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.35); margin-bottom: 14px; }
+  .card h2 { margin: 0 0 11px; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  button { flex: 1; padding: 10px 12px; border: 1px solid transparent; border-radius: 9px; font-size: 0.88rem; font-weight: 600; cursor: pointer; transition: opacity .15s, transform .05s; }
+  button:hover { opacity: 0.93; }
+  button:active { transform: translateY(1px); }
+  .btn-touch { background: #10b981; color: #052e16; font-size: 1rem; padding: 13px; }
+  .btn-deny { background: #ef4444; color: #fff; font-size: 1rem; padding: 13px; }
+  .btn-sec { background: #1e293b; color: #e2e8f0; border-color: #334155; }
+  .btn-sec.active { background: #2563eb; color: #fff; border-color: #3b82f6; }
+  .btn-sm { flex: initial; padding: 5px 10px; font-size: 0.76rem; border-radius: 7px; }
+  .btn-danger { background: #3f151b; color: #fca5a5; border-color: #7f1d1d; }
+  .svc-box { margin-top: 10px; padding: 10px 12px; background: #0b1120; border: 1px solid #1e293b; border-radius: 10px; }
+  .svc-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 0.83rem; }
+  .svc-line:last-child { margin-bottom: 0; }
+  .svc-btns { display: flex; gap: 5px; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; margin-left: 6px; }
+  .pill.on { background: #064e3b; color: #6ee7b7; }
+  .pill.off { background: #334155; color: #94a3b8; }
+  .hint-box { margin-top: 9px; padding: 8px 10px; background: #070b14; border: 1px dashed #334155; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem; color: #93c5fd; word-break: break-all; cursor: pointer; }
+  .kv { display: grid; grid-template-columns: 130px 1fr; row-gap: 6px; column-gap: 8px; font-size: 0.83rem; }
+  .kv .k { color: #94a3b8; }
+  .kv .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #f1f5f9; word-break: break-all; }
+  .field-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 9px; font-size: 0.85rem; color: #cbd5e1; }
+  input[type="number"] { width: 86px; padding: 5px 8px; border-radius: 8px; border: 1px solid #334155; background: #0b1120; color: #f8fafc; font-family: monospace; }
+  .console-wrap { display: flex; flex-direction: column; height: calc(100vh - 96px); min-height: 540px; }
+  .console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .console-toolbar .controls { display: flex; align-items: center; gap: 10px; font-size: 0.83rem; }
+  .console-toolbar button { flex: initial; padding: 6px 12px; font-size: 0.8rem; }
+  pre#logBox { flex: 1; margin: 0; padding: 13px; background: #050811; border: 1px solid #1e293b; border-radius: 10px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.46; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+  .l-ctap { color: #38bdf8; }
+  .l-opensk { color: #a78bfa; }
+  .l-event { color: #34d399; }
+  .l-err { color: #f87171; }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1 id="hdrTitle">FIDOn't Authenticator</h1>
+  <div class="badges">
+    <span id="upBadge" class="badge">Idle</span>
+    <span id="ipBadge" class="badge">IP: -</span>
+    <span id="hidBadge" class="badge">HID: ?</span>
+    <span id="usbBadge" class="badge">USB: ?</span>
+    <span id="gpioBadge" class="badge" style="display:none">GPIO: none</span>
+  </div>
+</div>
+
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>User Presence (Touch)</h2>
+      <div class="row" style="margin-top:0">
+        <button class="btn-touch" onclick="post('/api/touch')">Touch (Approve UP)</button>
+        <button class="btn-deny" onclick="post('/api/deny')">Deny</button>
+      </div>
+      <div class="row">
+        <button id="modeInteractive" class="btn-sec" onclick="setUpMode('interactive')">Interactive (Web/GPIO)</button>
+        <button id="modeAuto" class="btn-sec" onclick="setUpMode('auto')">Auto-Approve UP</button>
+      </div>
+      <div class="field-row">
+        <span>Auto-UP delay (ms):</span>
+        <div>
+          <input id="autoDelay" type="number" min="0" max="10000" step="50" value="0">
+          <button class="btn-sec btn-sm" onclick="saveDelay()">Set</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>VirtualHere &amp; USB/IP Transport Controls</h2>
+      <div class="row" style="margin-top:0">
+        <button id="usbVh" class="btn-sec" onclick="switchUsb('virtualhere')">VirtualHere (:7575)</button>
+        <button id="usbIp" class="btn-sec" onclick="switchUsb('usbip')">Direct USB/IP (:3240)</button>
+        <button id="usbGadget" class="btn-sec" style="display:none" onclick="switchUsb('gadget')">USB-C Gadget</button>
+      </div>
+      <div class="svc-box">
+        <div class="svc-line">
+          <span>VirtualHere <span id="vhPill" class="pill off">OFF</span></span>
+          <div class="svc-btns">
+            <button class="btn-sec btn-sm" onclick="svc('virtualhere','start')">Start</button>
+            <button class="btn-sec btn-sm" onclick="svc('virtualhere','restart')">Restart</button>
+            <button class="btn-sec btn-sm" onclick="svc('virtualhere','stop')">Stop</button>
+          </div>
+        </div>
+        <div class="svc-line">
+          <span>USB/IP Daemon <span id="usbipPill" class="pill off">OFF</span></span>
+          <div class="svc-btns">
+            <button class="btn-sec btn-sm" onclick="svc('usbip','start')">Start</button>
+            <button class="btn-sec btn-sm" onclick="svc('usbip','restart')">Restart</button>
+            <button class="btn-sec btn-sm" onclick="svc('usbip','stop')">Stop</button>
+          </div>
+        </div>
+      </div>
+      <div id="connHint" class="hint-box" title="Click to copy connection command" onclick="copyHint()">Connecting...</div>
+      <div class="row">
+        <button class="btn-sec" onclick="post('/api/power-cycle')">Rebind USB</button>
+        <button class="btn-sec" onclick="post('/api/soft-reboot')">Soft Cold-Boot</button>
+      </div>
+      <div class="row">
+        <button class="btn-danger" onclick="confirmReset()">Reset Credentials &amp; PIN (Keep Certs)</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:0">
+      <h2>Authenticator State Inspector</h2>
+      <div class="kv">
+        <div class="k">AAGUID</div><div class="v" id="stAaguid">-</div>
+        <div class="k">Firmware</div><div class="v" id="stFw">-</div>
+        <div class="k">Resident Keys</div><div class="v" id="stRk">-</div>
+        <div class="k">Client PIN</div><div class="v" id="stPin">-</div>
+        <div class="k">Batch / MTC Cert</div><div class="v" id="stBatch">-</div>
+        <div class="k">Enterprise Cert</div><div class="v" id="stEnt">-</div>
+        <div class="k">Sig Counter</div><div class="v" id="stCnt">-</div>
+        <div class="k">Last Event</div><div class="v" id="stEvent">-</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card console-wrap" style="margin-bottom:0">
+    <div class="console-toolbar">
+      <h2 style="margin:0">Live CTAP &amp; Debug Console</h2>
+      <div class="controls">
+        <label><input type="checkbox" id="chkDebug" onchange="toggleDebug(this.checked)"> Verbose OpenSK CBOR Debug</label>
+        <label><input type="checkbox" id="chkScroll" checked> Auto-scroll</label>
+        <button class="btn-sec" onclick="copyLogs()">Copy</button>
+        <button class="btn-sec" onclick="clearLogs()">Clear</button>
+      </div>
+    </div>
+    <pre id="logBox"></pre>
+  </div>
+</div>
+
+<script>
+let lastSeq = 0;
+let delayEdited = false;
+document.getElementById('autoDelay').addEventListener('focus', () => { delayEdited = true; });
+document.getElementById('autoDelay').addEventListener('blur', () => { delayEdited = false; });
+
+function colorizeLine(text) {
+  const span = document.createElement('div');
+  if (text.includes('[ctap]')) span.className = 'l-ctap';
+  else if (text.includes('[opensk]')) span.className = 'l-opensk';
+  else if (text.includes('ERR') || text.includes('failed') || text.includes('Error')) span.className = 'l-err';
+  else if (text.includes('[event]')) span.className = 'l-event';
+  span.textContent = text;
+  return span;
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    document.getElementById('hdrTitle').textContent = `FIDOn't Authenticator — ${s.hostname || 'VM'}`;
+    document.getElementById('ipBadge').textContent = `Host: ${s.ip_addr || location.hostname}`;
+
+    const up = document.getElementById('upBadge');
+    up.textContent = s.waiting_for_up ? 'TOUCH REQUIRED' : (s.winking ? 'WINKING' : 'Idle');
+    up.className = 'badge' + (s.waiting_for_up ? ' wait' : '');
+
+    const hid = document.getElementById('hidBadge');
+    hid.textContent = s.hid_connected ? 'HID: Ready' : 'HID: Disconnected';
+    hid.className = 'badge ' + (s.hid_connected ? 'ok' : 'warn');
+
+    document.getElementById('usbBadge').textContent = `Mode: ${s.usb_mode} (${s.usb_udc || 'none'})`;
+    const gBadge = document.getElementById('gpioBadge');
+    if (s.gpio_button && s.gpio_button !== 'none') {
+      gBadge.style.display = '';
+      gBadge.textContent = `GPIO: ${s.gpio_button}`;
+    } else {
+      gBadge.style.display = 'none';
+    }
+
+    document.getElementById('usbGadget').style.display = s.gadget_capable ? '' : 'none';
+    document.getElementById('modeInteractive').className = 'btn-sec' + (s.up_mode === 'interactive' ? ' active' : '');
+    document.getElementById('modeAuto').className = 'btn-sec' + (s.up_mode === 'auto' ? ' active' : '');
+    document.getElementById('usbVh').className = 'btn-sec' + (s.usb_mode === 'virtualhere' ? ' active' : '');
+    document.getElementById('usbIp').className = 'btn-sec' + (s.usb_mode === 'usbip' ? ' active' : '');
+    document.getElementById('usbGadget').className = 'btn-sec' + (s.usb_mode === 'gadget' ? ' active' : '');
+
+    const vhPill = document.getElementById('vhPill');
+    vhPill.textContent = s.vh_running ? 'RUNNING :7575' : 'STOPPED';
+    vhPill.className = 'pill ' + (s.vh_running ? 'on' : 'off');
+
+    const usbipPill = document.getElementById('usbipPill');
+    usbipPill.textContent = s.usbipd_running
+      ? (s.vhci_loopback ? 'LOOPBACK :3240' : 'EXPORTING :3240')
+      : 'STOPPED';
+    usbipPill.className = 'pill ' + (s.usbipd_running ? 'on' : 'off');
+
+    const hostIp = (s.ip_addr && s.ip_addr !== '127.0.0.1') ? s.ip_addr : location.hostname;
+    const udcName = (s.usb_udc && s.usb_udc !== 'none') ? s.usb_udc : 'usbip-vudc.0';
+    const hint = document.getElementById('connHint');
+    if (s.usb_mode === 'usbip') {
+      hint.textContent = `usbip attach -r ${hostIp} -d ${udcName}`;
+    } else if (s.usb_mode === 'virtualhere') {
+      hint.textContent = `VirtualHere Hub: ${hostIp}:7575 (Specify Hubs -> Add ${hostIp}:7575)`;
+    } else {
+      hint.textContent = `Direct USB-C Gadget bound to ${udcName}`;
+    }
+
+    if (!delayEdited) document.getElementById('autoDelay').value = s.auto_delay_ms;
+    document.getElementById('chkDebug').checked = s.debug_enabled;
+
+    const a = s.authenticator;
+    document.getElementById('stAaguid').textContent = a.aaguid;
+    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 / 18 algs)`;
+    document.getElementById('stRk').textContent = `${a.resident_keys} / ${a.max_resident_keys}`;
+    document.getElementById('stPin').textContent = a.pin_set
+      ? `Set (retries: ${a.pin_retries_remaining}/${a.max_pin_retries}, minLen: ${a.min_pin_length})`
+      : `Not set (minLen: ${a.min_pin_length})`;
+    document.getElementById('stBatch').textContent = a.batch_cert_bytes > 0 ? `Provisioned (${a.batch_cert_bytes} B)` : 'Missing';
+    document.getElementById('stEnt').textContent = a.enterprise_cert_bytes > 0
+      ? `Provisioned (${a.enterprise_cert_bytes} B, ${a.enterprise_enabled ? 'enabled' : 'disabled'})`
+      : 'Missing';
+    document.getElementById('stCnt').textContent = a.signature_counter;
+    document.getElementById('stEvent').textContent = s.last_event;
+  } catch (_) {}
+}
+
+async function pollLogs() {
+  try {
+    const r = await fetch('/api/logs?since=' + lastSeq);
+    const data = await r.json();
+    if (data.lines && data.lines.length > 0) {
+      const box = document.getElementById('logBox');
+      for (const item of data.lines) {
+        box.appendChild(colorizeLine(item.text));
+        lastSeq = item.seq;
+      }
+      while (box.childNodes.length > 500) box.removeChild(box.firstChild);
+      if (document.getElementById('chkScroll').checked) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+  } catch (_) {}
+}
+
+async function post(url) {
+  const r = await fetch(url, { method: 'POST' });
+  if (!r.ok) {
+    try {
+      const j = await r.json();
+      if (j.error) alert(j.error);
+    } catch (_) {}
+  }
+  pollStatus();
+  pollLogs();
+}
+function setUpMode(m) { post('/api/mode?up=' + m); }
+function saveDelay() {
+  const v = document.getElementById('autoDelay').value || '0';
+  post('/api/config?auto_delay_ms=' + encodeURIComponent(v));
+}
+function toggleDebug(on) { post('/api/debug?enable=' + (on ? 'true' : 'false')); }
+async function switchUsb(mode) {
+  await post('/api/usb-mode?mode=' + mode);
+}
+async function svc(target, action) {
+  await post(`/api/service?target=${encodeURIComponent(target)}&action=${encodeURIComponent(action)}`);
+}
+async function confirmReset() {
+  if (!confirm('Reset all stored credentials, PIN, and largeBlobs (provisioned AAGUID & certificates are preserved)?')) return;
+  await post('/api/factory-reset');
+}
+async function clearLogs() {
+  await fetch('/api/logs/clear', { method: 'POST' });
+  document.getElementById('logBox').innerHTML = '';
+}
+function copyLogs() {
+  navigator.clipboard.writeText(document.getElementById('logBox').innerText);
+}
+function copyHint() {
+  navigator.clipboard.writeText(document.getElementById('connHint').textContent);
+}
+
+pollStatus();
+pollLogs();
+setInterval(pollStatus, 600);
+setInterval(pollLogs, 400);
+</script>
+</body>
+</html>
+"#;

@@ -1,0 +1,12 @@
+dist/
+*.utm/
+*.vmwarevm/
+*.ova
+*.qcow2
+*.qcow2.xz
+*.vmdk
+*.zip
+*.tar.gz
+target/
+.DS_Store
+__pycache__/

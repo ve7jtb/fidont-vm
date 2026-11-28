@@ -1,0 +1,21 @@
+[Unit]
+Description=FIDOn't (OpenSK CTAP 2.3) Standalone Authenticator
+After=network-online.target fidont-usb-gadget.service
+Wants=fidont-usb-gadget.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/fidont-pi
+ExecStart=/bin/bash -c 'exec /usr/local/bin/fidont-pi \
+  --hid-device /dev/hidg0 \
+  --store /var/lib/fidont/store.bin \
+  --up-mode "${FIDONT_UP_MODE:-interactive}" \
+  --http-addr "${FIDONT_HTTP_ADDR:-0.0.0.0:8080}" \
+  --gpio-pin "${FIDONT_GPIO_PIN:-17}" \
+  --led-pin "${FIDONT_LED_PIN:-none}" \
+  ${FIDONT_EXTRA_ARGS:-}'
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

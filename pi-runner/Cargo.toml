@@ -1,0 +1,48 @@
+[package]
+name = "fidont-pi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator for Raspberry Pi 5 (USB-C gadget & VirtualHere/dummy_hcd)"
+
+[dependencies]
+opensk = { path = "../libraries/opensk", default-features = false, features = [
+  "std",
+  "ctap1",
+  "config_command",
+  "debug_ctap",
+  "suppress_crypto_bytes",
+] }
+sk-cbor = { path = "../libraries/cbor" }
+wasefire-store = { version = "0.2.4", features = ["std"] }
+rand = "0.8.6"
+rand_core = "0.6.4"
+libc = "0.2"
+
+[patch.crates-io]
+ml-dsa = { path = "../libraries/ml-dsa" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.release.package.ml-dsa]
+opt-level = 3
+
+[profile.release.package.module-lattice]
+opt-level = 3
+
+[profile.release.package.shake]
+opt-level = 3
+
+[profile.release.package.fn-dsa]
+opt-level = 3
+
+[profile.release.package.fn-dsa-kgen]
+opt-level = 3
+
+[profile.release.package.fn-dsa-sign]
+opt-level = 3
+
+[profile.release.package.fn-dsa-vrfy]
+opt-level = 3

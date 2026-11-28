@@ -137,9 +137,18 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
 ## Attaching the Virtual USB Security Key to Your Host
 
 ### Option A: VirtualHere (`:7575` / UTM `:17575`) — macOS, Windows & Linux
+- **No account or registration required**: Neither the VirtualHere Server inside the VM nor the VirtualHere Client on your host requires an account, login, or internet access. Unlicensed VirtualHere supports sharing **1 USB device** indefinitely over local TCP.
+- **Pre-configured server settings (`/usr/local/etc/virtualhere/config.ini`)**:
+  ```ini
+  ServerName=FIDOnt VM
+  AllowedDevices=18d1
+  UseAVAHI=1
+  ```
+  `AllowedDevices=18d1` restricts sharing strictly to the virtual FIDOn't FIDO2 gadget (`18d1:0239` bound on kernel `dummy_udc.0`), ignoring emulated VM input devices so it stays cleanly within the single-device slot, while `UseAVAHI=1` advertises the hub over mDNS/Bonjour (`avahi-daemon`).
+
 1. Ensure the VM is in **VirtualHere** mode (the default on boot).
-2. Open **VirtualHere Client** on your host:
-   - On LAN / VMware Shared NAT, Bonjour/Avahi (`UseAVAHI=1`) discovers **`FIDOnt VM`** automatically, or add the hub manually (`Specify Hubs -> Add`):
+2. Open the standalone **VirtualHere Client** binary on your host:
+   - On LAN / VMware Shared NAT, Bonjour/Avahi discovers **`FIDOnt VM`** automatically, or add the hub manually (**Specify Hubs → Add**):
      - **VMware / Bridged**: `<vm-ip>:7575`
      - **UTM / QEMU port-forward**: `127.0.0.1:17575`
    - CLI shortcut on macOS:
@@ -147,7 +156,7 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "LIST"
      ```
-3. Right-click **`Wasefire FIDOnt (VM)`** (`18d1:0239`) and click **Use this Device**.
+3. Right-click **`Wasefire FIDOnt (VM)`** (`18d1:0239`) and select **Use this Device** *(or **Auto-Use this Device** to reconnect automatically across CTAP power-cycles)*.
 
 ### Option B: Direct USB/IP (`:3240`) — Linux & Windows (`usbip-win2`)
 1. Switch the VM to **Direct USB/IP** mode in the Web UI (`http://<endpoint>/`) or via CLI:
@@ -160,6 +169,31 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
    sudo modprobe vhci-hcd
    sudo usbip attach -r <vm-ip-or-127.0.0.1> -d usbip-vudc.0
    ```
+
+---
+
+## Connecting When the VM Runs on Another Host
+
+When the VM runs on **Host A** (e.g., a Mac mini, Linux KVM box, Proxmox/ESXi server, or Windows workstation) and your browser / VirtualHere / `usbip` client runs on **Host B**, still **no account is needed** — expose the VM over TCP using either Bridged networking or NAT port forwarding:
+
+### 1. Bridged Networking (Simplest on a Trusted LAN)
+Switch the VM's network adapter from `NAT` / `Emulated` to **Bridged** in VMware, UTM, VirtualBox, or KVM/Proxmox:
+- The VM obtains its own LAN IP via DHCP (displayed on the VM console banner) and advertises **`fidont-vm.local`** via mDNS.
+- From **Host B**:
+  - **VirtualHere Client**: Auto-discovers **`FIDOnt VM`** automatically via Bonjour/Avahi, or add `<vm-lan-ip>:7575` under **Specify Hubs**.
+  - **Direct USB/IP**: `sudo usbip attach -r <vm-lan-ip> -d usbip-vudc.0`
+  - **Web Dashboard**: `http://fidont-vm.local:8080/` or `http://<vm-lan-ip>:8080/`
+
+### 2. NAT + Port Forwarding via Host A's IP
+Useful when Wi-Fi or corporate switch policies block bridged guest MAC addresses:
+- **UTM (`FIDOnt-CTAP23-*.utm`)**:
+  - Ports **`17575 -> 7575` (VirtualHere)** and **`3240 -> 3240` (USB/IP)** are bound to `0.0.0.0` out of the box, so **Host B** can connect directly to `<host-a-ip>:17575` (VirtualHere) or `<host-a-ip>:3240` (`usbip`) once allowed through Host A's OS firewall.
+  - Port **`18080 -> 8080` (Web UI)** defaults to `127.0.0.1` so the unauthenticated Touch / Factory-Reset console is not exposed on untrusted networks by default. To reach it from **Host B**, either clear **Host Address** (`127.0.0.1` → blank) in UTM's **Network → Port Forward** settings, or use an SSH tunnel (`ssh -L 18080:127.0.0.1:18080 <host-a>`).
+- **VMware / VirtualBox NAT**:
+  - Forward host TCP ports `18080 -> <vm-ip>:8080`, `17575 -> <vm-ip>:7575`, and `3240 -> <vm-ip>:3240` on Host A, then point **Host B** at `<host-a-ip>:17575` or `<host-a-ip>:3240`.
+
+> [!WARNING]
+> The Web UI (`:8080`), VirtualHere (`:7575`), and USB/IP (`:3240`) intentionally have no authentication for local/CI test automation. Only expose them on a trusted LAN or over an encrypted VPN/SSH tunnel (such as Tailscale).
 
 ---
 

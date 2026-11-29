@@ -855,8 +855,16 @@ async function pollStatus() {
   try {
     const r = await fetch('/api/status');
     const s = await r.json();
+    const isPortFwd = (location.port === '18080' || s.ip_addr === '10.0.2.15');
+    const clientHost = isPortFwd
+      ? (location.hostname || '127.0.0.1')
+      : ((s.ip_addr && s.ip_addr !== '127.0.0.1') ? s.ip_addr : (location.hostname || '127.0.0.1'));
+    const vhPort = isPortFwd ? '17575' : '7575';
+
     document.getElementById('hdrTitle').textContent = `FIDOn't Authenticator — ${s.hostname || 'VM'}`;
-    document.getElementById('ipBadge').textContent = `Host: ${s.ip_addr || location.hostname}`;
+    document.getElementById('ipBadge').textContent = isPortFwd
+      ? `Host: ${clientHost} (NAT ${s.ip_addr || '10.0.2.15'})`
+      : `Host: ${clientHost}`;
 
     const up = document.getElementById('upBadge');
     up.textContent = s.waiting_for_up ? 'TOUCH REQUIRED' : (s.winking ? 'WINKING' : 'Idle');
@@ -882,8 +890,13 @@ async function pollStatus() {
     document.getElementById('usbIp').className = 'btn-sec' + (s.usb_mode === 'usbip' ? ' active' : '');
     document.getElementById('usbGadget').className = 'btn-sec' + (s.usb_mode === 'gadget' ? ' active' : '');
 
+    document.getElementById('usbVh').textContent = isPortFwd
+      ? 'VirtualHere (:17575 \u2192 :7575)'
+      : 'VirtualHere (:7575)';
     const vhPill = document.getElementById('vhPill');
-    vhPill.textContent = s.vh_running ? 'RUNNING :7575' : 'STOPPED';
+    vhPill.textContent = s.vh_running
+      ? (isPortFwd ? `RUNNING :${vhPort} (\u21927575)` : 'RUNNING :7575')
+      : 'STOPPED';
     vhPill.className = 'pill ' + (s.vh_running ? 'on' : 'off');
 
     const usbipPill = document.getElementById('usbipPill');
@@ -892,13 +905,12 @@ async function pollStatus() {
       : 'STOPPED';
     usbipPill.className = 'pill ' + (s.usbipd_running ? 'on' : 'off');
 
-    const hostIp = (s.ip_addr && s.ip_addr !== '127.0.0.1') ? s.ip_addr : location.hostname;
     const udcName = (s.usb_udc && s.usb_udc !== 'none') ? s.usb_udc : 'usbip-vudc.0';
     const hint = document.getElementById('connHint');
     if (s.usb_mode === 'usbip') {
-      hint.textContent = `usbip attach -r ${hostIp} -d ${udcName}`;
+      hint.textContent = `usbip attach -r ${clientHost} -d ${udcName}`;
     } else if (s.usb_mode === 'virtualhere') {
-      hint.textContent = `VirtualHere Hub: ${hostIp}:7575 (Specify Hubs -> Add ${hostIp}:7575)`;
+      hint.textContent = `VirtualHere Hub: ${clientHost}:${vhPort} (Specify Hubs -> Add ${clientHost}:${vhPort})`;
     } else {
       hint.textContent = `Direct USB-C Gadget bound to ${udcName}`;
     }

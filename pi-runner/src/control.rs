@@ -910,7 +910,7 @@ async function pollStatus() {
     if (s.usb_mode === 'usbip') {
       hint.textContent = `usbip attach -r ${clientHost} -d ${udcName}`;
     } else if (s.usb_mode === 'virtualhere') {
-      hint.textContent = `VirtualHere Hub: ${clientHost}:${vhPort} (Specify Hubs -> Add ${clientHost}:${vhPort})`;
+      hint.textContent = `VirtualHere Server: ${clientHost}:${vhPort} (Right-click USB Servers -> Specify USB Server... -> Add ${clientHost}:${vhPort})`;
     } else {
       hint.textContent = `Direct USB-C Gadget bound to ${udcName}`;
     }

@@ -124,11 +124,11 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
 1. Extract `FIDOnt-CTAP23-arm64.utm.zip` and double-click `FIDOnt-CTAP23-arm64.utm` to register in UTM, then click **Play** (or `./bin/fidont-vm --provider utm start`).
 2. UTM's emulated network automatically forwards host ports:
    - **Web Dashboard**: `http://127.0.0.1:18080/`
-   - **VirtualHere Hub**: `127.0.0.1:17575` *(forwards to guest `:7575`)*
+   - **VirtualHere USB Server**: `127.0.0.1:17575` *(forwards to guest `:7575`)*
    - **Direct USB/IP**: `127.0.0.1:3240`
-3. **Add the VirtualHere Hub manually (required for UTM Emulated mode)**:
+3. **Add the VirtualHere USB Server manually (required for UTM Emulated mode)**:
    Because UTM's user-mode NAT (`SLIRP`) does not pass multicast Bonjour/mDNS traffic and maps port `7575` to `17575`, VirtualHere Client will **not** auto-discover the UTM VM. Add it once in VirtualHere Client:
-   - **GUI**: Right-click **USB Hubs** → **Specify Hubs** → **Hubs** tab → **Add** → enter `127.0.0.1:17575` → **OK**.
+   - **GUI**: Right-click **USB Servers** → **Specify USB Server...** → **Add** → enter `127.0.0.1:17575` → **OK**.
    - **CLI**:
      ```bash
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
@@ -160,14 +160,14 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
 2. Open the standalone **VirtualHere Client** binary on your host and connect the hub:
 
    > [!IMPORTANT]
-   > **When you MUST add the VirtualHere server manually (`Specify Hubs → Add`):**
-   > Bonjour/Avahi auto-discovery (`UseAVAHI=1`) only works on **Bridged LAN** networks using standard port `7575`. You **must** manually add the hub address whenever multicast mDNS cannot cross the network boundary or a non-default port is used:
+   > **When you MUST add the VirtualHere USB Server manually (`Specify USB Server... → Add`):**
+   > Bonjour/Avahi auto-discovery (`UseAVAHI=1`) only works on **Bridged LAN** networks using standard port `7575`. You **must** manually add the server address whenever multicast mDNS cannot cross the network boundary or a non-default port is used:
    > - **UTM / QEMU (Emulated NAT)**: Add **`127.0.0.1:17575`** *(or `<host-ip>:17575` from another machine)*
    > - **VMware / VirtualBox Host-NAT** *(if auto-discovery doesn't appear)*: Add **`<vm-ip>:7575`** *(e.g. `172.16.80.128:7575`)*
    > - **Cross-subnet / VPN / Tailscale**: Add **`<routable-ip>:7575`** *(or forwarded port)*
 
-   - **How to add a hub manually in VirtualHere Client GUI**:
-     Right-click **USB Hubs** → **Specify Hubs** → **Hubs** tab → **Add** → type `<ip>:<port>` (e.g., `127.0.0.1:17575` for UTM or `<vm-ip>:7575` for VMware) → **OK**.
+   - **How to add a server manually in VirtualHere Client GUI**:
+     Right-click **USB Servers** → **Specify USB Server...** → **Add** → type `<ip>:<port>` (e.g., `127.0.0.1:17575` for UTM or `<vm-ip>:7575` for VMware) → **OK**.
    - **Or add via CLI on macOS**:
      ```bash
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
@@ -197,7 +197,7 @@ When the VM runs on **Host A** (e.g., a Mac mini, Linux KVM box, Proxmox/ESXi se
 Switch the VM's network adapter from `NAT` / `Emulated` to **Bridged** in VMware, UTM, VirtualBox, or KVM/Proxmox:
 - The VM obtains its own LAN IP via DHCP (displayed on the VM console banner) and advertises **`fidont-vm.local`** via mDNS.
 - From **Host B**:
-  - **VirtualHere Client**: Auto-discovers **`FIDOnt VM`** automatically via Bonjour/Avahi, or add `<vm-lan-ip>:7575` under **Specify Hubs**.
+  - **VirtualHere Client**: Auto-discovers **`FIDOnt VM`** automatically via Bonjour/Avahi, or right-click **USB Servers** → **Specify USB Server...** → **Add** `<vm-lan-ip>:7575`.
   - **Direct USB/IP**: `sudo usbip attach -r <vm-lan-ip> -d usbip-vudc.0`
   - **Web Dashboard**: `http://fidont-vm.local:8080/` or `http://<vm-lan-ip>:8080/`
 

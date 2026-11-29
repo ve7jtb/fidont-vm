@@ -23,7 +23,7 @@ When **`FIDOnt CTAP 2.3`** is running in UTM, the following ports are forwarded 
 1. Start **`FIDOnt CTAP 2.3`** in UTM.
 2. Open `http://127.0.0.1:18080/` in your browser to view live status and controls (defaults to **VirtualHere (`:7575`)** mode using kernel `dummy_hcd`).
 3. In **VirtualHere Client** on macOS:
-   - Right-click **USB Hubs** → **Specify Hubs** → **Add** → enter `127.0.0.1:17575`, or run:
+   - Right-click **USB Servers** → **Specify USB Server...** → **Add** → enter `127.0.0.1:17575`, or run:
      ```bash
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "LIST"

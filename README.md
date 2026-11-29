@@ -44,6 +44,9 @@ flowchart LR
   - Merkle Tree Certificates (`MTC`), `previewSign`, Enterprise Attestation, `credProtect`, `hmac-secret`, `largeBlobs`, `minPinLength`, Client PIN, and up to `150` discoverable resident credentials.
 - **Pre-Provisioned Out of the Box**:
   - Ships with test batch & enterprise attestation certificates loaded in `/var/lib/fidont/store.bin` (`pin_set: false`), or re-provision anytime with OpenSK's `tools/configure.py` (`0x40` vendor command).
+- **FIDO MDS3 Metadata Statement Included (`./metadata/`)**:
+  - [`metadata/fidont_mds3_metadata.json`](./metadata/fidont_mds3_metadata.json) *(also [`metadata_mldsa_all_mtc.json`](./metadata/metadata_mldsa_all_mtc.json))* — FIDO Metadata Service v3 (`schema: 3`) statement matching the pre-provisioned VM authenticator (`aaguid`: `deadbeef-0000-0000-0000-deadbeef0000`, `authenticatorVersion`: `256`, all 18 algorithms, MTC batch & enterprise attestation root certificates). Ready to load directly into the **FIDO CTAP 2.3 Conformance Test Tool** or Relying Party WebAuthn/MDS3 verifiers.
+  - Variant per-level MDS statements (`metadata_mldsa44_mtc.json`, `metadata_mldsa65_mtc.json`, `metadata_mldsa87_mtc.json`) and public MTC trust anchor descriptors (`mtc_batch_trust_anchor.json`, `enterprise_mtc_trust_anchor.json`) are also included under [`./metadata/`](./metadata/).
 
 ---
 

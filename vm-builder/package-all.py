@@ -226,6 +226,12 @@ def main() -> int:
         shutil.copy2(pi_bundle, dst_bundle)
         release_files.append(dst_bundle)
 
+    mds_file = Path(__file__).resolve().parent.parent / "metadata" / "fidont_mds3_metadata.json"
+    if mds_file.is_file():
+        dst_mds = dist_dir / mds_file.name
+        shutil.copy2(mds_file, dst_mds)
+        release_files.append(dst_mds)
+
     sums = write_checksums(dist_dir, release_files)
     print(sums.read_text(encoding="utf-8"))
     return 0

@@ -6,21 +6,21 @@ license = "Apache-2.0"
 description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator for Raspberry Pi 5 (USB-C gadget & VirtualHere/dummy_hcd)"
 
 [dependencies]
-opensk = { path = "../libraries/opensk", default-features = false, features = [
+opensk = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop", default-features = false, features = [
   "std",
   "ctap1",
   "config_command",
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { path = "../libraries/cbor" }
+sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
 wasefire-store = { version = "0.2.4", features = ["std"] }
 rand = "0.8.6"
 rand_core = "0.6.4"
 libc = "0.2"
 
 [patch.crates-io]
-ml-dsa = { path = "../libraries/ml-dsa" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
 
 [profile.release]
 opt-level = 3

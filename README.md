@@ -231,8 +231,11 @@ To keep the stripped disk image tiny and wear-free, logs are stored strictly in 
 
 ## Rebuilding Images & Bundles from Source
 
-1. **Compile `fidont-pi`** (against your `OpenSK` checkout containing `libraries/`):
+Core CTAP 2.3 authenticator crates (`opensk`, `sk-cbor`, `ml-dsa`, `fn-dsa`) are pulled directly from **[ve7jtb/OpenSK](https://github.com/ve7jtb/OpenSK)** (`develop` branch) via [`pi-runner/Cargo.toml`](./pi-runner/Cargo.toml), keeping `ve7jtb/OpenSK` as the single source of truth.
+
+1. **Compile `fidont-pi`** (Cargo automatically fetches `ve7jtb/OpenSK`):
    ```bash
+   cd pi-runner
    cargo build --release --target aarch64-unknown-linux-gnu
    cargo build --release --target x86_64-unknown-linux-gnu
    ```

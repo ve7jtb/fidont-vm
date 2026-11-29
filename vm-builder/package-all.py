@@ -75,7 +75,7 @@ def build_utm_bundle(dist_dir: Path, arch: str) -> Path:
             "Notes": (
                 f"FIDOn't (OpenSK CTAP 2.3) Appliance [{arch}]\n"
                 "- Web UI:      http://127.0.0.1:18080/\n"
-                "- VirtualHere: 127.0.0.1:17575 (Must add manually in VirtualHere Client: Right-click USB Servers -> Specify USB Server... -> Add -> 127.0.0.1:17575)\n"
+                "- VirtualHere: 127.0.0.1:7575 (Must add manually in VirtualHere Client: Right-click USB Servers -> Specify USB Server... -> Add -> 127.0.0.1:7575)\n"
                 "- USB/IP:      127.0.0.1:3240\n"
                 "- Login:       root / fidont"
             ),
@@ -94,7 +94,7 @@ def build_utm_bundle(dist_dir: Path, arch: str) -> Path:
                 "Mode": "Emulated",
                 "PortForward": [
                     {"Protocol": "TCP", "HostAddress": "127.0.0.1", "HostPort": 18080, "GuestAddress": "", "GuestPort": 8080},
-                    {"Protocol": "TCP", "HostAddress": "", "HostPort": 17575, "GuestAddress": "", "GuestPort": 7575},
+                    {"Protocol": "TCP", "HostAddress": "", "HostPort": 7575, "GuestAddress": "", "GuestPort": 7575},
                     {"Protocol": "TCP", "HostAddress": "", "HostPort": 3240, "GuestAddress": "", "GuestPort": 3240},
                 ],
             }

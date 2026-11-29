@@ -366,7 +366,7 @@ cat > "$ROOTFS/etc/issue" <<'EOF'
 ======================================================================
   Guest IPv4:        \4   (mDNS: fidont-vm.local)
   Web UI & Console:  http://\4:8080/   (UTM forward: http://127.0.0.1:18080/)
-  VirtualHere Hub:   \4:7575           (UTM forward: 127.0.0.1:17575)
+  VirtualHere Hub:   \4:7575           (UTM forward: 127.0.0.1:7575)
   Direct USB/IP:     \4:3240           (UTM forward: 127.0.0.1:3240)
   Console Login:     root  (password: fidont)
 ======================================================================

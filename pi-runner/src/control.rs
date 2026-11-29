@@ -859,7 +859,7 @@ async function pollStatus() {
     const clientHost = isPortFwd
       ? (location.hostname || '127.0.0.1')
       : ((s.ip_addr && s.ip_addr !== '127.0.0.1') ? s.ip_addr : (location.hostname || '127.0.0.1'));
-    const vhPort = isPortFwd ? '17575' : '7575';
+    const vhPort = '7575';
 
     document.getElementById('hdrTitle').textContent = `FIDOn't Authenticator — ${s.hostname || 'VM'}`;
     document.getElementById('ipBadge').textContent = isPortFwd
@@ -890,13 +890,9 @@ async function pollStatus() {
     document.getElementById('usbIp').className = 'btn-sec' + (s.usb_mode === 'usbip' ? ' active' : '');
     document.getElementById('usbGadget').className = 'btn-sec' + (s.usb_mode === 'gadget' ? ' active' : '');
 
-    document.getElementById('usbVh').textContent = isPortFwd
-      ? 'VirtualHere (:17575 \u2192 :7575)'
-      : 'VirtualHere (:7575)';
+    document.getElementById('usbVh').textContent = 'VirtualHere (:7575)';
     const vhPill = document.getElementById('vhPill');
-    vhPill.textContent = s.vh_running
-      ? (isPortFwd ? `RUNNING :${vhPort} (\u21927575)` : 'RUNNING :7575')
-      : 'STOPPED';
+    vhPill.textContent = s.vh_running ? 'RUNNING :7575' : 'STOPPED';
     vhPill.className = 'pill ' + (s.vh_running ? 'on' : 'off');
 
     const usbipPill = document.getElementById('usbipPill');

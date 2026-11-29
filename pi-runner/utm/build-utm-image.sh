@@ -286,7 +286,7 @@ cat > "$ROOTFS/etc/issue" <<'EOF'
 ======================================================================
   Guest IPv4:        \4
   Web UI & Console:  http://127.0.0.1:18080/   (or http://\4:8080/)
-  VirtualHere Hub:   127.0.0.1:17575           (or \4:7575)
+  VirtualHere Hub:   127.0.0.1:7575            (or \4:7575)
   Direct USB/IP:     127.0.0.1:3240            (or \4:3240)
   Console Login:     root  (password: fidont)
 ======================================================================

@@ -53,7 +53,7 @@ def patch_utm_config(bundle_dir: Path) -> None:
     info["Notes"] = (
         "FIDOn't (OpenSK CTAP 2.3) Stripped Linux Appliance\n"
         "- Web UI & Controls: http://127.0.0.1:18080/\n"
-        "- VirtualHere Server: 127.0.0.1:17575 (Right-click USB Servers -> Specify USB Server... -> Add)\n"
+        "- VirtualHere Server: 127.0.0.1:7575 (Right-click USB Servers -> Specify USB Server... -> Add)\n"
         "- Direct USB/IP:     127.0.0.1:3240  (usbip list -r 127.0.0.1)\n"
         "- Console Login:     root / fidont"
     )
@@ -86,7 +86,7 @@ def patch_utm_config(bundle_dir: Path) -> None:
         {
             "Protocol": "TCP",
             "HostAddress": "",
-            "HostPort": 17575,
+            "HostPort": 7575,
             "GuestAddress": "",
             "GuestPort": 7575,
         },

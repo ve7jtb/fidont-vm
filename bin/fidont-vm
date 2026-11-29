@@ -230,7 +230,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         wait_for_http(base)
         print("==> FIDOn't UTM VM Ready!")
         print("    Web UI:      http://127.0.0.1:18080/")
-        print("    VirtualHere: 127.0.0.1:17575")
+        print("    VirtualHere: 127.0.0.1:7575")
         print("    USB/IP:      127.0.0.1:3240")
         return 0
 
@@ -275,7 +275,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             ]
         cmd += [
             "-drive", f"file={qcow2},if=virtio,format=qcow2",
-            "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp::17575-:7575,hostfwd=tcp::3240-:3240",
+            "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp::7575-:7575,hostfwd=tcp::3240-:3240",
             "-device", "virtio-net-pci,netdev=net0",
             "-daemonize", "-pidfile", str(QEMU_PIDFILE),
         ]
@@ -283,7 +283,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             cmd += ["-display", "none"]
         subprocess.run(cmd, check=True)
         wait_for_http("http://127.0.0.1:18080")
-        print("==> FIDOn't QEMU VM Ready at http://127.0.0.1:18080/ (VH 127.0.0.1:17575, USB/IP 127.0.0.1:3240)")
+        print("==> FIDOn't QEMU VM Ready at http://127.0.0.1:18080/ (VH 127.0.0.1:7575, USB/IP 127.0.0.1:3240)")
         return 0
 
     print(f"Unknown provider: {provider}", file=sys.stderr)

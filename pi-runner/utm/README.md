@@ -11,7 +11,7 @@ When **`FIDOnt CTAP 2.3`** is running in UTM, the following ports are forwarded 
 | Service | Host Endpoint (macOS) | Guest Port | Purpose |
 | :--- | :--- | ---: | :--- |
 | **Web Dashboard & CTAP Console** | `http://127.0.0.1:18080/` | `8080` | Touch/Deny UP, Auto-UP toggle, VirtualHere & USB/IP controls, State Inspector, Live CBOR Console |
-| **VirtualHere USB Server** | `127.0.0.1:17575` | `7575` | Export `Wasefire FIDOnt (fidont-utm)` (`18d1:0239`) to macOS/Windows/Linux VirtualHere Client |
+| **VirtualHere USB Server** | `127.0.0.1:7575` | `7575` | Export `Wasefire FIDOnt (fidont-utm)` (`18d1:0239`) to macOS/Windows/Linux VirtualHere Client |
 | **Direct USB/IP Server** | `127.0.0.1:3240` | `3240` | Raw Linux/Windows USB/IP (`usbip list -r 127.0.0.1` / `usbip attach -r 127.0.0.1 -d usbip-vudc.0`) |
 
 - **VM Console Login:** `root` / `fidont`
@@ -23,12 +23,13 @@ When **`FIDOnt CTAP 2.3`** is running in UTM, the following ports are forwarded 
 1. Start **`FIDOnt CTAP 2.3`** in UTM.
 2. Open `http://127.0.0.1:18080/` in your browser to view live status and controls (defaults to **VirtualHere (`:7575`)** mode using kernel `dummy_hcd`).
 3. In **VirtualHere Client** on macOS:
-   - Right-click **USB Servers** → **Specify USB Server...** → **Add** → enter `127.0.0.1:17575`, or run:
+   - Right-click **USB Servers** → **Specify USB Server...** → **Add** → enter `127.0.0.1:7575` *(or `127.0.0.1`)*, or run:
      ```bash
-     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
+     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:7575"
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "LIST"
      ```
    - Right-click **`Wasefire FIDOnt (fidont-utm)`** and select **Use this Device**.
+   - *(Note: VirtualHere's free 1-device unlicensed mode only allows `Use this Device` on TCP port `7575` or `17570`. If host port `7575` is already in use, forward host port `17570 -> 7575` instead.)*
 
 ---
 

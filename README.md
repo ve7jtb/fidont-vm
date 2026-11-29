@@ -28,7 +28,7 @@ flowchart LR
     end
 
     Browser <-->|"REST API & Touch / Debug"| FIDONT
-    VHClient <-->|"TCP :7575 (or :17575)"| UDC_VH
+    VHClient <-->|"TCP :7575"| UDC_VH
     USBIPClient <-->|"TCP :3240"| UDC_IP
 ```
 
@@ -57,7 +57,7 @@ Pick the archive matching your host CPU (`arm64` for Apple Silicon / ARM64 hosts
 | Hypervisor | Apple Silicon / ARM64 | Intel / AMD (`x86_64`) | Notes |
 | :--- | :--- | :--- | :--- |
 | **VMware Fusion / Workstation** | `FIDOnt-CTAP23-arm64.vmwarevm.zip` | `FIDOnt-CTAP23-amd64.vmwarevm.zip` | Unzip & run via GUI or `vmrun ... nogui` (`open-vm-tools` included) |
-| **UTM (macOS)** | `FIDOnt-CTAP23-arm64.utm.zip` | `FIDOnt-CTAP23-amd64.utm.zip` | Double-click `.utm`; auto-forwards `18080`, `17575`, `3240` on `127.0.0.1` |
+| **UTM (macOS)** | `FIDOnt-CTAP23-arm64.utm.zip` | `FIDOnt-CTAP23-amd64.utm.zip` | Double-click `.utm`; auto-forwards `18080`, `7575`, `3240` on `127.0.0.1` |
 | **OVA (VMware / VirtualBox / Proxmox)** | `FIDOnt-CTAP23-arm64.ova` | `FIDOnt-CTAP23-amd64.ova` | Standard OVF appliance (`512 MB` RAM, UEFI) |
 | **QEMU / KVM / libvirt** | `FIDOnt-CTAP23-arm64.qcow2.xz` | `FIDOnt-CTAP23-amd64.qcow2.xz` | Raw compressed VirtIO/NVMe UEFI disk (`qemu-guest-agent` included) |
 
@@ -124,15 +124,16 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
 1. Extract `FIDOnt-CTAP23-arm64.utm.zip` and double-click `FIDOnt-CTAP23-arm64.utm` to register in UTM, then click **Play** (or `./bin/fidont-vm --provider utm start`).
 2. UTM's emulated network automatically forwards host ports:
    - **Web Dashboard**: `http://127.0.0.1:18080/`
-   - **VirtualHere USB Server**: `127.0.0.1:17575` *(forwards to guest `:7575`)*
+   - **VirtualHere USB Server**: `127.0.0.1:7575` *(forwards to guest `:7575`)*
    - **Direct USB/IP**: `127.0.0.1:3240`
 3. **Add the VirtualHere USB Server manually (required for UTM Emulated mode)**:
-   Because UTM's user-mode NAT (`SLIRP`) does not pass multicast Bonjour/mDNS traffic and maps port `7575` to `17575`, VirtualHere Client will **not** auto-discover the UTM VM. Add it once in VirtualHere Client:
-   - **GUI**: Right-click **USB Servers** → **Specify USB Server...** → **Add** → enter `127.0.0.1:17575` → **OK**.
+   Because UTM's user-mode NAT (`SLIRP`) does not pass multicast Bonjour/mDNS traffic, VirtualHere Client will **not** auto-discover the UTM VM. Start the VM first, wait ~10s until `http://127.0.0.1:18080/` loads, then add it once in VirtualHere Client:
+   - **GUI**: Right-click **USB Servers** → **Specify USB Server...** → **Add** → enter `127.0.0.1:7575` *(or `127.0.0.1`)* → **OK**.
    - **CLI**:
      ```bash
-     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
+     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:7575"
      ```
+   - *(Note: Unlicensed VirtualHere servers only permit **Use this Device** over TCP on standard port **`7575`** or VirtualHere's built-in alternate port **`17570`**. If host port `7575` is already bound on your Mac, change the UTM Port Forward Host Port to **`17570`** — do not use arbitrary custom ports, which trigger `You need to purchase a license for your Server`.)*
 
 ### 3. VirtualBox / Proxmox / ESXi (`.ova`)
 1. Import `FIDOnt-CTAP23-amd64.ova` or `FIDOnt-CTAP23-arm64.ova`:
@@ -146,8 +147,8 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
 
 ## Attaching the Virtual USB Security Key to Your Host
 
-### Option A: VirtualHere (`:7575` / UTM `:17575`) — macOS, Windows & Linux
-- **No account or registration required**: Neither the VirtualHere Server inside the VM nor the VirtualHere Client on your host requires an account, login, or internet access. Unlicensed VirtualHere supports sharing **1 USB device** indefinitely over local TCP.
+### Option A: VirtualHere (`:7575`) — macOS, Windows & Linux
+- **No account or registration required**: Neither the VirtualHere Server inside the VM nor the VirtualHere Client on your host requires an account, login, or internet access. Unlicensed VirtualHere supports sharing **1 USB device** indefinitely over local TCP on port **`7575`** *(or `17570`)*.
 - **Pre-configured server settings (`/usr/local/etc/virtualhere/config.ini`)**:
   ```ini
   ServerName=FIDOnt VM
@@ -161,16 +162,16 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
 
    > [!IMPORTANT]
    > **When you MUST add the VirtualHere USB Server manually (`Specify USB Server... → Add`):**
-   > Bonjour/Avahi auto-discovery (`UseAVAHI=1`) only works on **Bridged LAN** networks using standard port `7575`. You **must** manually add the server address whenever multicast mDNS cannot cross the network boundary or a non-default port is used:
-   > - **UTM / QEMU (Emulated NAT)**: Add **`127.0.0.1:17575`** *(or `<host-ip>:17575` from another machine)*
+   > Bonjour/Avahi auto-discovery (`UseAVAHI=1`) only works on **Bridged LAN** networks. You **must** manually add the server address whenever multicast mDNS cannot cross the network boundary:
+   > - **UTM / QEMU (Emulated NAT)**: Add **`127.0.0.1:7575`** *(or `<host-ip>:7575` from another machine)*
    > - **VMware / VirtualBox Host-NAT** *(if auto-discovery doesn't appear)*: Add **`<vm-ip>:7575`** *(e.g. `172.16.80.128:7575`)*
-   > - **Cross-subnet / VPN / Tailscale**: Add **`<routable-ip>:7575`** *(or forwarded port)*
+   > - **Cross-subnet / VPN / Tailscale**: Add **`<routable-ip>:7575`** *(use port `7575` or `17570` so unlicensed VirtualHere allows `Use this Device`)*
 
    - **How to add a server manually in VirtualHere Client GUI**:
-     Right-click **USB Servers** → **Specify USB Server...** → **Add** → type `<ip>:<port>` (e.g., `127.0.0.1:17575` for UTM or `<vm-ip>:7575` for VMware) → **OK**.
+     Right-click **USB Servers** → **Specify USB Server...** → **Add** → type `<ip>:7575` (e.g., `127.0.0.1:7575` for UTM or `<vm-ip>:7575` for VMware) → **OK**.
    - **Or add via CLI on macOS**:
      ```bash
-     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:17575"
+     /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "MANUAL HUB ADD,127.0.0.1:7575"
      /Applications/VirtualHereUniversal.app/Contents/MacOS/VirtualHereUniversal -t "LIST"
      ```
 3. Right-click **`Wasefire FIDOnt (VM)`** (`18d1:0239`) and select **Use this Device** *(or **Auto-Use this Device** to reconnect automatically across CTAP power-cycles)*.
@@ -204,10 +205,10 @@ Switch the VM's network adapter from `NAT` / `Emulated` to **Bridged** in VMware
 ### 2. NAT + Port Forwarding via Host A's IP
 Useful when Wi-Fi or corporate switch policies block bridged guest MAC addresses:
 - **UTM (`FIDOnt-CTAP23-*.utm`)**:
-  - Ports **`17575 -> 7575` (VirtualHere)** and **`3240 -> 3240` (USB/IP)** are bound to `0.0.0.0` out of the box, so **Host B** can connect directly to `<host-a-ip>:17575` (VirtualHere) or `<host-a-ip>:3240` (`usbip`) once allowed through Host A's OS firewall.
+  - Ports **`7575 -> 7575` (VirtualHere)** and **`3240 -> 3240` (USB/IP)** are bound to `0.0.0.0` out of the box, so **Host B** can connect directly to `<host-a-ip>:7575` (VirtualHere) or `<host-a-ip>:3240` (`usbip`) once allowed through Host A's OS firewall.
   - Port **`18080 -> 8080` (Web UI)** defaults to `127.0.0.1` so the unauthenticated Touch / Factory-Reset console is not exposed on untrusted networks by default. To reach it from **Host B**, either clear **Host Address** (`127.0.0.1` → blank) in UTM's **Network → Port Forward** settings, or use an SSH tunnel (`ssh -L 18080:127.0.0.1:18080 <host-a>`).
 - **VMware / VirtualBox NAT**:
-  - Forward host TCP ports `18080 -> <vm-ip>:8080`, `17575 -> <vm-ip>:7575`, and `3240 -> <vm-ip>:3240` on Host A, then point **Host B** at `<host-a-ip>:17575` or `<host-a-ip>:3240`.
+  - Forward host TCP ports `18080 -> <vm-ip>:8080`, `7575 -> <vm-ip>:7575` *(or `17570 -> <vm-ip>:7575` if `:7575` is bound)*, and `3240 -> <vm-ip>:3240` on Host A, then point **Host B** at `<host-a-ip>:7575` or `<host-a-ip>:3240`.
 
 > [!WARNING]
 > The Web UI (`:8080`), VirtualHere (`:7575`), and USB/IP (`:3240`) intentionally have no authentication for local/CI test automation. Only expose them on a trusted LAN or over an encrypted VPN/SSH tunnel (such as Tailscale).

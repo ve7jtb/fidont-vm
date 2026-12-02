@@ -76,7 +76,7 @@ else
     su - "$BUILD_USER" -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly'
   fi
   echo "==> Building fidont-pi natively (release mode, opt-level=3)..."
-  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${SCRIPT_DIR}/pi-runner\" && cargo +nightly build --release"
+  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${SCRIPT_DIR}/pi-runner\" && cargo +nightly build --release --bin fidont-pi"
   install -m 0755 "${SCRIPT_DIR}/pi-runner/target/release/fidont-pi" /usr/local/bin/fidont-pi
 fi
 

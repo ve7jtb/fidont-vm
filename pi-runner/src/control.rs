@@ -1,6 +1,7 @@
 //! Shared authenticator control state + built-in HTTP dashboard, CTAP debug console,
 //! and VirtualHere (:7575) + USB/IP (:3240) + Gadget transport controls.
 
+use crate::touchly::TouchlyManager;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
@@ -147,10 +148,12 @@ pub struct ControlState {
     logs: Mutex<LogRing>,
     boot_instant: Instant,
     gadget_script: PathBuf,
+    touchly: Mutex<Arc<TouchlyManager>>,
 }
 
 impl ControlState {
     pub fn new(up_mode: UpMode, auto_delay_ms: u64, debug_enabled: bool, gadget_script: PathBuf) -> Self {
+        let touchly_mgr = Arc::new(TouchlyManager::new(None, gadget_script.clone()));
         Self {
             up_mode: AtomicU8::new(up_mode as u8),
             ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
@@ -174,7 +177,16 @@ impl ControlState {
             logs: Mutex::new(LogRing::default()),
             boot_instant: Instant::now(),
             gadget_script,
+            touchly: Mutex::new(touchly_mgr),
         }
+    }
+
+    pub fn touchly(&self) -> Arc<TouchlyManager> {
+        Arc::clone(&self.touchly.lock().unwrap())
+    }
+
+    pub fn set_touchly_dir(&self, dir: Option<PathBuf>) {
+        *self.touchly.lock().unwrap() = Arc::new(TouchlyManager::new(dir, self.gadget_script.clone()));
     }
 
     pub fn ccid_policy(&self) -> CcidSecurityPolicy {
@@ -509,9 +521,10 @@ impl ControlState {
         let vhci_loopback = detect_vhci_attached();
         let snap = self.snapshot.lock().unwrap().clone();
         let uptime_sec = self.boot_instant.elapsed().as_secs();
+        let touchly_json = self.touchly().status_json();
 
         format!(
-            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
@@ -535,6 +548,7 @@ impl ControlState {
             gpio,
             uptime_sec,
             last_event,
+            touchly_json,
             json_escape(&snap.aaguid),
             snap.firmware_version,
             snap.resident_keys,
@@ -659,7 +673,7 @@ fn format_hms_ms() -> String {
     format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}Z")
 }
 
-fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -685,6 +699,48 @@ fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn url_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_pairs(target: &str) -> Vec<(String, String)> {
+    let Some((_, q)) = target.split_once('?') else {
+        return Vec::new();
+    };
+    q.split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((url_decode(k), url_decode(v)))
+        })
+        .collect()
 }
 
 pub fn spawn_http_server(
@@ -713,20 +769,48 @@ pub fn spawn_http_server(
     }))
 }
 
-fn handle_client(stream: &mut std::net::TcpStream, control: &ControlState) {
-    let mut buf = [0u8; 2048];
+fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) {
+    let mut buf = [0u8; 4096];
     let Ok(n) = stream.read(&mut buf) else {
         return;
     };
     if n == 0 {
         return;
-    }
+    };
     let req = String::from_utf8_lossy(&buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
+
+    if method == "GET" && (path == "/api/touchly/capture.csv" || path == "/api/touchly/capture.pcap") {
+        let ext = if path.ends_with(".pcap") { "pcap" } else { "csv" };
+        let ctype = if ext == "pcap" {
+            "application/vnd.tcpdump.pcap"
+        } else {
+            "text/csv; charset=utf-8"
+        };
+        match control.touchly().read_capture_file(ext) {
+            Ok((fname, data)) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+                    data.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&data);
+            }
+            Err(err) => {
+                let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err));
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+        return;
+    }
 
     let (status, content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -890,6 +974,110 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &ControlState) {
                 format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
             ),
         },
+        ("GET", "/api/touchly/status") => (
+            "200 OK",
+            "application/json",
+            control.touchly().status_json(),
+        ),
+        ("POST", "/api/touchly/config") => {
+            let pairs = query_pairs(target);
+            match control.touchly().update_config(&pairs, control) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/touchly/vh-devices") => {
+            let vids = query_param(target, "vids").map(url_decode).unwrap_or_default();
+            match control.touchly().set_vh_allowed_devices(&vids, control) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/touchly/action") => {
+            let cmd = query_param(target, "cmd").unwrap_or("");
+            match control.touchly().run_touch_action(cmd, control) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/touchly/daemon") => {
+            let cmd = query_param(target, "cmd").unwrap_or("");
+            let filter = query_param(target, "filter").map(url_decode);
+            let res = match cmd {
+                "start" => control.touchly().start_daemon(control),
+                "stop" => control.touchly().stop_daemon(control),
+                "arm" => control.touchly().send_daemon_cmd("arm", filter.as_deref(), control),
+                "trigger" => control.touchly().send_daemon_cmd("start", filter.as_deref(), control),
+                "cancel" => control.touchly().send_daemon_cmd("stop", None, control),
+                _ => Err("Expected cmd=start|stop|arm|trigger|cancel".to_string()),
+            };
+            match res {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/touchly/usbmon") => {
+            let act = query_param(target, "action").unwrap_or("");
+            match control.touchly().control_usbmon(act, control) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/touchly/power") => {
+            let act = query_param(target, "action").unwrap_or("");
+            match control.touchly().control_usb_power(act, control) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
         _ => ("404 Not Found", "application/json", "{\"error\":\"not found\"}".to_string()),
     };
 
@@ -946,7 +1134,12 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .kv .k { color: #94a3b8; }
   .kv .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #f1f5f9; word-break: break-all; }
   .field-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 9px; font-size: 0.85rem; color: #cbd5e1; }
-  input[type="number"] { width: 86px; padding: 5px 8px; border-radius: 8px; border: 1px solid #334155; background: #0b1120; color: #f8fafc; font-family: monospace; }
+  input[type="number"], input[type="text"], select { padding: 5px 8px; border-radius: 8px; border: 1px solid #334155; background: #0b1120; color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
+  input[type="number"] { width: 82px; }
+  .usb-dev-list { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .usb-dev-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px; background: #0b1120; border: 1px solid #1e293b; border-radius: 8px; font-size: 0.77rem; }
+  .usb-dev-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e2e8f0; word-break: break-word; }
+  .sub-hdr { margin-top: 12px; padding-top: 10px; border-top: 1px solid #1f2937; font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #93c5fd; }
   .console-wrap { display: flex; flex-direction: column; height: calc(100vh - 96px); min-height: 540px; }
   .console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
   .console-toolbar .controls { display: flex; align-items: center; gap: 10px; font-size: 0.83rem; }
@@ -954,6 +1147,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   pre#logBox { flex: 1; margin: 0; padding: 13px; background: #050811; border: 1px solid #1e293b; border-radius: 10px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.46; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
   .l-ctap { color: #38bdf8; }
   .l-opensk { color: #a78bfa; }
+  .l-touchly { color: #fbbf24; }
   .l-event { color: #34d399; }
   .l-err { color: #f87171; }
 </style>
@@ -1057,6 +1251,104 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </div>
     </div>
 
+    <div class="card" id="touchlyCard" style="display:none">
+      <h2>Physical Authenticator &amp; Touchly Scripts</h2>
+      <div style="font-size:0.77rem;color:#94a3b8;line-height:1.4;margin-bottom:8px">
+        Configure &amp; drive physical USB authenticators plugged into this Pi (<code id="tlDir">~/touchly</code>): VirtualHere device filter, <code>touch.py</code> capacitive touch waveform, <code>pi_usbmon_capture.py</code>, and <code>uhubctl</code> port power.
+      </div>
+
+      <div class="sub-hdr" style="margin-top:6px;padding-top:0;border-top:none">Attached Physical USB Devices</div>
+      <div id="tlUsbList" class="usb-dev-list">
+        <div class="usb-dev-row"><span class="usb-dev-meta" style="color:#64748b">Scanning USB buses...</span></div>
+      </div>
+
+      <div class="sub-hdr">VirtualHere AllowedDevices Filter (<span id="tlVhBadge">18d1</span>)</div>
+      <div class="row" style="margin-top:6px">
+        <button id="vhAllow1050" class="btn-sec btn-sm" style="flex:1" onclick="setVhAllowed('1050')">YubiKey (1050)</button>
+        <button id="vhAllow18d1" class="btn-sec btn-sm" style="flex:1" onclick="setVhAllowed('18d1')">FIDOn't (18d1)</button>
+        <button id="vhAllowBoth" class="btn-sec btn-sm" style="flex:1" onclick="setVhAllowed('1050,18d1')">Both</button>
+        <button id="vhAllowAll" class="btn-sec btn-sm" style="flex:1" onclick="setVhAllowed('all')">All (*)</button>
+      </div>
+      <div class="field-row" style="margin-top:6px">
+        <span>Custom VID(s):</span>
+        <div style="display:flex;gap:6px">
+          <input id="tlCustomVid" type="text" style="width:128px" placeholder="e.g. 1050,096e">
+          <button class="btn-sec btn-sm" onclick="applyCustomVid()">Apply &amp; Restart VH</button>
+        </div>
+      </div>
+
+      <div class="sub-hdr">Capacitive Touch Script (<code>touch.py</code>)</div>
+      <div class="field-row">
+        <span>BCM GPIO Pin (<code>--pin</code>):</span>
+        <input id="tlPin" class="tl-inp" type="number" min="0" max="31" step="1" value="21">
+      </div>
+      <div class="field-row">
+        <span>Waveform (<code>--mode</code>):</span>
+        <select id="tlMode" class="tl-inp">
+          <option value="chirp">chirp (Pulse-Matched 4.5-250us)</option>
+          <option value="virtual-finger">virtual-finger (OUTPUT LOW Pass 0)</option>
+          <option value="legacy-chirp">legacy-chirp (Core Band v2)</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <span>Hold / Interval / Max (s):</span>
+        <div style="display:flex;gap:5px">
+          <input id="tlHold" class="tl-inp" type="number" min="0.05" max="15" step="0.05" value="1.70" style="width:66px" title="Hold duration (s)">
+          <input id="tlInterval" class="tl-inp" type="number" min="0.25" max="15" step="0.05" value="0.45" style="width:66px" title="High-Z release interval (s)">
+          <input id="tlMaxDur" class="tl-inp" type="number" min="1" max="120" step="1" value="25.0" style="width:66px" title="Max session duration (s)">
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn-sec btn-sm" style="flex:1" onclick="saveTouchlyCfg()">Save Script Config</button>
+        <button class="btn-sec btn-sm" style="flex:1" onclick="post('/api/touchly/action?cmd=status')">Check GPIO Backend</button>
+      </div>
+      <div class="row">
+        <button class="btn-touch btn-sm" style="flex:1;padding:9px" onclick="post('/api/touchly/action?cmd=touch')">Touch Once</button>
+        <button class="btn-sec btn-sm" style="flex:1" onclick="post('/api/touchly/action?cmd=repeat')">Repeat Touch</button>
+        <button class="btn-sec btn-sm" style="flex:1" onclick="post('/api/touchly/action?cmd=release')">Release (High-Z)</button>
+      </div>
+      <div class="svc-box">
+        <div class="svc-line">
+          <span><code>touch.py daemon</code> <span id="tlDaemonPill" class="pill off">STOPPED</span></span>
+          <div class="svc-btns">
+            <button class="btn-sec btn-sm" onclick="post('/api/touchly/daemon?cmd=start')">Start</button>
+            <button class="btn-sec btn-sm" onclick="post('/api/touchly/daemon?cmd=arm')" title="Wait in High-Z until usbmon sees UP_NEEDED">ARM</button>
+            <button class="btn-sec btn-sm" onclick="post('/api/touchly/daemon?cmd=stop')">Stop</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sub-hdr">USB Monitor &amp; Capture (<code>pi_usbmon_capture.py</code>)</div>
+      <div class="field-row">
+        <span>Bus / Min Dev#:</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input id="tlBus" class="tl-inp" type="number" min="0" max="16" step="1" value="0" style="width:60px" title="0 = all buses (/dev/usbmon0)">
+          <input id="tlMinDev" class="tl-inp" type="number" min="1" max="127" step="1" value="2" style="width:60px" title="Minimum USB device number">
+          <label style="font-size:0.76rem"><input id="tlAllUsb" class="tl-inp" type="checkbox"> All USB</label>
+          <label style="font-size:0.76rem"><input id="tlPcap" class="tl-inp" type="checkbox"> .pcap</label>
+        </div>
+      </div>
+      <div class="svc-box">
+        <div class="svc-line">
+          <span><code>usbmon</code> <span id="tlUsbmonPill" class="pill off">STOPPED</span></span>
+          <div class="svc-btns">
+            <button class="btn-sec btn-sm" onclick="startUsbmon()">Start</button>
+            <button class="btn-sec btn-sm" onclick="post('/api/touchly/usbmon?action=stop')">Stop</button>
+            <button id="btnDlCsv" class="btn-sec btn-sm" style="display:none" onclick="window.location='/api/touchly/capture.csv'">CSV</button>
+            <button id="btnDlPcap" class="btn-sec btn-sm" style="display:none" onclick="window.location='/api/touchly/capture.pcap'">PCAP</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sub-hdr">Physical Pi USB Port Power (<code>uhubctl</code>)</div>
+      <div class="row">
+        <button class="btn-sec btn-sm" style="flex:1.3" onclick="post('/api/touchly/power?action=cycle')">Cycle Ports (2s)</button>
+        <button class="btn-sec btn-sm" style="flex:1" onclick="post('/api/touchly/power?action=off')">Power Off</button>
+        <button class="btn-sec btn-sm" style="flex:1" onclick="post('/api/touchly/power?action=on')">Power On</button>
+        <button class="btn-sec btn-sm" style="flex:1" onclick="post('/api/touchly/power?action=status')">Status</button>
+      </div>
+    </div>
+
     <div class="card" style="margin-bottom:0">
       <h2>Authenticator State Inspector</h2>
       <div class="kv">
@@ -1089,13 +1381,20 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <script>
 let lastSeq = 0;
 let delayEdited = false;
+let tlEdited = false;
+let lastUsbSig = '';
 document.getElementById('autoDelay').addEventListener('focus', () => { delayEdited = true; });
 document.getElementById('autoDelay').addEventListener('blur', () => { delayEdited = false; });
+for (const el of document.querySelectorAll('.tl-inp')) {
+  el.addEventListener('focus', () => { tlEdited = true; });
+  el.addEventListener('blur', () => { tlEdited = false; });
+}
 
 function colorizeLine(text) {
   const span = document.createElement('div');
   if (text.includes('[ctap]')) span.className = 'l-ctap';
   else if (text.includes('[opensk]')) span.className = 'l-opensk';
+  else if (text.includes('[touchly')) span.className = 'l-touchly';
   else if (text.includes('ERR') || text.includes('failed') || text.includes('Error')) span.className = 'l-err';
   else if (text.includes('[event]')) span.className = 'l-event';
   span.textContent = text;
@@ -1207,6 +1506,104 @@ async function pollStatus() {
       : 'Missing';
     document.getElementById('stCnt').textContent = a.signature_counter;
     document.getElementById('stEvent').textContent = s.last_event;
+
+    const tl = s.touchly;
+    const tlCard = document.getElementById('touchlyCard');
+    if (tl && tl.available) {
+      tlCard.style.display = '';
+      document.getElementById('tlDir').textContent = tl.dir || '~/touchly';
+      const vhAll = tl.vh_allowed || 'all';
+      document.getElementById('tlVhBadge').textContent = vhAll;
+      document.getElementById('vhAllow1050').className = 'btn-sec btn-sm' + (vhAll === '1050' ? ' active' : '');
+      document.getElementById('vhAllow18d1').className = 'btn-sec btn-sm' + (vhAll === '18d1' ? ' active' : '');
+      document.getElementById('vhAllowBoth').className = 'btn-sec btn-sm' + (vhAll === '1050,18d1' || vhAll === '18d1,1050' ? ' active' : '');
+      document.getElementById('vhAllowAll').className = 'btn-sec btn-sm' + (vhAll === 'all' ? ' active' : '');
+
+      if (!tlEdited && tl.config) {
+        document.getElementById('tlPin').value = tl.config.pin;
+        document.getElementById('tlMode').value = tl.config.mode;
+        document.getElementById('tlHold').value = Number(tl.config.hold_sec).toFixed(2);
+        document.getElementById('tlInterval').value = Number(tl.config.interval_sec).toFixed(2);
+        document.getElementById('tlMaxDur').value = Number(tl.config.max_duration_sec).toFixed(1);
+        document.getElementById('tlBus').value = tl.config.usbmon_bus;
+        document.getElementById('tlMinDev').value = tl.config.usbmon_min_devnum;
+        document.getElementById('tlAllUsb').checked = Boolean(tl.config.usbmon_all_usb);
+        document.getElementById('tlPcap').checked = Boolean(tl.config.usbmon_pcap);
+      }
+
+      const dPill = document.getElementById('tlDaemonPill');
+      if (tl.daemon_running) {
+        dPill.textContent = tl.daemon_ready ? `READY (${tl.daemon_backend})` : 'STARTING';
+        dPill.className = 'pill on';
+      } else if (tl.external_daemon) {
+        dPill.textContent = 'EXTERNAL (SSH)';
+        dPill.className = 'pill on';
+      } else {
+        dPill.textContent = 'STOPPED';
+        dPill.className = 'pill off';
+      }
+
+      const uPill = document.getElementById('tlUsbmonPill');
+      uPill.textContent = tl.usbmon_running ? 'CAPTURING' : 'STOPPED';
+      uPill.className = 'pill ' + (tl.usbmon_running ? 'on' : 'off');
+
+      const btnCsv = document.getElementById('btnDlCsv');
+      if (tl.csv_bytes > 0) {
+        btnCsv.style.display = '';
+        btnCsv.textContent = `CSV (${Math.max(1, Math.round(tl.csv_bytes / 1024))}K)`;
+      } else {
+        btnCsv.style.display = 'none';
+      }
+      const btnPcap = document.getElementById('btnDlPcap');
+      if (tl.pcap_bytes > 0) {
+        btnPcap.style.display = '';
+        btnPcap.textContent = `PCAP (${Math.max(1, Math.round(tl.pcap_bytes / 1024))}K)`;
+      } else {
+        btnPcap.style.display = 'none';
+      }
+
+      const devs = tl.usb_devices || [];
+      const sig = JSON.stringify(devs);
+      if (sig !== lastUsbSig) {
+        lastUsbSig = sig;
+        const listEl = document.getElementById('tlUsbList');
+        listEl.innerHTML = '';
+        if (devs.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'usb-dev-row';
+          empty.innerHTML = '<span class="usb-dev-meta" style="color:#64748b">No external physical USB devices plugged in</span>';
+          listEl.appendChild(empty);
+        } else {
+          for (const d of devs) {
+            const row = document.createElement('div');
+            row.className = 'usb-dev-row';
+            const meta = document.createElement('span');
+            meta.className = 'usb-dev-meta';
+            const label = [d.manufacturer, d.product].filter(Boolean).join(' ') || 'USB Device';
+            meta.textContent = `Bus ${d.bus} Dev ${d.dev} • ${d.vid}:${d.pid} • ${label}`;
+            const btns = document.createElement('div');
+            btns.className = 'svc-btns';
+            const bVh = document.createElement('button');
+            bVh.className = 'btn-sec btn-sm';
+            bVh.textContent = 'Share VH';
+            bVh.title = `Set VirtualHere AllowedDevices=${d.vid}`;
+            bVh.onclick = () => setVhAllowed(d.vid);
+            const bMon = document.createElement('button');
+            bMon.className = 'btn-sec btn-sm';
+            bMon.textContent = 'Use Bus';
+            bMon.title = `Target Bus ${d.bus}, Dev >= ${d.dev} in usbmon`;
+            bMon.onclick = () => selectUsbmonTarget(d.bus, d.dev);
+            btns.appendChild(bVh);
+            btns.appendChild(bMon);
+            row.appendChild(meta);
+            row.appendChild(btns);
+            listEl.appendChild(row);
+          }
+        }
+      }
+    } else {
+      tlCard.style.display = 'none';
+    }
   } catch (_) {}
 }
 
@@ -1277,6 +1674,40 @@ function copyLogs() {
 }
 function copyHint() {
   navigator.clipboard.writeText(document.getElementById('connHint').textContent);
+}
+function buildTouchlyQuery() {
+  const q = new URLSearchParams({
+    pin: document.getElementById('tlPin').value || '21',
+    mode: document.getElementById('tlMode').value || 'chirp',
+    hold_sec: document.getElementById('tlHold').value || '1.70',
+    interval_sec: document.getElementById('tlInterval').value || '0.45',
+    max_duration_sec: document.getElementById('tlMaxDur').value || '25.0',
+    usbmon_bus: document.getElementById('tlBus').value || '0',
+    usbmon_min_devnum: document.getElementById('tlMinDev').value || '2',
+    usbmon_all_usb: document.getElementById('tlAllUsb').checked ? '1' : '0',
+    usbmon_pcap: document.getElementById('tlPcap').checked ? '1' : '0',
+  });
+  return q.toString();
+}
+async function saveTouchlyCfg() {
+  await post('/api/touchly/config?' + buildTouchlyQuery());
+}
+async function startUsbmon() {
+  await fetch('/api/touchly/config?' + buildTouchlyQuery(), { method: 'POST' });
+  await post('/api/touchly/usbmon?action=start');
+}
+async function selectUsbmonTarget(bus, dev) {
+  document.getElementById('tlBus').value = String(bus);
+  document.getElementById('tlMinDev').value = String(dev);
+  await saveTouchlyCfg();
+}
+async function setVhAllowed(vids) {
+  await post('/api/touchly/vh-devices?vids=' + encodeURIComponent(vids));
+}
+async function applyCustomVid() {
+  const v = document.getElementById('tlCustomVid').value.trim();
+  if (!v) return;
+  await setVhAllowed(v);
 }
 
 pollStatus();

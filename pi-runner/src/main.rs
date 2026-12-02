@@ -32,6 +32,7 @@ struct Args {
     led_pin: Option<u32>,
     gpio_active_low: bool,
     gadget_script: PathBuf,
+    touchly_dir: Option<PathBuf>,
     debug_ctap: bool,
 }
 
@@ -52,6 +53,7 @@ impl Default for Args {
             led_pin: None,
             gpio_active_low: true,
             gadget_script: PathBuf::from("/usr/local/bin/fidont-usb-gadget.sh"),
+            touchly_dir: None,
             debug_ctap: false,
         }
     }
@@ -128,6 +130,14 @@ fn parse_args() -> Args {
             "--gadget-script" => {
                 args.gadget_script = PathBuf::from(next_val(&mut it, "--gadget-script"))
             }
+            "--touchly-dir" => {
+                let v = next_val(&mut it, "--touchly-dir");
+                args.touchly_dir = if v == "none" || v.is_empty() {
+                    Some(PathBuf::from("/nonexistent-touchly"))
+                } else {
+                    Some(PathBuf::from(v))
+                };
+            }
             "--debug" => args.debug_ctap = true,
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -168,6 +178,7 @@ fn print_usage() {
            --led-pin <BCM|none>      Optional BCM GPIO pin for status/wink LED (default: none)\n\
            --gpio-active-high        Treat GPIO button as active-high (default: active-low to GND with pull-up)\n\
            --gadget-script <PATH>    Path to fidont-usb-gadget.sh (default: /usr/local/bin/fidont-usb-gadget.sh)\n\
+           --touchly-dir <DIR|none>  Path to Touchly physical authenticator scripts (default: auto-detect ~/touchly)\n\
            --debug                   Enable verbose OpenSK CTAP debug logging at startup"
     );
 }
@@ -223,6 +234,9 @@ fn main() {
         args.debug_ctap,
         args.gadget_script.clone(),
     ));
+    if let Some(ref td) = args.touchly_dir {
+        control.set_touchly_dir(Some(td.clone()));
+    }
     control.set_ccid_policy(args.ccid_security);
     control
         .ccid_allow_admin

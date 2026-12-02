@@ -238,8 +238,15 @@ Useful when Wi-Fi or corporate switch policies block bridged guest MAC addresses
 | `GET /api/logs?since=<seq>` | Poll structured in-memory log ring buffer (latest `500` lines) |
 | `POST /api/logs/clear` | Clear the in-memory log ring buffer |
 | `POST /api/power-cycle` | Unbind/rebind UDC and trigger CTAP cold boot |
-| `POST /api/cold-boot` | Reset ephemeral CTAP RAM state while preserving `/var/lib/fidont/store.bin` |
-| `POST /api/factory-reset` | Wipe `/var/lib/fidont/store.bin` and restart clean |
+| `POST /api/soft-reboot` | Reset ephemeral CTAP RAM state while preserving `/var/lib/fidont/store.bin` |
+| `POST /api/factory-reset` | Wipe stored credentials, PIN & `largeBlobs` while keeping provisioned certs |
+| `GET /api/touchly/status` | Physical USB devices (`lsusb`/sysfs), VirtualHere `AllowedDevices`, and Touchly script state on Raspberry Pi hosts |
+| `POST /api/touchly/config` | Persist `touch.py` (`--pin`, `--mode`, `--hold`, `--interval`, `--max-duration`) & `pi_usbmon_capture.py` flags to `/etc/default/touchly` and `~/touchly/touchly.env` |
+| `POST /api/touchly/vh-devices?vids=...` | Safely stop `vhusbd`, update `AllowedDevices=` (`1050`, `18d1`, `all`, or custom VIDs), and restart VirtualHere |
+| `POST /api/touchly/action?cmd=touch\|repeat\|release\|status` | Trigger `touch.py` capacitive touch actions on the attached physical authenticator |
+| `POST /api/touchly/daemon?cmd=start\|stop\|arm\|trigger\|cancel` | Control managed `touch.py daemon` (`ARM` pre-arms until `usbmon` sees `UP_NEEDED`) |
+| `POST /api/touchly/usbmon?action=start\|stop\|restart` | Control background `pi_usbmon_capture.py` monitor (+ `GET /api/touchly/capture.csv` / `.pcap` downloads) |
+| `POST /api/touchly/power?action=status\|cycle\|off\|on` | Control physical Pi USB socket VBUS power via `power` / `uhubctl` |
 
 ### Where Logs Go
 To keep the stripped disk image tiny and wear-free, logs are stored strictly in RAM:

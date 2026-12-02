@@ -340,6 +340,14 @@ def main() -> int:
     sp_mode = sub.add_parser("usb-mode", help="Switch USB transport mode (virtualhere or usbip)")
     sp_mode.add_argument("target_mode", choices=["virtualhere", "usbip"])
 
+    sp_prof = sub.add_parser("usb-profile", help="Switch USB interface profile (composite, ccid, or hid)")
+    sp_prof.add_argument("target_profile", choices=["composite", "ccid", "hid"])
+
+    sp_sec = sub.add_parser("ccid-security", help="Set CCID secure channel policy (optional, require-scp, require-scp11b, require-exp-pqc)")
+    sp_sec.add_argument("target_policy", choices=["optional", "require-scp", "require-scp11b", "require-exp-pqc"])
+
+    sub.add_parser("scp-trust-anchor", help="Fetch provisioned SCP11b / EXP-GP-KEM Root CA DER certificates")
+
     sp_up = sub.add_parser("up-mode", help="Switch User Presence mode (interactive or auto)")
     sp_up.add_argument("target_up", choices=["interactive", "auto"])
 
@@ -371,6 +379,15 @@ def main() -> int:
         return 0
     if args.subcmd == "usb-mode":
         print(json.dumps(http_json(f"{base}/api/usb-mode?mode={args.target_mode}", method="POST"), indent=2))
+        return 0
+    if args.subcmd == "usb-profile":
+        print(json.dumps(http_json(f"{base}/api/usb-profile?profile={args.target_profile}", method="POST"), indent=2))
+        return 0
+    if args.subcmd == "ccid-security":
+        print(json.dumps(http_json(f"{base}/api/ccid-security?policy={args.target_policy}", method="POST"), indent=2))
+        return 0
+    if args.subcmd == "scp-trust-anchor":
+        print(json.dumps(http_json(f"{base}/api/scp-trust-anchor"), indent=2))
         return 0
     if args.subcmd == "up-mode":
         print(json.dumps(http_json(f"{base}/api/mode?up={args.target_up}", method="POST"), indent=2))

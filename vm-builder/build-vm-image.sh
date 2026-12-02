@@ -101,8 +101,8 @@ KVER="$(ls -1 "$ROOTFS/lib/modules" | head -n 1)"
 echo "==> [${ARCH}] Kernel version: ${KVER}"
 
 # Verify essential USB gadget/IP + multi-VM storage/network modules exist
-chroot "$ROOTFS" modinfo -k "$KVER" libcomposite usb_f_hid usbip-core usbip-vudc vhci-hcd virtio_blk virtio_net nvme vmxnet3 >/dev/null
-echo "    Verified USB/IP, VirtIO, NVMe, and VMXNET3 kernel modules."
+chroot "$ROOTFS" modinfo -k "$KVER" libcomposite usb_f_hid usb_f_fs usbip-core usbip-vudc vhci-hcd virtio_blk virtio_net nvme vmxnet3 >/dev/null
+echo "    Verified USB/IP, FunctionFS (CCID), VirtIO, NVMe, and VMXNET3 kernel modules."
 
 echo "==> [${ARCH}] Building standalone UEFI GRUB (${EFI_BOOT_NAME}) inside chroot..."
 mkdir -p "$WORK_DIR/esp_tree/EFI/BOOT"
@@ -265,7 +265,10 @@ EOF
 cat > "$ROOTFS/etc/default/fidont-pi" <<EOF
 # FIDOn't Multi-Hypervisor Virtual Appliance Configuration (${ARCH})
 # Modes: virtualhere | usbip
+# Profiles: composite (CTAPHID + CCID) | ccid | hid
 FIDONT_USB_MODE=virtualhere
+FIDONT_USB_PROFILE=composite
+FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
 FIDONT_UP_MODE=interactive
 FIDONT_HTTP_ADDR=0.0.0.0:8080
 FIDONT_GPIO_PIN=none
@@ -351,7 +354,7 @@ Wants=fidont-usb-gadget.service
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/fidont-pi
-ExecStart=/bin/bash -c 'exec /usr/local/bin/fidont-pi --hid-device /dev/hidg0 --store /var/lib/fidont/store.bin --up-mode "${FIDONT_UP_MODE:-interactive}" --http-addr "${FIDONT_HTTP_ADDR:-0.0.0.0:8080}" --gpio-pin "${FIDONT_GPIO_PIN:-none}" --led-pin "${FIDONT_LED_PIN:-none}" ${FIDONT_EXTRA_ARGS:-}'
+ExecStart=/bin/bash -c 'exec /usr/local/bin/fidont-pi --hid-device /dev/hidg0 --ccid-ffs-dir "${FIDONT_CCID_FFS_DIR:-/dev/ffs-ccid}" --store /var/lib/fidont/store.bin --up-mode "${FIDONT_UP_MODE:-interactive}" --http-addr "${FIDONT_HTTP_ADDR:-0.0.0.0:8080}" --gpio-pin "${FIDONT_GPIO_PIN:-none}" --led-pin "${FIDONT_LED_PIN:-none}" ${FIDONT_EXTRA_ARGS:-}'
 Restart=always
 RestartSec=1
 

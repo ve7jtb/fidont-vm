@@ -39,9 +39,40 @@ impl UpMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CcidSecurityPolicy {
+    Optional = 0,
+    RequireScp = 1,
+    RequireScp11b = 2,
+    RequireExpPqc = 3,
+}
+
+impl CcidSecurityPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CcidSecurityPolicy::Optional => "optional",
+            CcidSecurityPolicy::RequireScp => "require-scp",
+            CcidSecurityPolicy::RequireScp11b => "require-scp11b",
+            CcidSecurityPolicy::RequireExpPqc => "require-exp-pqc",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "optional" | "allow-clear" | "any" => Some(CcidSecurityPolicy::Optional),
+            "require-scp" | "scp" => Some(CcidSecurityPolicy::RequireScp),
+            "require-scp11b" | "scp11b" | "scp11" => Some(CcidSecurityPolicy::RequireScp11b),
+            "require-exp-pqc" | "exp-pqc" | "pqc" => Some(CcidSecurityPolicy::RequireExpPqc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpDecision {
     Approve,
     Decline,
+    Cancel,
 }
 
 #[derive(Clone, Debug)]
@@ -95,16 +126,22 @@ impl Default for LogRing {
 
 pub struct ControlState {
     up_mode: AtomicU8,
+    ccid_policy: AtomicU8,
+    saved_ccid_policy: AtomicU8,
+    pub ccid_allow_admin: AtomicBool,
     pub auto_delay_ms: AtomicU64,
     pub debug_enabled: AtomicBool,
     pub waiting_for_up: AtomicBool,
     pub winking: AtomicBool,
     pub shutdown: AtomicBool,
     pub hid_connected: AtomicBool,
+    pub ccid_connected: AtomicBool,
     pub cold_boot_requested: AtomicBool,
     pub factory_reset_requested: AtomicBool,
     pending_decision: Mutex<Option<(UpDecision, Instant)>>,
     last_event: Mutex<String>,
+    active_scp: Mutex<String>,
+    scp_trust_anchors_json: Mutex<String>,
     gpio_button_info: Mutex<Option<String>>,
     snapshot: Mutex<AuthenticatorSnapshot>,
     logs: Mutex<LogRing>,
@@ -116,22 +153,90 @@ impl ControlState {
     pub fn new(up_mode: UpMode, auto_delay_ms: u64, debug_enabled: bool, gadget_script: PathBuf) -> Self {
         Self {
             up_mode: AtomicU8::new(up_mode as u8),
+            ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
+            saved_ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
+            ccid_allow_admin: AtomicBool::new(false),
             auto_delay_ms: AtomicU64::new(auto_delay_ms),
             debug_enabled: AtomicBool::new(debug_enabled),
             waiting_for_up: AtomicBool::new(false),
             winking: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             hid_connected: AtomicBool::new(false),
+            ccid_connected: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
             factory_reset_requested: AtomicBool::new(false),
             pending_decision: Mutex::new(None),
             last_event: Mutex::new("Started".to_string()),
+            active_scp: Mutex::new("none".to_string()),
+            scp_trust_anchors_json: Mutex::new("{}".to_string()),
             gpio_button_info: Mutex::new(None),
             snapshot: Mutex::new(AuthenticatorSnapshot::default()),
             logs: Mutex::new(LogRing::default()),
             boot_instant: Instant::now(),
             gadget_script,
         }
+    }
+
+    pub fn ccid_policy(&self) -> CcidSecurityPolicy {
+        match self.ccid_policy.load(Ordering::Relaxed) {
+            1 => CcidSecurityPolicy::RequireScp,
+            2 => CcidSecurityPolicy::RequireScp11b,
+            3 => CcidSecurityPolicy::RequireExpPqc,
+            _ => CcidSecurityPolicy::Optional,
+        }
+    }
+
+    pub fn set_ccid_policy(&self, policy: CcidSecurityPolicy) {
+        self.ccid_policy.store(policy as u8, Ordering::Relaxed);
+        if !self.ccid_allow_admin.load(Ordering::Relaxed) {
+            self.saved_ccid_policy.store(policy as u8, Ordering::Relaxed);
+        }
+        self.record_event(&format!("CCID security policy set to {}", policy.as_str()));
+    }
+
+    pub fn is_conformance_mode(&self) -> bool {
+        self.up_mode() == UpMode::Auto
+            && self.ccid_allow_admin.load(Ordering::Relaxed)
+            && self.ccid_policy() == CcidSecurityPolicy::Optional
+    }
+
+    pub fn set_conformance_mode(&self, enable: bool) {
+        if enable {
+            if !self.is_conformance_mode() {
+                self.saved_ccid_policy
+                    .store(self.ccid_policy.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            self.up_mode.store(UpMode::Auto as u8, Ordering::Relaxed);
+            self.auto_delay_ms.store(0, Ordering::Relaxed);
+            self.ccid_allow_admin.store(true, Ordering::Relaxed);
+            self.ccid_policy
+                .store(CcidSecurityPolicy::Optional as u8, Ordering::Relaxed);
+            self.record_event(
+                "Conformance Test Mode ENABLED (Auto-UP=0ms, CCID admin=allowed, CCID policy=optional)",
+            );
+        } else {
+            let restored = self.saved_ccid_policy.load(Ordering::Relaxed);
+            self.ccid_policy.store(restored, Ordering::Relaxed);
+            self.ccid_allow_admin.store(false, Ordering::Relaxed);
+            self.up_mode
+                .store(UpMode::Interactive as u8, Ordering::Relaxed);
+            self.record_event(&format!(
+                "Conformance Test Mode DISABLED (Interactive UP, CCID ceremony-only, policy={})",
+                self.ccid_policy().as_str()
+            ));
+        }
+    }
+
+    pub fn set_active_scp(&self, label: &str) {
+        *self.active_scp.lock().unwrap() = label.to_string();
+    }
+
+    pub fn set_scp_trust_anchors_json(&self, json: String) {
+        *self.scp_trust_anchors_json.lock().unwrap() = json;
+    }
+
+    pub fn scp_trust_anchors_json(&self) -> String {
+        self.scp_trust_anchors_json.lock().unwrap().clone()
     }
 
     pub fn up_mode(&self) -> UpMode {
@@ -222,6 +327,11 @@ impl ControlState {
     pub fn decline_up(&self, source: &str) {
         *self.pending_decision.lock().unwrap() = Some((UpDecision::Decline, Instant::now()));
         self.record_event(&format!("Decline triggered via {source}"));
+    }
+
+    pub fn cancel_up(&self, source: &str) {
+        *self.pending_decision.lock().unwrap() = Some((UpDecision::Cancel, Instant::now()));
+        self.record_event(&format!("UP check cancelled via {source}"));
     }
 
     pub fn take_up_decision(&self) -> Option<UpDecision> {
@@ -327,8 +437,52 @@ impl ControlState {
         }
     }
 
+    pub fn switch_usb_profile(&self, profile: &str) -> Result<String, String> {
+        if !matches!(profile, "composite" | "ccid" | "hid") {
+            return Err("profile must be 'composite', 'ccid', or 'hid'".to_string());
+        }
+        self.record_event(&format!("Switching USB interface profile to '{profile}'..."));
+        self.cold_boot_requested.store(true, Ordering::SeqCst);
+
+        if let Ok(existing) = fs::read_to_string("/etc/default/fidont-pi") {
+            let mut found = false;
+            let mut updated: Vec<String> = existing
+                .lines()
+                .map(|l| {
+                    if l.starts_with("FIDONT_USB_PROFILE=") {
+                        found = true;
+                        format!("FIDONT_USB_PROFILE={profile}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            if !found {
+                updated.push(format!("FIDONT_USB_PROFILE={profile}"));
+            }
+            let _ = fs::write("/etc/default/fidont-pi", updated.join("\n") + "\n");
+        }
+
+        let output = Command::new(&self.gadget_script)
+            .args(["set-profile", profile])
+            .output()
+            .map_err(|e| format!("Failed to run {}: {e}", self.gadget_script.display()))?;
+        if output.status.success() {
+            let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            self.record_event(&format!("USB profile active: {profile}"));
+            Ok(if msg.is_empty() { "ok".to_string() } else { msg })
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !err.is_empty() { err } else { out };
+            self.push_log(format!("[usb] Profile switch failed: {detail}"));
+            Err(detail)
+        }
+    }
+
     pub fn status_json(&self) -> String {
         let last_event = json_escape(&self.last_event.lock().unwrap());
+        let active_scp = json_escape(&self.active_scp.lock().unwrap());
         let gpio = json_escape(
             &self
                 .gpio_button_info
@@ -344,6 +498,9 @@ impl ControlState {
         let usb_mode = fs::read_to_string("/run/fidont-usb-mode")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
+        let usb_profile = fs::read_to_string("/run/fidont-usb-profile")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "composite".to_string());
         let usb_udc = fs::read_to_string("/sys/kernel/config/usb_gadget/fidont/UDC")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "none".to_string());
@@ -354,20 +511,26 @@ impl ControlState {
         let uptime_sec = self.boot_instant.elapsed().as_secs();
 
         format!(
-            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"usb_mode\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             json_escape(&hostname),
             json_escape(&ip_addr),
             gadget_capable,
             vh_running,
             usbipd_running,
             vhci_loopback,
+            self.is_conformance_mode(),
             self.up_mode().as_str(),
             self.auto_delay_ms.load(Ordering::Relaxed),
             self.debug_enabled.load(Ordering::Relaxed),
             self.waiting_for_up.load(Ordering::Relaxed),
             self.winking.load(Ordering::Relaxed),
             self.hid_connected.load(Ordering::Relaxed),
+            self.ccid_connected.load(Ordering::Relaxed),
+            self.ccid_policy().as_str(),
+            self.ccid_allow_admin.load(Ordering::Relaxed),
+            active_scp,
             json_escape(&usb_mode),
+            json_escape(&usb_profile),
             json_escape(&usb_udc),
             gpio,
             uptime_sec,
@@ -570,6 +733,11 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &ControlState) {
             ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
         }
         ("GET", "/api/status") => ("200 OK", "application/json", control.status_json()),
+        ("GET", "/api/scp-trust-anchor") => (
+            "200 OK",
+            "application/json",
+            control.scp_trust_anchors_json(),
+        ),
         ("GET", "/api/logs") => {
             let since = query_param(target, "since")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -644,6 +812,56 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &ControlState) {
                 ),
             }
         }
+        ("POST", "/api/usb-profile") => {
+            let profile = query_param(target, "profile").unwrap_or("");
+            match control.switch_usb_profile(profile) {
+                Ok(detail) => (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"detail\":\"{}\"}}", json_escape(&detail)),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
+                ),
+            }
+        }
+        ("POST", "/api/ccid-security") => {
+            let pol = query_param(target, "policy").unwrap_or("");
+            if let Some(p) = CcidSecurityPolicy::parse(pol) {
+                control.set_ccid_policy(p);
+                ("200 OK", "application/json", control.status_json())
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"error\":\"expected policy=optional|require-scp|require-scp11b|require-exp-pqc\"}".to_string(),
+                )
+            }
+        }
+        ("POST", "/api/conformance-mode") => {
+            let enable = match query_param(target, "enable") {
+                Some("true" | "1" | "on") => true,
+                Some("false" | "0" | "off") => false,
+                _ => !control.is_conformance_mode(),
+            };
+            control.set_conformance_mode(enable);
+            ("200 OK", "application/json", control.status_json())
+        }
+        ("POST", "/api/ccid-admin") => {
+            let allow = match query_param(target, "allow") {
+                Some("true" | "1" | "on") => true,
+                Some("false" | "0" | "off") => false,
+                _ => !control.ccid_allow_admin.load(Ordering::Relaxed),
+            };
+            control.ccid_allow_admin.store(allow, Ordering::Relaxed);
+            control.record_event(&format!(
+                "CCID admin/conformance commands {}",
+                if allow { "enabled" } else { "disabled (ceremony-only)" }
+            ));
+            ("200 OK", "application/json", control.status_json())
+        }
         ("POST", "/api/service") => {
             let svc = query_param(target, "target").unwrap_or("");
             let act = query_param(target, "action").unwrap_or("");
@@ -712,6 +930,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .btn-deny { background: #ef4444; color: #fff; font-size: 1rem; padding: 13px; }
   .btn-sec { background: #1e293b; color: #e2e8f0; border-color: #334155; }
   .btn-sec.active { background: #2563eb; color: #fff; border-color: #3b82f6; }
+  .btn-conf { background: #1e293b; color: #fcd34d; border-color: #b45309; padding: 11px 14px; font-size: 0.92rem; }
+  .btn-conf.active { background: #d97706; color: #0b1120; border-color: #fbbf24; font-weight: 700; }
   .btn-sm { flex: initial; padding: 5px 10px; font-size: 0.76rem; border-radius: 7px; }
   .btn-danger { background: #3f151b; color: #fca5a5; border-color: #7f1d1d; }
   .svc-box { margin-top: 10px; padding: 10px 12px; background: #0b1120; border: 1px solid #1e293b; border-radius: 10px; }
@@ -742,9 +962,12 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <div class="header">
   <h1 id="hdrTitle">FIDOn't Authenticator</h1>
   <div class="badges">
+    <span id="confBadge" class="badge warn" style="display:none">CONFORMANCE TEST MODE</span>
     <span id="upBadge" class="badge">Idle</span>
     <span id="ipBadge" class="badge">IP: -</span>
     <span id="hidBadge" class="badge">HID: ?</span>
+    <span id="ccidBadge" class="badge">CCID: ?</span>
+    <span id="scpBadge" class="badge">SCP: none</span>
     <span id="usbBadge" class="badge">USB: ?</span>
     <span id="gpioBadge" class="badge" style="display:none">GPIO: none</span>
   </div>
@@ -752,6 +975,16 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
 <div class="grid">
   <div>
+    <div class="card">
+      <h2>FIDO Conformance Test Mode</h2>
+      <div class="row" style="margin-top:0">
+        <button id="btnConfMode" class="btn-conf" onclick="toggleConformanceMode()">Enable Conformance Test Mode</button>
+      </div>
+      <div style="margin-top:8px;font-size:0.78rem;color:#94a3b8;line-height:1.4">
+        One-click preset for FIDO Conformance Tools over HID &amp; CCID: sets <code>Auto-Approve UP (0ms)</code>, <code>CCID Admin = Allowed</code>, and <code>CCID Policy = Optional</code>. Turning off restores Interactive Touch &amp; CCID Ceremony-Only mode.
+      </div>
+    </div>
+
     <div class="card">
       <h2>User Presence (Touch)</h2>
       <div class="row" style="margin-top:0">
@@ -777,6 +1010,24 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <button id="usbVh" class="btn-sec" onclick="switchUsb('virtualhere')">VirtualHere (:7575)</button>
         <button id="usbIp" class="btn-sec" onclick="switchUsb('usbip')">Direct USB/IP (:3240)</button>
         <button id="usbGadget" class="btn-sec" style="display:none" onclick="switchUsb('gadget')">USB-C Gadget</button>
+      </div>
+      <div class="field-row" style="margin-top:10px;margin-bottom:2px"><span>USB Interface Profile:</span></div>
+      <div class="row" style="margin-top:4px">
+        <button id="profComposite" class="btn-sec btn-sm" style="flex:1" onclick="switchProfile('composite')">Composite (HID+CCID)</button>
+        <button id="profCcid" class="btn-sec btn-sm" style="flex:1" onclick="switchProfile('ccid')">CCID Only</button>
+        <button id="profHid" class="btn-sec btn-sm" style="flex:1" onclick="switchProfile('hid')">HID Only</button>
+      </div>
+      <div class="field-row" style="margin-top:10px;margin-bottom:2px"><span>CCID Secure Channel Policy:</span></div>
+      <div class="row" style="margin-top:4px">
+        <button id="polOptional" class="btn-sec btn-sm" style="flex:1" onclick="setCcidPolicy('optional')">Optional</button>
+        <button id="polScp" class="btn-sec btn-sm" style="flex:1" onclick="setCcidPolicy('require-scp')">Any SCP</button>
+        <button id="polScp11b" class="btn-sec btn-sm" style="flex:1" onclick="setCcidPolicy('require-scp11b')">SCP11b Only</button>
+        <button id="polExpPqc" class="btn-sec btn-sm" style="flex:1" onclick="setCcidPolicy('require-exp-pqc')">Exp PQC Only</button>
+      </div>
+      <div class="field-row" style="margin-top:10px;margin-bottom:2px"><span>CCID Command Scope:</span></div>
+      <div class="row" style="margin-top:4px">
+        <button id="ccidCeremonyOnly" class="btn-sec btn-sm" style="flex:1" onclick="setCcidAdmin(false)">Ceremony-Only (Default)</button>
+        <button id="ccidAllowAdmin" class="btn-sec btn-sm" style="flex:1" onclick="setCcidAdmin(true)">Allow Admin (Reset/PIN/Config)</button>
       </div>
       <div class="svc-box">
         <div class="svc-line">
@@ -874,7 +1125,15 @@ async function pollStatus() {
     hid.textContent = s.hid_connected ? 'HID: Ready' : 'HID: Disconnected';
     hid.className = 'badge ' + (s.hid_connected ? 'ok' : 'warn');
 
-    document.getElementById('usbBadge').textContent = `Mode: ${s.usb_mode} (${s.usb_udc || 'none'})`;
+    const ccid = document.getElementById('ccidBadge');
+    ccid.textContent = s.ccid_connected ? 'CCID: Ready' : 'CCID: Inactive';
+    ccid.className = 'badge ' + (s.ccid_connected ? 'ok' : '');
+
+    const scp = document.getElementById('scpBadge');
+    scp.textContent = `SCP: ${s.active_scp || 'none'}`;
+    scp.className = 'badge ' + ((s.active_scp && s.active_scp !== 'none') ? 'ok' : '');
+
+    document.getElementById('usbBadge').textContent = `Mode: ${s.usb_mode}/${s.usb_profile || 'composite'} (${s.usb_udc || 'none'})`;
     const gBadge = document.getElementById('gpioBadge');
     if (s.gpio_button && s.gpio_button !== 'none') {
       gBadge.style.display = '';
@@ -889,6 +1148,27 @@ async function pollStatus() {
     document.getElementById('usbVh').className = 'btn-sec' + (s.usb_mode === 'virtualhere' ? ' active' : '');
     document.getElementById('usbIp').className = 'btn-sec' + (s.usb_mode === 'usbip' ? ' active' : '');
     document.getElementById('usbGadget').className = 'btn-sec' + (s.usb_mode === 'gadget' ? ' active' : '');
+
+    document.getElementById('profComposite').className = 'btn-sec btn-sm' + (s.usb_profile === 'composite' ? ' active' : '');
+    document.getElementById('profCcid').className = 'btn-sec btn-sm' + (s.usb_profile === 'ccid' ? ' active' : '');
+    document.getElementById('profHid').className = 'btn-sec btn-sm' + (s.usb_profile === 'hid' ? ' active' : '');
+
+    document.getElementById('polOptional').className = 'btn-sec btn-sm' + (s.ccid_policy === 'optional' ? ' active' : '');
+    document.getElementById('polScp').className = 'btn-sec btn-sm' + (s.ccid_policy === 'require-scp' ? ' active' : '');
+    document.getElementById('polScp11b').className = 'btn-sec btn-sm' + (s.ccid_policy === 'require-scp11b' ? ' active' : '');
+    document.getElementById('polExpPqc').className = 'btn-sec btn-sm' + (s.ccid_policy === 'require-exp-pqc' ? ' active' : '');
+
+    document.getElementById('ccidCeremonyOnly').className = 'btn-sec btn-sm' + (!s.ccid_allow_admin ? ' active' : '');
+    document.getElementById('ccidAllowAdmin').className = 'btn-sec btn-sm' + (s.ccid_allow_admin ? ' active' : '');
+
+    const confOn = Boolean(s.conformance_mode);
+    window.__conformanceMode = confOn;
+    document.getElementById('confBadge').style.display = confOn ? '' : 'none';
+    const btnConf = document.getElementById('btnConfMode');
+    btnConf.className = 'btn-conf' + (confOn ? ' active' : '');
+    btnConf.textContent = confOn
+      ? 'Conformance Test Mode: ON (Click to Restore Secure Mode)'
+      : 'Enable Conformance Test Mode';
 
     document.getElementById('usbVh').textContent = 'VirtualHere (:7575)';
     const vhPill = document.getElementById('vhPill');
@@ -967,6 +1247,19 @@ function saveDelay() {
 function toggleDebug(on) { post('/api/debug?enable=' + (on ? 'true' : 'false')); }
 async function switchUsb(mode) {
   await post('/api/usb-mode?mode=' + mode);
+}
+async function switchProfile(profile) {
+  await post('/api/usb-profile?profile=' + encodeURIComponent(profile));
+}
+async function setCcidPolicy(policy) {
+  await post('/api/ccid-security?policy=' + encodeURIComponent(policy));
+}
+async function setCcidAdmin(allow) {
+  await post('/api/ccid-admin?allow=' + (allow ? 'true' : 'false'));
+}
+async function toggleConformanceMode() {
+  const next = !Boolean(window.__conformanceMode);
+  await post('/api/conformance-mode?enable=' + (next ? 'true' : 'false'));
 }
 async function svc(target, action) {
   await post(`/api/service?target=${encodeURIComponent(target)}&action=${encodeURIComponent(action)}`);

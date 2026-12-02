@@ -28,7 +28,7 @@ use wasefire_store::{BufferOptions, BufferStorage, Storage, StorageIndex, Store}
 pub const OPENSK_FIRMWARE_VERSION: u64 = 256;
 
 const PAGE_SIZE: usize = 0x1000;
-const NUM_PAGES: usize = 32; // 128 KiB persistent flash image (plenty for PQ certs + 150 RKs)
+const NUM_PAGES: usize = 64; // 256 KiB persistent flash image (plenty for PQ certs + 150 RKs)
 const STORE_BYTES: usize = PAGE_SIZE * NUM_PAGES;
 
 pub struct SystemRng;
@@ -161,8 +161,12 @@ impl UserPresence for PiUserPresence {
                         .saturating_duration_since(Instant::now())
                         .as_millis()
                         .min(25) as usize;
-                    if let Ok(RecvStatus::Received(ep)) = self.hid.recv(packet, rem_ms.max(1)) {
-                        return Ok((Err(UserPresenceError::Timeout), RecvStatus::Received(ep)));
+                    if self.hid.is_connected() {
+                        if let Ok(RecvStatus::Received(ep)) = self.hid.recv(packet, rem_ms.max(1)) {
+                            return Ok((Err(UserPresenceError::Timeout), RecvStatus::Received(ep)));
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(rem_ms.max(1) as u64));
                     }
                 }
             }
@@ -173,7 +177,7 @@ impl UserPresence for PiUserPresence {
             return Ok((Ok(()), RecvStatus::Timeout));
         }
 
-        // Interactive mode: poll both HID (for CTAPHID_CANCEL) and ControlState (Web UI + GPIO).
+        // Interactive mode: poll both HID (for CTAPHID_CANCEL when connected) and ControlState (Web UI + GPIO).
         loop {
             match self.control.take_up_decision() {
                 Some(UpDecision::Approve) => {
@@ -183,6 +187,10 @@ impl UserPresence for PiUserPresence {
                 Some(UpDecision::Decline) => {
                     self.control.record_event("UP declined");
                     return Ok((Err(UserPresenceError::Declined), RecvStatus::Timeout));
+                }
+                Some(UpDecision::Cancel) => {
+                    self.control.record_event("UP cancelled");
+                    return Ok((Err(UserPresenceError::Canceled), RecvStatus::Timeout));
                 }
                 None => {}
             }
@@ -196,12 +204,18 @@ impl UserPresence for PiUserPresence {
                 .saturating_duration_since(now)
                 .as_millis()
                 .min(25) as usize;
-            match self.hid.recv(packet, slice_ms.max(1)) {
-                Ok(RecvStatus::Received(ep)) => {
-                    return Ok((Err(UserPresenceError::Timeout), RecvStatus::Received(ep)));
+            if self.hid.is_connected() {
+                match self.hid.recv(packet, slice_ms.max(1)) {
+                    Ok(RecvStatus::Received(ep)) => {
+                        return Ok((Err(UserPresenceError::Timeout), RecvStatus::Received(ep)));
+                    }
+                    Ok(RecvStatus::Timeout) => {}
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(slice_ms.max(1) as u64));
+                    }
                 }
-                Ok(RecvStatus::Timeout) => {}
-                Err(e) => return Err(e),
+            } else {
+                std::thread::sleep(Duration::from_millis(slice_ms.max(1) as u64));
             }
         }
     }
@@ -237,12 +251,14 @@ impl PiEnv {
             )
         })?;
 
+        let customization = DEFAULT_CUSTOMIZATION; // max_msg_size = 16,384 B (matches MDS3 statement & fits ML-DSA-87 + CTAP2_ERR_REQUEST_TOO_LARGE tests)
+
         let mut env = Self {
             rng: SystemRng,
             user_presence: PiUserPresence::new(control.clone(), hid.clone()),
             store,
             store_path,
-            customization: DEFAULT_CUSTOMIZATION,
+            customization,
             clock: MonotonicClock::default(),
             hid,
             control,
@@ -265,7 +281,8 @@ impl PiEnv {
         {
             let mut file = fs::File::create(&tmp_path)?;
             let storage = self.store.storage();
-            for page in 0..NUM_PAGES {
+            let total_pages = storage.num_pages();
+            for page in 0..total_pages {
                 let slice = storage
                     .read_slice(StorageIndex { page, byte: 0 }, PAGE_SIZE)
                     .map_err(|e| {
@@ -360,9 +377,11 @@ fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<BufferStorage> {
     let bytes = match path {
         Some(p) if p.exists() => {
             let mut data = fs::read(p)?;
-            if data.len() != STORE_BYTES {
+            // Preserve valid existing store page counts (e.g. 32-page 128 KiB pre-provisioned stores)
+            // so wasefire-store's circular page headers remain intact.
+            if data.len() < 16 * PAGE_SIZE || data.len() % PAGE_SIZE != 0 {
                 eprintln!(
-                    "[fidont-pi] Store {} has size {} != {}; resizing",
+                    "[fidont-pi] Store {} has invalid size {}; resizing to {}",
                     p.display(),
                     data.len(),
                     STORE_BYTES

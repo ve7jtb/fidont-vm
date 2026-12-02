@@ -42,6 +42,11 @@ flowchart LR
   - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
 - **CTAP 2.3 Extensions & Features**:
   - Merkle Tree Certificates (`MTC`), `previewSign`, Enterprise Attestation, `credProtect`, `hmac-secret`, `largeBlobs`, `minPinLength`, Client PIN, and up to `150` discoverable resident credentials.
+- **USB CTAPHID + USB Smart Card (`CCID`) with GlobalPlatform `SCP11b` & Experimental `EXP-GP-KEM`**:
+  - Supports **Composite (`CTAPHID` + `CCID`)**, `ccid`-only, and `hid`-only USB gadget profiles.
+  - Exposes official FIDO2 ISO 7816 Applet AID **`A0000006472F0001`** and GlobalPlatform ISD **`A000000151000000`** with Extended-Length APDUs (`up to 64 KiB`).
+  - Supports classical **`SCP11b`** (`P-256`, `AES-128`/`AES-256`) and FIDOnt's **experimental GP-style post-quantum/hybrid KEM channel (`EXP-GP-KEM` — `ML-KEM-768 + ML-DSA-65`, `Hybrid P-256 + ML-KEM-768`, `ML-KEM-1024 + ML-DSA-87`; distinct from normative GlobalPlatform `SCP12`)**, scoped exclusively to FIDOnt and its browser/test-client adapter.
+  - **CTAP 2.3 Smartcard Touch User Presence (`UP`):** Because FIDOnt supports an explicit touch gesture (Pi 5 BCM GPIO 17 button + `:8080` Web Touch UI), CCID ceremonies enforce interactive touch by default (`UpMode::Interactive`) rather than treating `ICC_POWER_ON` / card insertion as implicit UP—emitting standard CTAP 2.3 §11.3.2 `0x9100` (`[0x02]` `STATUS_UPNEEDED`) responses for `NFCCTAP_GETRESPONSE` (`80 11` / `84 11`, including `P1=0x11` cancel) and USB CCID `TimeExtension` (`bStatus=0x80`) packets for synchronous `P1=0x00` hosts.
 - **Pre-Provisioned Out of the Box**:
   - Ships with test batch & enterprise attestation certificates loaded in `/var/lib/fidont/store.bin` (`pin_set: false`), or re-provision anytime with OpenSK's `tools/configure.py` (`0x40` vendor command).
 - **FIDO MDS3 Metadata Statement Included (`./metadata/`)**:
@@ -225,6 +230,9 @@ Useful when Wi-Fi or corporate switch policies block bridged guest MAC addresses
 | `POST /api/deny` | Decline pending User Presence check |
 | `POST /api/mode?up=auto\|interactive&delay_ms=0` | Switch between interactive touch and unattended auto-approve |
 | `POST /api/usb-mode?mode=virtualhere\|usbip` | Dynamically switch virtual USB transport inside the VM |
+| `POST /api/usb-profile?profile=composite\|ccid\|hid` | Switch USB interface profile (`CTAPHID+CCID`, `CCID`-only, or `HID`-only) |
+| `POST /api/ccid-security?policy=optional\|require-scp\|require-scp11b\|require-exp-pqc` | Configure CCID secure-channel enforcement (`SCP11b` / experimental `EXP-GP-KEM` / cleartext) |
+| `GET /api/scp-trust-anchor` | Hex-encoded DER Root CA certificates for `SCP11b` and experimental `EXP-GP-KEM` suites |
 | `POST /api/service?target=virtualhere\|usbip&action=start\|stop\|restart` | Control transport daemons directly |
 | `POST /api/debug?enable=true\|false` | Toggle verbose CTAP HID / CBOR packet logging |
 | `GET /api/logs?since=<seq>` | Poll structured in-memory log ring buffer (latest `500` lines) |

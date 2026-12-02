@@ -90,6 +90,8 @@ cat > /etc/default/fidont-pi <<EOF
 # Switch modes anytime by editing FIDONT_USB_MODE (gadget | virtualhere) and running:
 #   sudo systemctl restart fidont-usb-gadget fidont-pi
 FIDONT_USB_MODE=${USB_MODE}
+FIDONT_USB_PROFILE=composite
+FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
 FIDONT_UP_MODE=${UP_MODE}
 FIDONT_HTTP_ADDR=${HTTP_ADDR}
 FIDONT_GPIO_PIN=${GPIO_PIN}

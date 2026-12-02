@@ -1,32 +1,57 @@
 [package]
 name = "fidont-pi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator for Raspberry Pi 5 (USB-C gadget & VirtualHere/dummy_hcd)"
+description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator with USB CTAPHID + CCID (SCP11b + EXP-GP-KEM)"
+
+[lib]
+name = "fidont_pi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fidont-pi"
+path = "src/main.rs"
+
+[[bin]]
+name = "fidont-ccid-client"
+path = "src/bin/fidont-ccid-client.rs"
 
 [dependencies]
-opensk = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop", default-features = false, features = [
+opensk = { path = "../../OpenSK/libraries/opensk", default-features = false, features = [
   "std",
   "ctap1",
   "config_command",
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
+sk-cbor = { path = "../../OpenSK/libraries/cbor" }
+ml-dsa = { path = "../../OpenSK/libraries/ml-dsa", default-features = false, features = ["alloc"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
+aes = "0.8.4"
+cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }
+cmac = "0.7.2"
+sha2 = "0.10.6"
+hkdf = "0.12.3"
+p256 = { version = "0.13.0", default-features = false, features = ["alloc", "ecdh", "ecdsa"] }
+subtle = "2.2"
+zeroize = { version = "1.5.7", features = ["derive"] }
 wasefire-store = { version = "0.2.4", features = ["std"] }
 rand = "0.8.6"
 rand_core = "0.6.4"
 libc = "0.2"
 
 [patch.crates-io]
-ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
+ml-dsa = { path = "../../OpenSK/libraries/ml-dsa" }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 
 [profile.release.package.ml-dsa]
+opt-level = 3
+
+[profile.release.package.ml-kem]
 opt-level = 3
 
 [profile.release.package.module-lattice]

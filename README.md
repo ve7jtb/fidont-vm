@@ -259,8 +259,8 @@ Core CTAP 2.3 authenticator crates (`opensk`, `sk-cbor`, `ml-dsa`, `fn-dsa`) are
 1. **Compile `fidont-pi`** (Cargo automatically fetches `ve7jtb/OpenSK`):
    ```bash
    cd pi-runner
-   cargo build --release --target aarch64-unknown-linux-gnu
-   cargo build --release --target x86_64-unknown-linux-gnu
+   cargo build --release --bin fidont-pi --target aarch64-unknown-linux-gnu
+   cargo build --release --bin fidont-pi --target x86_64-unknown-linux-gnu
    ```
 2. **Build `arm64` and `amd64` VM Disk Images** (on a Debian Trixie host with `mmdebstrap`, `qemu-utils`, and `qemu-user-static`):
    ```bash

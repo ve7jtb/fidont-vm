@@ -18,15 +18,15 @@ name = "fidont-ccid-client"
 path = "src/bin/fidont-ccid-client.rs"
 
 [dependencies]
-opensk = { path = "../../OpenSK/libraries/opensk", default-features = false, features = [
+opensk = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop", default-features = false, features = [
   "std",
   "ctap1",
   "config_command",
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { path = "../../OpenSK/libraries/cbor" }
-ml-dsa = { path = "../../OpenSK/libraries/ml-dsa", default-features = false, features = ["alloc"] }
+sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop", default-features = false, features = ["alloc"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 aes = "0.8.4"
 cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }
@@ -42,7 +42,7 @@ rand_core = "0.6.4"
 libc = "0.2"
 
 [patch.crates-io]
-ml-dsa = { path = "../../OpenSK/libraries/ml-dsa" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
 
 [profile.release]
 opt-level = 3

@@ -36,6 +36,14 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/Cargo.toml" ]]; then
+  RUNNER_DIR="${SCRIPT_DIR}"
+elif [[ -f "${SCRIPT_DIR}/pi-runner/Cargo.toml" ]]; then
+  RUNNER_DIR="${SCRIPT_DIR}/pi-runner"
+else
+  echo "Error: Could not locate pi-runner/Cargo.toml relative to ${SCRIPT_DIR}" >&2
+  exit 1
+fi
 BUILD_USER="${SUDO_USER:-$USER}"
 BUILD_HOME="$(eval echo "~${BUILD_USER}")"
 
@@ -76,12 +84,12 @@ else
     su - "$BUILD_USER" -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly'
   fi
   echo "==> Building fidont-pi natively (release mode, opt-level=3)..."
-  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${SCRIPT_DIR}/pi-runner\" && cargo +nightly build --release --bin fidont-pi"
-  install -m 0755 "${SCRIPT_DIR}/pi-runner/target/release/fidont-pi" /usr/local/bin/fidont-pi
+  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${RUNNER_DIR}\" && cargo +nightly build --release --bin fidont-pi"
+  install -m 0755 "${RUNNER_DIR}/target/release/fidont-pi" /usr/local/bin/fidont-pi
 fi
 
 # 3. Install gadget script, config, and persistent state directory
-install -m 0755 "${SCRIPT_DIR}/pi-runner/scripts/fidont-usb-gadget.sh" /usr/local/bin/fidont-usb-gadget.sh
+install -m 0755 "${RUNNER_DIR}/scripts/fidont-usb-gadget.sh" /usr/local/bin/fidont-usb-gadget.sh
 mkdir -p /var/lib/fidont
 chmod 0755 /var/lib/fidont
 
@@ -92,6 +100,7 @@ cat > /etc/default/fidont-pi <<EOF
 FIDONT_USB_MODE=${USB_MODE}
 FIDONT_USB_PROFILE=composite
 FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
+FIDONT_CCID_SECURITY=optional
 FIDONT_UP_MODE=${UP_MODE}
 FIDONT_HTTP_ADDR=${HTTP_ADDR}
 FIDONT_GPIO_PIN=${GPIO_PIN}
@@ -119,8 +128,8 @@ if [[ "$USB_MODE" == "virtualhere" ]] && ! command -v usbip >/dev/null 2>&1; the
 fi
 
 # 5. Install systemd units
-install -m 0644 "${SCRIPT_DIR}/pi-runner/systemd/fidont-usb-gadget.service" /etc/systemd/system/fidont-usb-gadget.service
-install -m 0644 "${SCRIPT_DIR}/pi-runner/systemd/fidont-pi.service" /etc/systemd/system/fidont-pi.service
+install -m 0644 "${RUNNER_DIR}/systemd/fidont-usb-gadget.service" /etc/systemd/system/fidont-usb-gadget.service
+install -m 0644 "${RUNNER_DIR}/systemd/fidont-pi.service" /etc/systemd/system/fidont-pi.service
 
 # 6. Optional VirtualHere USB Server installation & config (only exports FIDOn't 18d1:0239)
 if [[ "$INSTALL_VH" == "true" ]]; then
@@ -134,7 +143,7 @@ if [[ "$INSTALL_VH" == "true" ]]; then
 ServerName=FIDOnt Pi 5
 AllowedDevices=18d1/0239
 EOF
-  install -m 0644 "${SCRIPT_DIR}/pi-runner/systemd/virtualhere-fidont.service" /etc/systemd/system/virtualhere-fidont.service
+  install -m 0644 "${RUNNER_DIR}/systemd/virtualhere-fidont.service" /etc/systemd/system/virtualhere-fidont.service
   systemctl daemon-reload
   systemctl enable --now virtualhere-fidont.service || true
 fi

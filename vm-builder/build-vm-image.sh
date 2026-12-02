@@ -269,6 +269,7 @@ cat > "$ROOTFS/etc/default/fidont-pi" <<EOF
 FIDONT_USB_MODE=virtualhere
 FIDONT_USB_PROFILE=composite
 FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
+FIDONT_CCID_SECURITY=optional
 FIDONT_UP_MODE=interactive
 FIDONT_HTTP_ADDR=0.0.0.0:8080
 FIDONT_GPIO_PIN=none
@@ -354,7 +355,7 @@ Wants=fidont-usb-gadget.service
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/fidont-pi
-ExecStart=/bin/bash -c 'exec /usr/local/bin/fidont-pi --hid-device /dev/hidg0 --ccid-ffs-dir "${FIDONT_CCID_FFS_DIR:-/dev/ffs-ccid}" --store /var/lib/fidont/store.bin --up-mode "${FIDONT_UP_MODE:-interactive}" --http-addr "${FIDONT_HTTP_ADDR:-0.0.0.0:8080}" --gpio-pin "${FIDONT_GPIO_PIN:-none}" --led-pin "${FIDONT_LED_PIN:-none}" ${FIDONT_EXTRA_ARGS:-}'
+ExecStart=/bin/bash -c 'exec /usr/local/bin/fidont-pi --hid-device /dev/hidg0 --ccid-ffs-dir "${FIDONT_CCID_FFS_DIR:-/dev/ffs-ccid}" --ccid-security "${FIDONT_CCID_SECURITY:-optional}" --store /var/lib/fidont/store.bin --up-mode "${FIDONT_UP_MODE:-interactive}" --http-addr "${FIDONT_HTTP_ADDR:-0.0.0.0:8080}" --gpio-pin "${FIDONT_GPIO_PIN:-none}" --led-pin "${FIDONT_LED_PIN:-none}" ${FIDONT_EXTRA_ARGS:-}'
 Restart=always
 RestartSec=1
 

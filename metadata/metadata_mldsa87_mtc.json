@@ -28,6 +28,8 @@
     "secp384r1_ecdsa_sha384_raw",
     "secp521r1_ecdsa_sha512_raw",
     "secp256k1_ecdsa_sha256_raw",
+    "brainpoolp384r1_ecdsa_sha384_raw",
+    "brainpoolp512r1_ecdsa_sha512_raw",
     "ed25519_eddsa_sha512_raw",
     "ed448_eddsa_shake256_raw",
     "mldsa44_mldsa_raw",
@@ -242,6 +244,14 @@
       {
         "type": "public-key",
         "alg": -47
+      },
+      {
+        "type": "public-key",
+        "alg": -267
+      },
+      {
+        "type": "public-key",
+        "alg": -268
       },
       {
         "type": "public-key",

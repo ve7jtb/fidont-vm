@@ -1285,9 +1285,9 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <div class="field-row">
         <span>Waveform (<code>--mode</code>):</span>
         <select id="tlMode" class="tl-inp">
+          <option value="legacy-chirp">legacy-chirp (Core Band v2)</option>
           <option value="chirp">chirp (Pulse-Matched 4.5-250us)</option>
           <option value="virtual-finger">virtual-finger (OUTPUT LOW Pass 0)</option>
-          <option value="legacy-chirp">legacy-chirp (Core Band v2)</option>
         </select>
       </div>
       <div class="field-row">
@@ -1495,7 +1495,7 @@ async function pollStatus() {
 
     const a = s.authenticator;
     document.getElementById('stAaguid').textContent = a.aaguid;
-    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 / 18 algs)`;
+    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 / 20 algs)`;
     document.getElementById('stRk').textContent = `${a.resident_keys} / ${a.max_resident_keys}`;
     document.getElementById('stPin').textContent = a.pin_set
       ? `Set (retries: ${a.pin_retries_remaining}/${a.max_pin_retries}, minLen: ${a.min_pin_length})`
@@ -1678,7 +1678,7 @@ function copyHint() {
 function buildTouchlyQuery() {
   const q = new URLSearchParams({
     pin: document.getElementById('tlPin').value || '21',
-    mode: document.getElementById('tlMode').value || 'chirp',
+    mode: document.getElementById('tlMode').value || 'legacy-chirp',
     hold_sec: document.getElementById('tlHold').value || '1.70',
     interval_sec: document.getElementById('tlInterval').value || '0.45',
     max_duration_sec: document.getElementById('tlMaxDur').value || '25.0',

@@ -20,6 +20,7 @@ path = "src/bin/fidont-ccid-client.rs"
 [dependencies]
 opensk = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop", default-features = false, features = [
   "std",
+  "brainpool",
   "ctap1",
   "config_command",
   "debug_ctap",

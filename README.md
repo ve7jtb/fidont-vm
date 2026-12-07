@@ -36,10 +36,10 @@ flowchart LR
 
 ## Supported CTAP 2.3 Capabilities
 
-- **Post-Quantum, Composite & Classical Algorithms (18 total)**:
+- **Post-Quantum, Composite & Classical Algorithms (20 total)**:
   - Post-Quantum: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `FN-DSA` (Falcon)
   - PQ/Traditional Composites (ML-DSA + ECDSA/EdDSA)
-  - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
+  - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `ESB384` (`brainpoolP384r1`), `ESB512` (`brainpoolP512r1`), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
 - **CTAP 2.3 Extensions & Features**:
   - Merkle Tree Certificates (`MTC`), `previewSign`, Enterprise Attestation, `credProtect`, `hmac-secret`, `largeBlobs`, `minPinLength`, Client PIN, and up to `150` discoverable resident credentials.
 - **USB CTAPHID + USB Smart Card (`CCID`) with GlobalPlatform `SCP11b` & Experimental `EXP-GP-KEM`**:
@@ -50,7 +50,7 @@ flowchart LR
 - **Pre-Provisioned Out of the Box**:
   - Ships with test batch & enterprise attestation certificates loaded in `/var/lib/fidont/store.bin` (`pin_set: false`), or re-provision anytime with OpenSK's `tools/configure.py` (`0x40` vendor command).
 - **FIDO MDS3 Metadata Statement Included (`./metadata/`)**:
-  - [`metadata/fidont_mds3_metadata.json`](./metadata/fidont_mds3_metadata.json) *(also [`metadata_mldsa_all_mtc.json`](./metadata/metadata_mldsa_all_mtc.json))* — FIDO Metadata Service v3 (`schema: 3`) statement matching the pre-provisioned VM authenticator (`aaguid`: `deadbeef-0000-0000-0000-deadbeef0000`, `authenticatorVersion`: `256`, all 18 algorithms, MTC batch & enterprise attestation root certificates). Ready to load directly into the **FIDO CTAP 2.3 Conformance Test Tool** or Relying Party WebAuthn/MDS3 verifiers.
+  - [`metadata/fidont_mds3_metadata.json`](./metadata/fidont_mds3_metadata.json) *(also [`metadata_mldsa_all_mtc.json`](./metadata/metadata_mldsa_all_mtc.json))* — FIDO Metadata Service v3 (`schema: 3`) statement matching the pre-provisioned VM authenticator (`aaguid`: `deadbeef-0000-0000-0000-deadbeef0000`, `authenticatorVersion`: `256`, all 20 algorithms, MTC batch & enterprise attestation root certificates). Ready to load directly into the **FIDO CTAP 2.3 Conformance Test Tool** or Relying Party WebAuthn/MDS3 verifiers.
   - Variant per-level MDS statements (`metadata_mldsa44_mtc.json`, `metadata_mldsa65_mtc.json`, `metadata_mldsa87_mtc.json`) and public MTC trust anchor descriptors (`mtc_batch_trust_anchor.json`, `enterprise_mtc_trust_anchor.json`) are also included under [`./metadata/`](./metadata/).
 
 ---

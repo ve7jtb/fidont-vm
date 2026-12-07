@@ -39,7 +39,9 @@ flowchart LR
 - **Post-Quantum, Composite & Classical Algorithms (20 total)**:
   - Post-Quantum: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `FN-DSA` (Falcon)
   - PQ/Traditional Composites (ML-DSA + ECDSA/EdDSA)
-  - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `ESB384` (`brainpoolP384r1`), `ESB512` (`brainpoolP512r1`), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
+  - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
+  - **Experimental Classical (Brainpool RFC 5639 / RFC 9864)**: `ESB384` (`brainpoolP384r1`, COSE `-267`, `crv: 258`) and `ESB512` (`brainpoolP512r1`, COSE `-268`, `crv: 259`)
+    > **⚠️ Experimental / Side-Channel Notice:** OpenSK's `ESB384`/`ESB512` signer applies constant-time limb range & low-`S` checks, fixed 8-candidate RFC 6979 Step `h` batching, per-signature RFC 6979 §3.6 RNG hedging, projective `Z`-blinding, and multiplicative `(k·b)⁻¹` / `(b·r)·d` blinding, but has **not** undergone formal physical or microarchitectural side-channel review. Treat Brainpool signing as **experimental** (for CTAP 2.3 / WebAuthn conformance and interoperability testing only).
 - **CTAP 2.3 Extensions & Features**:
   - Merkle Tree Certificates (`MTC`), `previewSign`, Enterprise Attestation, `credProtect`, `hmac-secret`, `largeBlobs`, `minPinLength`, Client PIN, and up to `150` discoverable resident credentials.
 - **USB CTAPHID + USB Smart Card (`CCID`) with GlobalPlatform `SCP11b` & Experimental `EXP-GP-KEM`**:

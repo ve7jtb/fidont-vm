@@ -1361,6 +1361,9 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <div class="k">Sig Counter</div><div class="v" id="stCnt">-</div>
         <div class="k">Last Event</div><div class="v" id="stEvent">-</div>
       </div>
+      <div style="margin-top:10px;padding:7px 9px;border-radius:8px;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.32);color:#fcd34d;font-size:0.73rem;line-height:1.35">
+        <strong>Experimental Crypto Notice:</strong> <code>ESB384</code>/<code>ESB512</code> Brainpool signing (hedged RFC 6979 &sect;3.6 + projective/scalar blinding) and <code>EXP-GP-KEM</code> are experimental and pending formal side-channel review.
+      </div>
     </div>
   </div>
 
@@ -1495,7 +1498,7 @@ async function pollStatus() {
 
     const a = s.authenticator;
     document.getElementById('stAaguid').textContent = a.aaguid;
-    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 / 20 algs)`;
+    document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 / 20 algs · ESB exp)`;
     document.getElementById('stRk').textContent = `${a.resident_keys} / ${a.max_resident_keys}`;
     document.getElementById('stPin').textContent = a.pin_set
       ? `Set (retries: ${a.pin_retries_remaining}/${a.max_pin_retries}, minLen: ${a.min_pin_length})`

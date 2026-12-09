@@ -42,6 +42,16 @@ if [[ -d "${OPENSK_ROOT}/tools" ]]; then
   mkdir -p "${BUNDLE_DIR}/tools"
   cp "${OPENSK_ROOT}/tools/configure.py" "${BUNDLE_DIR}/tools/" 2>/dev/null || true
 fi
+for cdir in crypto_data_p521 crypto_data_mldsa44 crypto_data_mldsa65 crypto_data_mldsa87; do
+  if [[ -d "${OPENSK_ROOT}/${cdir}" ]]; then
+    rsync -a --exclude '.DS_Store' "${OPENSK_ROOT}/${cdir}/" "${BUNDLE_DIR}/${cdir}/"
+  fi
+done
+if [[ -d "${OPENSK_ROOT}/crypto_data_enterprise" ]]; then
+  mkdir -p "${BUNDLE_DIR}/crypto_data_enterprise"
+  cp "${OPENSK_ROOT}/crypto_data_enterprise/"enterprise_root_ca*.pem "${BUNDLE_DIR}/crypto_data_enterprise/" 2>/dev/null || true
+  cp "${OPENSK_ROOT}/crypto_data_enterprise/gen_enterprise_key.py" "${BUNDLE_DIR}/crypto_data_enterprise/" 2>/dev/null || true
+fi
 if [[ -d "${REPO_ROOT}/metadata" ]]; then
   rsync -a --exclude '.DS_Store' "${REPO_ROOT}/metadata/" "${BUNDLE_DIR}/metadata/"
 fi

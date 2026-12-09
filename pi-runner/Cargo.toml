@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "fidont-ccid-client"
 path = "src/bin/fidont-ccid-client.rs"
 
+[[bin]]
+name = "fidont-provision-store"
+path = "src/bin/fidont-provision-store.rs"
+
 [dependencies]
 opensk = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop", default-features = false, features = [
   "std",

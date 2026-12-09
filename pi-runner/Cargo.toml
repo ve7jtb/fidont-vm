@@ -1,6 +1,6 @@
 [package]
 name = "fidont-pi"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Standalone FIDOn't (OpenSK CTAP 2.3) authenticator with USB CTAPHID + CCID (SCP11b + EXP-GP-KEM)"
@@ -45,9 +45,6 @@ wasefire-store = { version = "0.2.4", features = ["std"] }
 rand = "0.8.6"
 rand_core = "0.6.4"
 libc = "0.2"
-
-[patch.crates-io]
-ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", branch = "develop" }
 
 [profile.release]
 opt-level = 3

@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "fidont-pi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "cbc",

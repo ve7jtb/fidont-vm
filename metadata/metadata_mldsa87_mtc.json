@@ -35,12 +35,8 @@
     "mldsa44_mldsa_raw",
     "mldsa65_mldsa_raw",
     "mldsa87_mldsa_raw",
-    "mldsa44_es256_raw",
-    "mldsa65_es256_raw",
+    "mldsa65_es384_raw",
     "mldsa87_es384_raw",
-    "mldsa44_ed25519_raw",
-    "mldsa65_ed25519_raw",
-    "mldsa87_ed448_raw",
     "fndsa512_fndsa_raw",
     "fndsa1024_fndsa_raw",
     "rsassa_pkcsv15_sha256_raw"
@@ -275,27 +271,11 @@
       },
       {
         "type": "public-key",
-        "alg": -54
-      },
-      {
-        "type": "public-key",
-        "alg": -55
-      },
-      {
-        "type": "public-key",
         "alg": -56
       },
       {
         "type": "public-key",
         "alg": -57
-      },
-      {
-        "type": "public-key",
-        "alg": -58
-      },
-      {
-        "type": "public-key",
-        "alg": -59
       },
       {
         "type": "public-key",

@@ -36,9 +36,9 @@ flowchart LR
 
 ## Supported CTAP 2.3 Capabilities
 
-- **Post-Quantum, Composite & Classical Algorithms (20 total)**:
-  - Post-Quantum: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`, `FN-DSA` (Falcon)
-  - PQ/Traditional Composites (ML-DSA + ECDSA/EdDSA)
+- **Post-Quantum, Composite & Classical Algorithms (16 total)**:
+  - Post-Quantum: `ML-DSA-44` (`-48`), `ML-DSA-65` (`-49`), `ML-DSA-87` (`-50`), `FN-DSA-512` (`-60`), `FN-DSA-1024` (`-61`)
+  - PQ/Traditional Composites (`draft-ietf-jose-pq-composite-sigs-07`): `ML-DSA-65-ES384` (`-56`), `ML-DSA-87-ES384` (`-57`)
   - Classical: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1), `EdDSA` (`Ed25519` & `Ed448`), `RS256`
   - **Experimental Classical (Brainpool RFC 5639 / RFC 9864)**: `ESB384` (`brainpoolP384r1`, COSE `-267`, `crv: 258`) and `ESB512` (`brainpoolP512r1`, COSE `-268`, `crv: 259`)
     > **⚠️ Experimental / Side-Channel Notice:** OpenSK's `ESB384`/`ESB512` signer applies constant-time limb range & low-`S` checks, fixed 8-candidate RFC 6979 Step `h` batching, per-signature RFC 6979 §3.6 RNG hedging, projective `Z`-blinding, and multiplicative `(k·b)⁻¹` / `(b·r)·d` blinding, but has **not** undergone formal physical or microarchitectural side-channel review. Treat Brainpool signing as **experimental** (for CTAP 2.3 / WebAuthn conformance and interoperability testing only).
@@ -52,7 +52,7 @@ flowchart LR
 - **Pre-Provisioned Out of the Box**:
   - Ships with test batch & enterprise attestation certificates loaded in `/var/lib/fidont/store.bin` (`pin_set: false`): **ML-DSA-87 Root CA** with **ML-DSA-44/65/87 MTC** batch & enterprise certificates for post-quantum algorithms, plus an **RSA-4096 Root CA** issuing an **RSA-4096 (`sha512WithRSAEncryption`) leaf certificate over a NIST P-521 (`ES512`, COSE `-36`) batch key** for classical non-PQ algorithms. Re-provision anytime with OpenSK's `tools/configure.py` (`0x40` vendor command) or `fidont-provision-store`.
 - **FIDO MDS3 Metadata Statement Included (`./metadata/`)**:
-  - [`metadata/fidont_mds3_metadata.json`](./metadata/fidont_mds3_metadata.json) *(also [`metadata_mldsa_all_mtc.json`](./metadata/metadata_mldsa_all_mtc.json))* — FIDO Metadata Service v3 (`schema: 3`) statement matching the pre-provisioned VM authenticator (`aaguid`: `deadbeef-0000-0000-0000-deadbeef0000`, `authenticatorVersion`: `256`, all 20 algorithms, MTC batch & enterprise attestation root certificates). Ready to load directly into the **FIDO CTAP 2.3 Conformance Test Tool** or Relying Party WebAuthn/MDS3 verifiers.
+  - [`metadata/fidont_mds3_metadata.json`](./metadata/fidont_mds3_metadata.json) *(also [`metadata_mldsa_all_mtc.json`](./metadata/metadata_mldsa_all_mtc.json))* — FIDO Metadata Service v3 (`schema: 3`) statement matching the pre-provisioned VM authenticator (`aaguid`: `deadbeef-0000-0000-0000-deadbeef0000`, `authenticatorVersion`: `256`, all 16 algorithms, MTC batch & enterprise attestation root certificates). Ready to load directly into the **FIDO CTAP 2.3 Conformance Test Tool** or Relying Party WebAuthn/MDS3 verifiers.
   - Variant per-level MDS statements (`metadata_mldsa44_mtc.json`, `metadata_mldsa65_mtc.json`, `metadata_mldsa87_mtc.json`) and public MTC trust anchor descriptors (`mtc_batch_trust_anchor.json`, `enterprise_mtc_trust_anchor.json`) are also included under [`./metadata/`](./metadata/).
 
 ---

@@ -67,6 +67,8 @@ Pick the archive matching your host CPU (`arm64` for Apple Silicon / ARM64 hosts
 | **UTM (macOS)** | `FIDOnt-CTAP23-arm64.utm.zip` | `FIDOnt-CTAP23-amd64.utm.zip` | Double-click `.utm`; auto-forwards `18080`, `7575`, `3240` on `127.0.0.1` |
 | **OVA (VMware / VirtualBox / Proxmox)** | `FIDOnt-CTAP23-arm64.ova` | `FIDOnt-CTAP23-amd64.ova` | Standard OVF appliance (`512 MB` RAM, UEFI) |
 | **QEMU / KVM / libvirt** | `FIDOnt-CTAP23-arm64.qcow2.xz` | `FIDOnt-CTAP23-amd64.qcow2.xz` | Raw compressed VirtIO/NVMe UEFI disk (`qemu-guest-agent` included) |
+| **Provisioning & Cert Tools** | `fidont-tools.tar.gz` | `fidont-tools.tar.gz` | Cross-platform `configure.py`, `fidont-provision-store` (`macOS` + `Linux` `arm64`/`x64`), P-256/P-521/ML-DSA certs & MDS3 JSONs |
+| **Raspberry Pi Bundle** | `fidont-pi-bundle.tar.gz` | — | Full Pi 5 / Pi 3B+ installer, offline Rust crates, `fidont-pi`, and provisioning tools |
 
 ### Default Credentials
 - **Console Login**: username `root`, password `fidont`
@@ -258,6 +260,46 @@ To keep the stripped disk image tiny and wear-free, logs are stored strictly in 
    - `journalctl -u fidont-usb-gadget` — `dummy_hcd` / `usbip-vudc` / `usbipd` transport logs
    - `journalctl -u virtualhere -f` — VirtualHere server logs
    - `dmesg -w` — Kernel USB gadget & `vhci_hcd` events
+
+---
+
+## Configuring Attestations (`fidont-tools.tar.gz`)
+
+Download and extract `fidont-tools.tar.gz` from [GitHub Releases](https://github.com/ve7jtb/fidont-vm/releases/latest):
+
+```bash
+curl -fLO https://github.com/ve7jtb/fidont-vm/releases/latest/download/fidont-tools.tar.gz
+tar -xzf fidont-tools.tar.gz
+cd fidont-tools
+```
+
+1. **Live over USB CTAPHID (`0x40`) from macOS / Linux / Windows (`tools/configure.py`):**
+   ```bash
+   python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
+
+   # Dual MTC (ML-DSA) + standard P-256 (ES256) classical fallback + Enterprise attestation:
+   .venv/bin/python tools/configure.py \
+     --certificate crypto_data_mldsa44/fidont_cert.pem \
+     --private-key crypto_data_mldsa44/fidont.key \
+     --aaguid crypto_data_mldsa44/aaguid.txt \
+     --mtc \
+     --classical-certificate crypto_data_mldsa44_p256/fidont_cert.pem \
+     --classical-private-key crypto_data_mldsa44_p256/fidont.key \
+     --enterprise
+   ```
+2. **Offline or directly inside the `fidont-vm` / Pi console (`bin/fidont-provision-store`, no Python or Cargo required):**
+   `./bin/fidont-provision-store` auto-dispatches static `linux-arm64`, static `linux-amd64`, `darwin-arm64`, or `darwin-x64` binaries:
+   ```bash
+   # Inspect current store.bin:
+   ./bin/fidont-provision-store --store /var/lib/fidont/store.bin
+
+   # Swap classical fallback batch key/cert (e.g. to P-256 ES256 or P-521 ES512) while preserving resident keys & PIN:
+   systemctl stop fidont-pi
+   ./bin/fidont-provision-store --store /var/lib/fidont/store.bin \
+     --classical-key-cbor crypto_data_mldsa44_p256/ckey.cbor \
+     --classical-cert-der crypto_data_mldsa44_p256/fidont_cert.der
+   systemctl start fidont-pi
+   ```
 
 ---
 

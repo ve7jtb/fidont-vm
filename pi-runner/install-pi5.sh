@@ -88,6 +88,12 @@ else
   install -m 0755 "${RUNNER_DIR}/target/release/fidont-pi" /usr/local/bin/fidont-pi
 fi
 
+# 2. Install prebuilt static fidont-provision-store CLI if available
+PROVISION_PREBUILT="${SCRIPT_DIR}/bin/fidont-provision-store-linux-arm64"
+if [[ -x "$PROVISION_PREBUILT" ]] && uname -m | grep -qiE "^(aarch64|arm64)$"; then
+  install -m 0755 "$PROVISION_PREBUILT" /usr/local/bin/fidont-provision-store
+fi
+
 # 3. Install gadget script, config, and persistent state directory
 install -m 0755 "${RUNNER_DIR}/scripts/fidont-usb-gadget.sh" /usr/local/bin/fidont-usb-gadget.sh
 mkdir -p /var/lib/fidont

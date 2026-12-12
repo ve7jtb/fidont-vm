@@ -220,11 +220,14 @@ def main() -> int:
         qcow2_xz = dist_dir / f"FIDOnt-CTAP23-{arch}.qcow2.xz"
         release_files.extend([utm_zip, vmw_zip, ova, qcow2_xz])
 
-    pi_bundle = Path("/Users/jbradley/AntiGravity project/fidont-pi-bundle.tar.gz")
-    if pi_bundle.is_file():
-        dst_bundle = dist_dir / pi_bundle.name
-        shutil.copy2(pi_bundle, dst_bundle)
-        release_files.append(dst_bundle)
+    for extra_name in ("fidont-pi-bundle.tar.gz", "fidont-tools.tar.gz"):
+        extra_src = Path("/Users/jbradley/AntiGravity project") / extra_name
+        if extra_src.is_file():
+            dst_extra = dist_dir / extra_src.name
+            shutil.copy2(extra_src, dst_extra)
+            release_files.append(dst_extra)
+        elif (dist_dir / extra_name).is_file():
+            release_files.append(dist_dir / extra_name)
 
     mds_file = Path(__file__).resolve().parent.parent / "metadata" / "fidont_mds3_metadata.json"
     if mds_file.is_file():

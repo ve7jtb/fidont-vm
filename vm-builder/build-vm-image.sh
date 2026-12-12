@@ -248,6 +248,12 @@ install -d -m 0755 "$ROOTFS/usr/local/bin" "$ROOTFS/usr/local/sbin" "$ROOTFS/usr
 install -m 0755 "$FIDONT_BIN" "$ROOTFS/usr/local/bin/fidont-pi"
 install -m 0755 "$GADGET_SH" "$ROOTFS/usr/local/bin/fidont-usb-gadget.sh"
 
+SCRIPT_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROVISION_BIN="${SCRIPT_REPO_ROOT}/pi-runner/bin/fidont-provision-store-linux-${ARCH}"
+if [[ -f "$PROVISION_BIN" ]]; then
+  install -m 0755 "$PROVISION_BIN" "$ROOTFS/usr/local/bin/fidont-provision-store"
+fi
+
 if [[ -f "$VH_BIN" ]]; then
   install -m 0755 "$VH_BIN" "$ROOTFS/usr/local/sbin/vhusbd"
   ln -sf vhusbd "$ROOTFS/usr/local/sbin/${VH_ARCH_LINK}"

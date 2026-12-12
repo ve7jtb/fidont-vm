@@ -1,6 +1,6 @@
 # FIDOn't Standalone Authenticator for Raspberry Pi 5
 
-Runs the **FIDOn't** (OpenSK CTAP 2.3) authenticator as a standalone native Linux application on a Raspberry Pi 5, supporting **all 16 algorithms** (P-256, Ed25519, Ed448, ES384, ES512, ES256K, experimental Brainpool ESB384/ESB512, RS256, ML-DSA-44/65/87, FN-DSA-512/1024, PQ/T composites `ML-DSA-65-ES384` `-56` & `ML-DSA-87-ES384` `-57`), MTC, `previewSign`, persistent flash storage, `tools/configure.py` provisioning (`0x40`), and **both USB transports**:
+Runs the **FIDOn't** (OpenSK CTAP 2.3) authenticator as a standalone native Linux application on a Raspberry Pi 5, supporting **all 16 algorithms** (P-256, Ed25519, Ed448, ES384, ES512, ES256K, experimental Brainpool ESB384/ESB512, RS256, ML-DSA-44/65/87, FN-DSA-512/1024, PQ/T composites `ML-DSA-65-ES384` `-56` & `ML-DSA-87-ES384` `-57`), MTC, `previewSign7` & `previewSign` (`ARKG-P256`/`ARKG-P384`/`ARKG-P521` and split ECDSA `-300`/`-301`/`-302`), persistent flash storage, `tools/configure.py` provisioning (`0x40`), and **both USB transports**:
 
 1. **VirtualHere / Network Mode (`dummy_hcd` + `configfs`)**: Exposes `/dev/hidg0` on a virtual Linux USB bus (`dummy_udc.0`) so **VirtualHere USB Server** (`vhusbdarm64`) shares it over Ethernet/Wi-Fi to macOS, Windows, or Linux hosts.
 2. **Direct USB-C Gadget Mode (`dwc2` + `configfs`)**: Exposes `/dev/hidg0` directly over the Pi 5's USB-C port so any host sees a standard hardware FIDO2 security key with zero host software.

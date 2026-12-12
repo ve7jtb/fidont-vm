@@ -48,8 +48,7 @@ fi
 case "$ARCH" in
   arm64)
     KERNEL_PKG="linux-image-arm64"
-    GRUB_PKG="grub-efi-arm64-bin"
-    GRUB_FMT="arm64-efi"
+    SD_BOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootaa64.efi"
     EFI_BOOT_NAME="BOOTAA64.EFI"
     SERIAL_CONSOLE="console=ttyAMA0,115200"
     [[ -z "$FIDONT_BIN" ]] && FIDONT_BIN="/tmp/fidont-pi-arm64"
@@ -58,8 +57,7 @@ case "$ARCH" in
     ;;
   amd64)
     KERNEL_PKG="linux-image-amd64"
-    GRUB_PKG="grub-efi-amd64-bin"
-    GRUB_FMT="x86_64-efi"
+    SD_BOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
     EFI_BOOT_NAME="BOOTX64.EFI"
     SERIAL_CONSOLE="console=ttyS0,115200"
     [[ -z "$FIDONT_BIN" ]] && FIDONT_BIN="/tmp/fidont-pi-amd64"
@@ -72,7 +70,7 @@ case "$ARCH" in
     ;;
 esac
 
-for f in "$FIDONT_BIN" "$GADGET_SH"; do
+for f in "$FIDONT_BIN" "$GADGET_SH" "$VH_BIN"; do
   if [[ ! -f "$f" ]]; then
     echo "Error: required input file missing: $f" >&2
     exit 1
@@ -84,18 +82,21 @@ ROOTFS="${WORK_DIR}/rootfs"
 rm -rf "$WORK_DIR"
 mkdir -p "$ROOTFS" "$OUT_DIR"
 
-echo "==> [${ARCH}] Bootstrapping Debian Trixie minbase rootfs via mmdebstrap..."
+echo "==> [${ARCH}] Bootstrapping Debian Trixie (+ trixie-updates & trixie-security) minbase rootfs via mmdebstrap..."
 mmdebstrap \
   --variant=minbase \
   --architectures="$ARCH" \
   --aptopt='Apt::Install-Recommends "false"' \
-  --include="systemd,systemd-sysv,udev,dbus,kmod,iproute2,procps,bash,usbip,avahi-daemon,libnss-mdns,qemu-guest-agent,open-vm-tools,initramfs-tools,${KERNEL_PKG},${GRUB_PKG}" \
+  --include="systemd,systemd-sysv,udev,dbus,kmod,iproute2,procps,bash,usbip,avahi-daemon,libnss-mdns,qemu-guest-agent,open-vm-tools,initramfs-tools,${KERNEL_PKG},systemd-boot-efi" \
   --dpkgopt='path-exclude=/usr/share/doc/*' \
   --dpkgopt='path-exclude=/usr/share/man/*' \
   --dpkgopt='path-exclude=/usr/share/info/*' \
   --dpkgopt='path-exclude=/usr/share/locale/*' \
   --dpkgopt='path-include=/usr/share/locale/locale.alias' \
-  trixie "$ROOTFS" http://deb.debian.org/debian
+  trixie "$ROOTFS" \
+  "deb http://deb.debian.org/debian trixie main" \
+  "deb http://deb.debian.org/debian trixie-updates main" \
+  "deb http://security.debian.org/debian-security trixie-security main"
 
 KVER="$(ls -1 "$ROOTFS/lib/modules" | head -n 1)"
 echo "==> [${ARCH}] Kernel version: ${KVER}"
@@ -103,28 +104,6 @@ echo "==> [${ARCH}] Kernel version: ${KVER}"
 # Verify essential USB gadget/IP + multi-VM storage/network modules exist
 chroot "$ROOTFS" modinfo -k "$KVER" libcomposite usb_f_hid usb_f_fs usbip-core usbip-vudc vhci-hcd virtio_blk virtio_net nvme vmxnet3 >/dev/null
 echo "    Verified USB/IP, FunctionFS (CCID), VirtIO, NVMe, and VMXNET3 kernel modules."
-
-echo "==> [${ARCH}] Building standalone UEFI GRUB (${EFI_BOOT_NAME}) inside chroot..."
-mkdir -p "$WORK_DIR/esp_tree/EFI/BOOT"
-cat > "$ROOTFS/tmp/grub-embed.cfg" <<EOF
-insmod part_gpt
-insmod ext2
-search --no-floppy --label --set=root fidont-root
-linux /boot/vmlinuz root=LABEL=fidont-root rw net.ifnames=0 ${SERIAL_CONSOLE} console=tty0
-initrd /boot/initrd.img
-boot
-EOF
-
-chroot "$ROOTFS" grub-mkstandalone \
-  -O "$GRUB_FMT" \
-  -o "/tmp/${EFI_BOOT_NAME}" \
-  "boot/grub/grub.cfg=/tmp/grub-embed.cfg"
-cp "$ROOTFS/tmp/${EFI_BOOT_NAME}" "$WORK_DIR/esp_tree/EFI/BOOT/${EFI_BOOT_NAME}"
-rm -f "$ROOTFS/tmp/grub-embed.cfg" "$ROOTFS/tmp/${EFI_BOOT_NAME}"
-
-# Remove build-only GRUB packages from rootfs to save ~15 MB
-chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "$GRUB_PKG" grub-common 2>/dev/null || true
-chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get autoremove -y -qq 2>/dev/null || true
 
 echo "==> [${ARCH}] Pruning non-VM hardware drivers & firmware while keeping UTM/VMware/VBox/KVM/Hyper-V drivers..."
 MOD_BASE="$ROOTFS/lib/modules/$KVER/kernel"
@@ -239,8 +218,31 @@ EOF
 chroot "$ROOTFS" depmod -a "$KVER"
 chroot "$ROOTFS" update-initramfs -u -k "$KVER"
 
-cp -f "$ROOTFS/boot/vmlinuz-$KVER" "$ROOTFS/boot/vmlinuz"
-cp -f "$ROOTFS/boot/initrd.img-$KVER" "$ROOTFS/boot/initrd.img"
+echo "==> [${ARCH}] Staging UEFI systemd-boot (${EFI_BOOT_NAME}), kernel, and initramfs on ESP..."
+if [[ ! -f "$ROOTFS${SD_BOOT_EFI}" ]]; then
+  echo "Error: systemd-boot binary missing at ${ROOTFS}${SD_BOOT_EFI}" >&2
+  exit 1
+fi
+mkdir -p "$WORK_DIR/esp_tree/EFI/BOOT" "$WORK_DIR/esp_tree/EFI/systemd" "$WORK_DIR/esp_tree/loader/entries" "$ROOTFS/boot/efi"
+cp -f "$ROOTFS${SD_BOOT_EFI}" "$WORK_DIR/esp_tree/EFI/BOOT/${EFI_BOOT_NAME}"
+cp -f "$ROOTFS${SD_BOOT_EFI}" "$WORK_DIR/esp_tree/EFI/systemd/$(basename "$SD_BOOT_EFI")"
+cp -f "$ROOTFS/boot/vmlinuz-$KVER" "$WORK_DIR/esp_tree/vmlinuz"
+cp -f "$ROOTFS/boot/initrd.img-$KVER" "$WORK_DIR/esp_tree/initrd.img"
+
+cat > "$WORK_DIR/esp_tree/loader/loader.conf" <<'EOF'
+default fidont.conf
+timeout 0
+console-mode keep
+editor no
+EOF
+
+cat > "$WORK_DIR/esp_tree/loader/entries/fidont.conf" <<EOF
+title   FIDOn't (OpenSK CTAP 2.3) Virtual Authenticator
+linux   /vmlinuz
+initrd  /initrd.img
+options root=LABEL=fidont-root rw net.ifnames=0 ${SERIAL_CONSOLE} console=tty0
+EOF
+
 rm -f "$ROOTFS/boot/vmlinuz-$KVER" "$ROOTFS/boot/initrd.img-$KVER" "$ROOTFS/boot/System.map-$KVER" "$ROOTFS/boot/config-$KVER"
 
 echo "==> [${ARCH}] Installing FIDOn't, VirtualHere, USB/IP scripts, and provisioned store..."
@@ -297,6 +299,7 @@ EOF
 
 cat > "$ROOTFS/etc/fstab" <<'EOF'
 LABEL=fidont-root /                  ext4     errors=remount-ro,noatime 0 1
+LABEL=EFI         /boot/efi          vfat     umask=0077,nofail         0 2
 none              /sys/kernel/config configfs defaults,nofail           0 0
 EOF
 
@@ -395,12 +398,13 @@ chroot "$ROOTFS" systemctl enable \
 rm -rf "$ROOTFS/var/lib/apt/lists"/* "$ROOTFS/var/cache/apt"/* "$ROOTFS/var/log"/* "$ROOTFS/tmp"/*
 : > "$ROOTFS/etc/machine-id"
 
-echo "==> [${ARCH}] Creating 64 MiB UEFI FAT32 ESP + 1024 MiB ext4 rootfs..."
+echo "==> [${ARCH}] Creating 128 MiB UEFI FAT32 ESP + 1024 MiB ext4 rootfs..."
 ESP_IMG="$WORK_DIR/esp.img"
 ROOT_IMG="$WORK_DIR/root.img"
 RAW_IMG="$WORK_DIR/disk.raw"
 
-truncate -s 64M "$ESP_IMG"
+echo "    [${ARCH}] ESP tree size: $(du -sh "$WORK_DIR/esp_tree" | awk '{print $1}')"
+truncate -s 128M "$ESP_IMG"
 mkfs.vfat -F 32 -s 1 -n EFI "$ESP_IMG" >/dev/null
 mcopy -s -i "$ESP_IMG" "$WORK_DIR/esp_tree/"* ::/
 
@@ -408,21 +412,21 @@ echo "    [${ARCH}] Rootfs directory size: $(du -sh "$ROOTFS" | awk '{print $1}'
 truncate -s 1024M "$ROOT_IMG"
 mke2fs -q -t ext4 -L fidont-root -d "$ROOTFS" "$ROOT_IMG"
 
-# 1104 MiB GPT disk:
-#   1 MiB..65 MiB     (131072 sectors @ 2048):    EFI System Partition (64 MiB FAT32)
-#   65 MiB..1089 MiB  (2097152 sectors @ 133120): Linux ext4 rootfs (1024 MiB)
-truncate -s 1104M "$RAW_IMG"
+# 1168 MiB GPT disk:
+#   1 MiB..129 MiB    (262144 sectors @ 2048):    EFI System Partition (128 MiB FAT32)
+#   129 MiB..1153 MiB (2097152 sectors @ 264192): Linux ext4 rootfs (1024 MiB)
+truncate -s 1168M "$RAW_IMG"
 sfdisk --quiet "$RAW_IMG" <<'EOF'
 label: gpt
 unit: sectors
 first-lba: 2048
 
-start=2048, size=131072, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI"
-start=133120, size=2097152, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="rootfs"
+start=2048, size=262144, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI"
+start=264192, size=2097152, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="rootfs"
 EOF
 
 dd if="$ESP_IMG" of="$RAW_IMG" bs=1M seek=1 conv=notrunc status=none
-dd if="$ROOT_IMG" of="$RAW_IMG" bs=1M seek=65 conv=notrunc status=none
+dd if="$ROOT_IMG" of="$RAW_IMG" bs=1M seek=129 conv=notrunc status=none
 
 OUT_QCOW2="${OUT_DIR}/fidont-ctap23-${ARCH}.qcow2"
 OUT_VMDK="${OUT_DIR}/fidont-ctap23-${ARCH}.vmdk"

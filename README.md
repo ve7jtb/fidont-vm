@@ -129,6 +129,25 @@ The included `./bin/fidont-vm` wrapper controls **VMware (`vmrun`)**, **UTM (`ut
    ```
    *(On Windows/Linux VMware Workstation, replace `-T fusion` with `-T ws`.)*
 
+#### ARM64 OVA import on Apple silicon
+
+Use the VMware ZIP for v0.2.15. Its published ARM64 OVA lacks an explicit
+ARM guest type. Fusion 26's OVF Tool 5.0 can also turn an explicit ARM
+guest type into `other` during import, which Fusion treats as x86.
+
+For an ARM64 OVA built with the updated packager, verify the release checksum
+and run this command from the repository with Python 3.11 or later. Choose a
+destination directory that does not exist yet.
+
+```bash
+python3 vm-builder/package-all.py --import-arm64-ova FIDOnt-CTAP23-arm64.ova ./fusion-import
+```
+
+The command checks the ARM descriptor, imports the disk using Fusion's OVF
+Tool and restores the ARM Debian guest type if the tool returned `other`.
+It prints the VMX path without starting the guest. Open the resulting
+`.vmwarevm` bundle in Fusion or start the VMX with `vmrun` as above.
+
 ### 2. UTM (macOS)
 1. Extract `FIDOnt-CTAP23-arm64.utm.zip` and double-click `FIDOnt-CTAP23-arm64.utm` to register in UTM, then click **Play** (or `./bin/fidont-vm --provider utm start`).
 2. UTM's emulated network automatically forwards host ports:

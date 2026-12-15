@@ -76,18 +76,18 @@ class ReleaseTests(unittest.TestCase):
         self.receipts = {}
         self.bind(self.ova, self.vmdk)
 
-    def make_ova(self, arch="arm64", ref="file1", size=4):
+    def make_ova(self, arch="arm64", ref="file1", size=4, guest="arm-debian12-64Guest"):
         disk = self.ova.stem + "-disk1.vmdk"
         files = {self.ova.stem + ".ovf": f"""
 <o:Envelope xmlns:o="http://schemas.dmtf.org/ovf/envelope/1"
  xmlns:r="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData"
- xmlns:v="http://www.vmware.com/schema/ovf">
+ xmlns:vmw="http://www.vmware.com/schema/ovf">
  <o:References><o:File o:id="file1" o:size="{size}" o:href="{disk}"/></o:References>
  <o:DiskSection><o:Disk o:fileRef="{ref}" o:diskId="d" o:capacity="1168"
  o:capacityAllocationUnits="byte * 2^20"
  o:format="http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"/></o:DiskSection>
  <o:VirtualSystem><o:Name>FIDOnt CTAP 2.3 ({arch})</o:Name>
- <o:OperatingSystemSection v:osType="otherGuest"/>
+ <o:OperatingSystemSection vmw:osType="{guest}"/>
  <o:VirtualHardwareSection><o:Item><r:ResourceType>17</r:ResourceType>
  <r:HostResource>ovf:/disk/d</r:HostResource></o:Item></o:VirtualHardwareSection>
  </o:VirtualSystem></o:Envelope>""".encode(), disk: b"disk"}
@@ -100,9 +100,44 @@ class ReleaseTests(unittest.TestCase):
                 entry.size = len(data)
                 archive.addfile(entry, io.BytesIO(data))
 
+    def fake_ovftool(self, args, check):
+        self.assertTrue(check)
+        target = Path(args[-1])
+        if target.suffix == ".ovf":
+            # Reproduce Fusion 26 losing the ARM type on export.
+            self.make_ova(guest="otherGuest")
+            with tarfile.open(self.ova) as archive:
+                for member in archive:
+                    (target.parent / member.name).write_bytes(archive.extractfile(member).read())
+            return
+        self.assertEqual(target.parent.suffix, ".vmwarevm")
+        disk = target.stem + "-disk1.vmdk"
+        (target.parent / disk).write_bytes(b"disk")
+        target.write_text(f'guestos = "{self.import_guest}"\nfirmware = "efi"\n'
+                          f'nvme0:0.fileName = "{disk}"\n')
+
+    def test_arm_ova_round_trip(self):
+        self.import_guest = "other"
+        with patch.object(pkg, "OVFTOOL", self.exe), patch.object(
+                pkg.subprocess, "run", side_effect=self.fake_ovftool):
+            _, ova = pkg.build_vmware_and_ova(self.dist, "arm64")
+            pkg.verify_ova(ova, self.vmdk, "arm64")
+            for guest in ("other", "arm-debian12-64"):
+                self.import_guest = guest
+                vmx = pkg.import_arm_ova(ova, self.dist / guest)
+                self.assertIn('guestos = "arm-debian12-64"', vmx.read_text())
+                with self.assertRaises(FileExistsError):
+                    pkg.import_arm_ova(ova, self.dist / guest)
+            self.import_guest = "debian12-64"
+            with self.assertRaisesRegex(RuntimeError, "configuration"):
+                pkg.import_arm_ova(ova, self.dist / "wrong")
+            self.make_ova(guest="otherGuest")
+            with self.assertRaisesRegex(RuntimeError, "descriptor"):
+                pkg.import_arm_ova(ova, self.dist / "generic")
+
     def test_ova_requires_matching_contents_even_with_new_receipt(self):
         self.ova.write_bytes(b"converted")
-        for options in (None, dict(arch="amd64"), dict(ref="wrong"), dict(size=3)):
+        for options in (None, dict(guest="otherGuest"), dict(guest="debian12_64Guest"), dict(arch="amd64"), dict(ref="wrong"), dict(size=3)):
             if options:
                 self.make_ova(**options)
             self.bind(self.ova, self.vmdk)
@@ -528,7 +563,8 @@ sudo(){ test "$1" = rm; rmdir "$5"; }
             self.bind(path, disk)
             with self.assertRaisesRegex(RuntimeError, "layout"):
                 self.run_manifest(path)
-        with patch.object(pkg.subprocess, "run"), patch.object(pkg, "OVFTOOL", self.exe):
+        self.import_guest = "other"
+        with patch.object(pkg.subprocess, "run", side_effect=self.fake_ovftool), patch.object(pkg, "OVFTOOL", self.exe):
             vm, _ = pkg.build_vmware_and_ova(self.dist, "arm64")
         self.bind(vm, self.vmdk)
         self.assertTrue(self.run_manifest(vm)["provenance_verified"])

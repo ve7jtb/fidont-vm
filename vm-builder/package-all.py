@@ -25,6 +25,8 @@ from release_provenance import (
     file_record, verify_binary, verify_identity, vendor_digest, locked_vendor_digest, verify_helper,
 )
 
+ARM_GUEST = "arm-debian12-64"
+ARM_OVF = ARM_GUEST + "Guest"
 UTM_QEMU_RES = Path("/Applications/UTM.app/Contents/Resources/qemu")
 VMWARE_TEMPLATE = Path("/Applications/VMware Fusion.app/Contents/Resources/template.vmx")
 OVFTOOL = Path("/Applications/VMware Fusion.app/Contents/Library/VMware OVF Tool/ovftool")
@@ -171,7 +173,7 @@ def build_vmware_and_ova(dist_dir: Path, arch: str) -> tuple[Path, Path]:
     kv.update(
         {
             "virtualHW.version": "20",
-            "guestOS": "arm-debian12-64" if arch == "arm64" else "debian12-64",
+            "guestOS": ARM_GUEST if arch == "arm64" else "debian12-64",
             "displayName": f"FIDOnt CTAP 2.3 ({arch})",
             "firmware": "efi",
             "memsize": "512",
@@ -198,12 +200,90 @@ def build_vmware_and_ova(dist_dir: Path, arch: str) -> tuple[Path, Path]:
     zip_directory(vm_dir, out_vm_zip)
 
     out_ova = dist_dir / f"FIDOnt-CTAP23-{arch}.ova"
-    if out_ova.exists():
-        out_ova.unlink()
     if not OVFTOOL.is_file():
         raise RuntimeError("OVF Tool is required to create the OVA")
-    subprocess.run([str(OVFTOOL), "--overwrite", "--quiet", str(vmx_path), str(out_ova)], check=True)
+    if arch == "arm64":
+        with tempfile.TemporaryDirectory(dir=dist_dir) as tmp:
+            stage = Path(tmp)
+            descriptor = stage / out_ova.with_suffix(".ovf").name
+            subprocess.run([str(OVFTOOL), "--quiet", str(vmx_path), str(descriptor)], check=True)
+            candidate = stage / out_ova.name
+            package_arm_ova(descriptor, candidate)
+            # Exercise the installed importer before issuing a packaging receipt.
+            import_arm_ova(candidate, stage / "check")
+            candidate.replace(out_ova)
+    else:
+        subprocess.run([str(OVFTOOL), "--overwrite", "--quiet", str(vmx_path), str(out_ova)], check=True)
     return out_vm_zip, out_ova
+
+
+def package_arm_ova(descriptor: Path, ova: Path) -> None:
+    # Fusion 26 exports the correct ARM VMX as the architecture-neutral otherGuest.
+    xml = descriptor.read_bytes()
+    old = b'vmw:osType="otherGuest"'
+    if xml.count(old) == 1:
+        xml = xml.replace(old, f'vmw:osType="{ARM_OVF}"'.encode())
+    check_arm_descriptor(xml)
+    descriptor.write_bytes(xml)
+    disk = descriptor.with_name(descriptor.stem + "-disk1.vmdk")
+    manifest = descriptor.with_suffix(".mf")
+    manifest.write_text("".join(
+        f"SHA256({path.name})= {sha256_file(path)}\n" for path in (descriptor, disk)
+    ))
+    with tarfile.open(ova, "x", format=tarfile.USTAR_FORMAT) as archive:
+        for path in (descriptor, manifest, disk):
+            archive.add(path, arcname=path.name)
+
+
+def check_arm_descriptor(xml: bytes) -> None:
+    ns = "{http://schemas.dmtf.org/ovf/envelope/1}"
+    vm, = ET.fromstring(xml).findall(ns + "VirtualSystem")
+    guest, = vm.findall(ns + "OperatingSystemSection")
+    if (vm.findtext(ns + "Name") != "FIDOnt CTAP 2.3 (arm64)"
+            or guest.get("{http://www.vmware.com/schema/ovf}osType") != ARM_OVF):
+        raise RuntimeError("Expected an explicit FIDOnt ARM64 OVA descriptor")
+
+
+def parse_vmx(text: str, name: str) -> dict[str, str]:
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        key = key.strip().lower()
+        if not sep or key in fields:
+            raise RuntimeError(f"Invalid VMX field in {name}")
+        fields[key] = value.strip().strip('"')
+    return fields
+
+
+def import_arm_ova(ova: Path, destination: Path) -> Path:
+    """Import a trusted FIDOnt ARM64 release into a new directory, without starting it."""
+    with tarfile.open(ova, "r:") as archive:
+        first = archive.next()
+        if not first or not first.isfile() or not first.name.endswith(".ovf") or first.size > 1024**2:
+            raise RuntimeError("Missing ARM64 OVF descriptor")
+        check_arm_descriptor(archive.extractfile(first).read())
+    name = "FIDOnt-CTAP23-arm64"
+    destination.mkdir()
+    bundle = destination / (name + ".vmwarevm")
+    bundle.mkdir()
+    subprocess.run([str(OVFTOOL), "--quiet", str(ova), str(bundle / (name + ".vmx"))], check=True)
+    vmx = bundle / (name + ".vmx")
+    text = vmx.read_text()
+    # OVF Tool 5.0 drops the ARM type on import too. Never coerce an explicit x86 guest.
+    fields = parse_vmx(text, vmx.name)
+    disk = name + "-disk1.vmdk"
+    if (fields.get("guestos") not in ("other", ARM_GUEST) or fields.get("firmware") != "efi"
+            or fields.get("nvme0:0.filename") != disk or not (vmx.parent / disk).is_file()):
+        raise RuntimeError("Unexpected ARM64 VMware import configuration")
+    if fields["guestos"] == "other":
+        text, count = re.subn(r'(?im)^guestos[ \t]*=[ \t]*"other"[ \t]*$',
+                              f'guestos = "{ARM_GUEST}"', text)
+        if count != 1:
+            raise RuntimeError("Cannot restore ARM64 VMware guest type")
+        vmx.write_text(text)
+    if parse_vmx(vmx.read_text(), vmx.name)["guestos"] != ARM_GUEST:
+        raise RuntimeError("Fusion import lost the ARM64 guest type")
+    return vmx
 
 
 def sha256_file(path: Path) -> str:
@@ -448,7 +528,7 @@ def verify_ova_disk(source, disk, capacity, arch):
     subprocess.run(["qemu-img", "compare", "-q", "-f", "vmdk", "-F", "vmdk",
                     str(source), str(disk)], check=True)
     # build-vm-image.sh places a 128 MiB EFI partition at offset 1 MiB.
-    # OVF Tool can emit otherGuest for arm64. Check the bootloader itself.
+    # Verify the actual loader independently of the guest type.
     esp = disk.with_suffix(".esp")
     loader = disk.with_suffix(".efi")
     boot, machine = {"arm64": ("BOOTAA64", 0xaa64), "amd64": ("BOOTX64", 0x8664)}[arch]
@@ -482,7 +562,7 @@ def verify_ova(ova, source, arch):
         vm, = root.findall("o:VirtualSystem", ns)
         guest, = vm.findall("o:OperatingSystemSection", ns)
         host, = vm.findall("o:VirtualHardwareSection/o:Item[r:ResourceType='17']/r:HostResource", ns)
-        types = {"arm64": {"otherGuest", "arm-debian12-64Guest"}, "amd64": {"debian12_64Guest"}}
+        types = {"arm64": {ARM_OVF}, "amd64": {"debian12_64Guest"}}
         if (root.tag != attr + "Envelope" or vm.findtext("o:Name", namespaces=ns) != f"FIDOnt CTAP 2.3 ({arch})"
                 or guest.get("{http://www.vmware.com/schema/ovf}osType") not in types[arch]
                 or file.get(attr + "href") != member
@@ -529,14 +609,8 @@ def verify_vm_config(z, name, source):
         except (KeyError, ValueError, TypeError, plistlib.InvalidFileException) as exc:
             raise RuntimeError(f"Invalid UTM configuration in {name}") from exc
     else:
-        fields = {}
-        for line in data.decode().splitlines():
-            key, sep, value = line.partition("=")
-            key = key.strip().lower()
-            if not sep or key in fields:
-                raise RuntimeError(f"Invalid VMX field in {name}")
-            fields[key] = value.strip().strip('"')
-        expected = {"guestos": "arm-debian12-64" if arch == "arm64" else "debian12-64",
+        fields = parse_vmx(data.decode(), name)
+        expected = {"guestos": ARM_GUEST if arch == "arm64" else "debian12-64",
                     "firmware": "efi", "nvme0.present": "TRUE", "nvme0:0.present": "TRUE",
                     "nvme0:0.filename": source}
         if (all(fields.get(k) == v for k, v in expected.items())
@@ -867,12 +941,18 @@ def write_checksums(dist_dir: Path, files: list[Path]) -> Path:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dist-dir", required=True)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dist-dir")
+    mode.add_argument("--import-arm64-ova", nargs=2, metavar=("OVA", "NEW_DIRECTORY"),
+                      help="Import a trusted FIDOnt ARM64 OVA into VMware Fusion")
     ap.add_argument("--skip-audit", action="store_true", help="Skip cargo audit check (not for production releases)")
     ap.add_argument("--manifest-only", action="store_true", help="Only generate RELEASE_MANIFEST.json and SHA256SUMS.txt for existing dist artifacts")
     ap.add_argument("--sign-key", type=Path, default=None, help="Optional SSH private key to sign PROVENANCE.intoto.jsonl via ssh-keygen -Y sign")
     ap.add_argument("--allow-missing-provenance", action="store_true", help="Allow missing BUILD_PROVENANCE.json (for local dev only)")
     args = ap.parse_args()
+    if args.import_arm64_ova:
+        print(import_arm_ova(*(Path(x).expanduser().resolve() for x in args.import_arm64_ova)))
+        return 0
     dist_dir = Path(args.dist_dir).expanduser().resolve()
     repo_root = Path(__file__).resolve().parent.parent
 

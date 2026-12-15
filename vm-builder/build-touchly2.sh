@@ -121,7 +121,9 @@ echo "==> Building fidont-pi v${EXPECTED_VERSION} (fidont=${EXPECTED_FIDONT_COMM
 
 build_target() {
   local arch=$1 target=$2 stripper=$3
-  cargo build --release --locked --offline --bin fidont-pi --bin fidont-provision-store --target "$target"
+  cargo build --release --locked --offline --bin fidont-pi --bin fidont-provision-store --bin fidont-test --target "$target"
+  mkdir -p "$run/qualification"
+  "$stripper" --strip-unneeded -o "$run/qualification/fidont-test-$arch" "$CARGO_TARGET_DIR/$target/release/fidont-test"
   "$stripper" --strip-unneeded -o "$out/fidont-pi-$arch" "$CARGO_TARGET_DIR/$target/release/fidont-pi"
   "$stripper" --strip-unneeded -o "$out/fidont-provision-store-linux-$arch" "$CARGO_TARGET_DIR/$target/release/fidont-provision-store"
 }

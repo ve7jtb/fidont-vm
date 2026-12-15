@@ -45,6 +45,9 @@ jobs:
         run: |
           bash -n pi-runner/package-bundle.sh
           bash -n vm-builder/build-touchly2.sh
+          python3 -B -m unittest discover -s vm-builder/qualification
+          for script in vm-builder/qualification/*.sh; do bash -n "$script"; done
+          node --check vm-builder/qualification/report.cjs
           python3 vm-builder/test_release.py
           python3 vm-builder/test_recovery.py
           bash vm-builder/test_usb.sh
@@ -58,7 +61,7 @@ jobs:
         run: cargo test --locked --all-targets
         working-directory: pi-runner
       - name: Build locked release binaries
-        run: cargo build --release --locked --bin fidont-pi --bin fidont-provision-store
+        run: cargo build --release --locked --bin fidont-pi --bin fidont-provision-store --bin fidont-test
         working-directory: pi-runner
       - name: Verify offline vendored build
         run: |

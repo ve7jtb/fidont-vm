@@ -41,6 +41,11 @@ fn endpoint(hid: bool) -> File {
             && text(p.join("serial")) == "FIDONT-VM-0001"
     });
     if hid {
+        let iface = dev.join(format!(
+            "{}:1.0",
+            dev.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(text(iface.join("bInterfaceClass")), "03");
         let h = one("/sys/class/hidraw", |p| p.starts_with(&dev));
         rw(Path::new("/dev").join(h.file_name().unwrap()))
     } else {
@@ -48,6 +53,8 @@ fn endpoint(hid: bool) -> File {
             "{}:1.1",
             dev.file_name().unwrap().to_str().unwrap()
         ));
+        assert_eq!(text(iface.join("bInterfaceClass")), "0b");
+        assert!(iface.join("ep_85").is_dir());
         assert!(iface.join("ep_07").is_dir() && iface.join("ep_86").is_dir());
         let num = |s: &str| text(dev.join(s)).parse::<u16>().unwrap();
         let f = rw(format!(
@@ -102,6 +109,10 @@ fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
         if r[4] != 0xbb {
             break r;
         }
+        assert!(
+            r[5..7] == [0, 1] && matches!(r[7], 1 | 2),
+            "invalid keepalive"
+        );
     };
     assert_eq!(first[4], cmd, "HID command");
     let length = u16::from_be_bytes([first[5], first[6]]) as usize;
@@ -124,6 +135,10 @@ fn hid(data: &[u8]) -> Vec<u8> {
     let init = hid_msg(&mut f, &[255; 4], 0x86, &nonce);
     assert!(init.len() == 17 && init.starts_with(&nonce));
     let cid = &init[8..12];
+    assert!(
+        cid != [0; 4] && cid != [255; 4] && init[16] & 4 != 0,
+        "invalid INIT"
+    );
     if data == [4] {
         for n in [1, 57, 58, 64, 512, 1024] {
             let mut ping = vec![0; n];
@@ -140,16 +155,23 @@ struct Bulk {
     timeout: u32,
     buf: *mut u8,
 }
-fn bulk(f: &File, ep: u32, b: &mut [u8]) -> usize {
+fn bulk(f: &File, ep: u32, b: &mut [u8], end: Instant) -> usize {
     let mut req = Bulk {
         ep,
         len: b.len() as u32,
-        timeout: 15000,
+        timeout: end
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, 45000) as u32,
         buf: b.as_mut_ptr(),
     };
     // USBDEVFS_BULK. The slice remains live for the synchronous ioctl.
     let n = unsafe { libc::ioctl(f.as_raw_fd(), 0xc0185502 as libc::c_ulong, &mut req) };
-    assert!(n >= 0, "CCID bulk: {}", std::io::Error::last_os_error());
+    assert!(
+        n >= 0,
+        "CCID bulk ep {ep:#x}: {}",
+        std::io::Error::last_os_error()
+    );
     n as usize
 }
 fn ccid(data: &[u8]) -> Vec<u8> {
@@ -188,6 +210,28 @@ fn drain_notifications(f: &File, done: std::sync::mpsc::Receiver<()>) {
         }
     }
 }
+fn complete(b: &[u8], seq: u8) -> bool {
+    if b.len() < 10 {
+        return false;
+    }
+    assert!(b[0] == 0x80 && b[5] == 0 && b[6] == seq);
+    let size = u32::from_le_bytes(b[1..5].try_into().unwrap()) as usize + 10;
+    assert!(
+        size <= 65548 && b.len() <= size,
+        "invalid CCID frame length"
+    );
+    b.len() == size
+}
+#[test]
+fn fragments() {
+    let mut b = [0x80, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0x90, 0];
+    for n in 0..b.len() {
+        assert!(!complete(&b[..n], 1));
+    }
+    assert!(complete(&b, 1));
+    b[4] = 1;
+    assert!(std::panic::catch_unwind(|| complete(&b, 1)).is_err());
+}
 fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
     let mut seq = 0;
     let mut transfer = |cmd: u8, data: &[u8]| {
@@ -196,22 +240,35 @@ fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
         b.extend_from_slice(&(data.len() as u32).to_le_bytes());
         b.extend_from_slice(&[0, seq, 0, 0, 0]);
         b.extend_from_slice(data);
-        assert_eq!(bulk(f, 7, &mut b), b.len());
+        let start = Instant::now();
+        let end = start + Duration::from_secs(45);
+        assert_eq!(bulk(f, 7, &mut b, end), b.len());
         b.resize(65548, 0);
-        let end = Instant::now() + Duration::from_secs(45);
         loop {
-            assert!(Instant::now() < end, "CCID deadline");
-            let n = bulk(f, 0x86, &mut b);
-            assert!(n >= 10 && b[0] == 0x80 && b[5] == 0 && b[6] == seq);
-            assert_eq!(
-                u32::from_le_bytes(b[1..5].try_into().unwrap()) as usize,
-                n - 10
-            );
-            if b[7] & 0xc0 == 0x80 {
+            let mut n = 0;
+            loop {
+                assert!(Instant::now() < end, "CCID deadline seq={seq} read={n}");
+                let received = bulk(f, 0x86, &mut b[n..], end);
+                assert!(received > 0, "empty CCID fragment");
+                n += received;
+                if complete(&b[..n], seq) {
+                    break;
+                }
+            }
+            if b[7] == 0x80 {
+                assert!(n == 10 && b[8] != 0 && b[9] == 0);
                 continue;
             }
-            assert_eq!(b[7] & 0xc0, 0, "CCID error");
+            eprintln!("CCID seq={seq} elapsed_ms={}", start.elapsed().as_millis());
+            assert_eq!(&b[7..10], &[0, 0, 0], "CCID error or unexpected chaining");
             if cmd == 0x62 {
+                let atr = &b[10..n];
+                assert!(
+                    atr.len() == 16
+                        && atr.starts_with(b"\x3b\x89\x80\x31\xfe\x45FIDOntPQC")
+                        && atr[1..].iter().fold(0, |a, b| a ^ b) == 0,
+                    "invalid ATR"
+                );
                 return Vec::new();
             }
             assert!(n >= 12 && b[n - 2..n] == [0x90, 0], "APDU status");
@@ -219,10 +276,11 @@ fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
         }
     };
     transfer(0x62, &[]);
-    transfer(
+    let selected = transfer(
         0x6f,
         &[0, 164, 4, 0, 0, 0, 8, 0xa0, 0, 0, 6, 0x47, 0x2f, 0, 1, 0, 0],
     );
+    assert_eq!(selected, b"U2F_V2");
     let mut apdu = vec![128, 16, 0, 0, 0];
     apdu.extend_from_slice(&(data.len() as u16).to_be_bytes());
     apdu.extend_from_slice(data);
@@ -232,10 +290,18 @@ fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
 pub fn exchange(bus: &str, request: &[u8]) -> Vec<u8> {
     assert!(!request.is_empty() && request.len() <= 7609);
     if request != [4] {
-        assert!(matches!(request[0], 1 | 2));
+        assert!(matches!(request[0], 1 | 2 | 6 | 7 | 10));
+        assert_eq!(std::env::var("FIDONT_FIXTURE").as_deref(), Ok("1"));
+        let session = text("/run/fidont-qualification/session".into());
+        assert!(session.len() == 36 && std::env::var("FIDONT_SESSION").unwrap() == session);
+        assert_eq!(text("/run/fidont-qualification/status".into()), "running");
         let pid = text("/run/fidont-test/pid".into())
             .parse::<u32>()
             .expect("disposable fixture required");
+        assert_eq!(
+            fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+            Path::new("./fidont-pi").canonicalize().unwrap()
+        );
         let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
         let argv = args.split(|&b| b == 0).collect::<Vec<_>>();
         assert!(

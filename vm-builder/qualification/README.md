@@ -4,7 +4,7 @@ Use a fresh disposable overlay of the matching FIDOnt VM on each architecture. T
 
 ## Build on Linux
 
-Build fidont-test and fidont-pi from pi-runner for the guest architecture with the same locked release inputs. Build the reference bundle following headless/README.md in the conformance checkout. Supply the appropriate Linux Node binary (tested with 24.22.0). Use the host architecture for the seed validator. Run from the fidont-vm root with a new disk filename and e2fsprogs installed.
+The Touchly2 builder puts fidont-test in the run's qualification directory alongside the separate release output. Use fidont-test and fidont-pi for the same guest architecture from the same locked build. Build the reference bundle following headless/README.md in the conformance checkout. Supply the appropriate Linux Node binary (tested with 24.22.0). Use the host architecture for the seed validator. Run from the fidont-vm root with a new disk filename and e2fsprogs installed.
 
 ```sh
 umask 077
@@ -13,12 +13,16 @@ bash vm-builder/qualification/payload.sh "$arch" "$guest_test" "$guest_node" "$b
 qemu-img create -f qcow2 -F qcow2 -b "$absolute_base_image" "$arch-test.qcow2"
 ```
 
+The packager checks the architecture of all three ELF programs. It checks reference.lock.json against the bundled code and the normalized suite content. That content hash excludes only the checkout commit, which the manifest records separately. Review source changes before updating the pins. Use the esbuild version from the conformance repository and a clean build directory.
+
 Use arm64 or amd64 for arch. Boot the overlay with fresh firmware variables, no network, the guest agent and these QEMU options
 
 ```sh
 -nic none -drive if=none,id=tests,file="$arch.ext4",format=raw,readonly=on \
     -device virtio-blk-pci,drive=tests,serial=FIDONT-TEST
 ```
+
+Retain the generated $arch.ext4.json build manifest on the host. Generate an independent UUID with uuidgen, convert it to lowercase and pass it to the guest as $session. Never reuse this ID. The manifest records the source revisions and hashes of the actual artifacts. It must come from a trusted build. The files on the guest alone do not prove provenance.
 
 ## Run as root inside the disposable guest
 
@@ -28,21 +32,22 @@ mkdir -p /mnt/test
 mount -o ro LABEL=FIDONT-TEST /mnt/test
 cd /mnt/test
 sha256sum -c --status SHA256SUMS
-bash guest.sh regression
+bash guest.sh regression "$session"
 cat /run/fidont-qualification/status
 ```
 
-The wrapper stops normal services and leaves them stopped. Copy rust.json and reference.json from /run/fidont-qualification to a fresh host directory before shutdown. Require a successful script exit and passed status. Then power off and discard the overlay. On the host run
+The wrapper stops normal services and leaves them stopped. Copy all reports including status, session, report.html and every JSON file from /run/fidont-qualification to a fresh host directory before shutdown. Require a successful script exit and passed status. Then power off and discard the overlay. On the host run
 
 ```sh
-python3 vm-builder/qualification/compare.py "$report_directory" "$arch"
+python3 vm-builder/qualification/compare.py "$report_directory" "$arch" "$arch.ext4.json" "$session"
+python3 -B vm-builder/qualification/replay.py "$report_directory" "$arch" "$arch.ext4.json" "$session"
 python3 -B -m unittest discover -s vm-builder/qualification
 ```
 
-Use integrity in guest.sh and --mode integrity for the comparator to restrict USB traffic to read-only checks. The dashboard reads /api/qualification while the candidate daemon runs. Reports and status are volatile.
+The replay command verifies the dashboard download and injects 14 defects into temporary copies of a complete regression run. Use integrity in guest.sh and --mode integrity for the comparator to restrict USB traffic to read-only checks. Skip replay in that mode. The dashboard reads /api/qualification while the candidate daemon runs. Open the exported report.html offline for the completed result and downloadable JSON. Require the host comparator to pass before accepting any run. Startup, power loss or cleanup failure can leave no receipt. Discard that overlay and repeat with a fresh session.
 
 ## Coverage
 
-The inventory in pi-runner/src/bin/qualification/cases.txt defines the order and expected outcomes. Both runners send CTAP commands through Linux dummy_hcd using hidraw for HID and usbfs for CCID. There is no PC/SC middleware or physical USB link in this test. The dashboard check uses HTTP only for status.
+The inventory in pi-runner/src/bin/qualification/cases.txt defines the order and expected outcomes. Both runners send CTAP commands through Linux dummy_hcd using hidraw for HID and usbfs for CCID. The direct path needs no PC/SC middleware. In a guest with pcscd and fidont-ccid-client installed, the fixture also checks GetInfo through PC/SC after the direct exchanges. Keep the PC/SC service from claiming the interface during the direct phase. The optional check is reported separately. No physical USB device is needed. Loopback HTTP supplies the dashboard state, dynamic metadata and the UI-only disable and enable operations. All CTAP commands use simulated USB.
 
-Each runner starts with its own temporary store and SCP keys. The fixture checks the original guest store, keys and configuration by digest on exit. Integrity checks the factory GetInfo profile on both transports. The native expectations are pinned to this profile and must be reviewed when the factory metadata changes. Regression creates temporary non-discoverable credentials and verifies assertions on the opposite transport, including rejection of a corrupted signature for ES256 and both FN-DSA variants. Cleanup discards the temporary state. PIN changes, reset and discoverable credential management are outside this matrix.
+Each runner starts with its own temporary store and SCP keys. The fixture checks the original guest store, keys and configuration by digest on exit. Integrity checks the factory GetInfo profile on both transports. The native expectations are pinned to this profile and must be reviewed when the factory metadata changes. Regression creates temporary non-discoverable credentials and verifies assertions on the opposite transport, including rejection of a corrupted signature for ES256 and both FN-DSA variants. Cleanup discards the temporary state. Each runner also creates a discoverable ES256 credential. A shared Node fixture drives restarts, PIN changes, authenticated enumeration, user update, deletion and reset over the USB adapter. Each runner verifies discovery and allow-list responses across both transports and restarts. The reference then runs seven original Mocha tests over HID. They cover GetInfo P-1 through P-3, key agreement P-1 for each PIN protocol, MakeCredential request P-1 and GetAssertion request P-1. A registered case only counts if Mocha reports it as passed. Each restart preserves the temporary store until its runner finishes. An interrupted fixture requires a new overlay.

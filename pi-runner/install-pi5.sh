@@ -170,7 +170,7 @@ phase() {
 }
 finish_install() {
   [[ ! -e "$init" && -s /var/lib/fidont/store.bin && -s /var/lib/fidont/scp_keys.bin ]] || return 1
-  rm -f "$pending/phase" "$pending/next"
+  rm -f "$pending/phase" "$pending/next" "$pending/identity"
   rmdir "$pending"
 }
 if [[ ! -d "$pending" ]] && systemctl cat fidont-pi.service >/dev/null 2>&1; then
@@ -185,8 +185,31 @@ if [[ -d "$pending" ]]; then
   if [[ -e "$pending/phase" && "$(cat "$pending/phase")" == "reboot-$(cat /proc/sys/kernel/random/boot_id)" ]]; then
     NEEDS_REBOOT=true
   elif systemctl is-active --quiet fidont-pi.service; then
-    verify_service_health "$EXPECTED_VERSION" "$(resolve_http_base)" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN"
+    # Finish the running installation against its own identity, even when
+    # invoked from a newer bundle. Older journals have only the installed CLI.
+    installed=/usr/local/bin/fidont-pi
+    base=$(resolve_http_base)
+    previous=$("$installed" --build-info | python3 -c '
+import json, sys, urllib.request
+from pathlib import Path
+record = Path(sys.argv[1])
+installed = json.load(sys.stdin)
+if record.exists() and json.loads(record.read_text()) != installed:
+    raise SystemExit("Interrupted install identity mismatch")
+with urllib.request.urlopen(sys.argv[2] + "/api/status", timeout=3) as response:
+    running = json.load(response)
+b = installed["build"]
+if running["build"] != b or running["version"] != installed["version"]:
+    raise SystemExit("Running service differs from installed binary")
+print(installed["version"], b["fidont_commit"], b["opensk_commit"])
+' "$pending/identity" "$base")
+    read -r old_version old_commit old_opensk <<< "$previous"
+    verify_service_health "$old_version" "$base" "$old_commit" "$old_opensk"
     finish_install
+    if ! cmp -s "$installed" "$runner" || ! cmp -s /usr/local/bin/fidont-provision-store "$helper"; then
+      deploy_candidate "$runner" "$helper"
+      install_virtualhere
+    fi
     exit 0
   fi
   echo "Resuming interrupted installation"
@@ -208,6 +231,7 @@ if [[ ! -e "$pending/phase" && ! -e /var/lib/fidont/store.bin && ! -e /var/lib/f
   echo fresh > "$init"
 fi
 if [[ "${NEEDS_REBOOT:-false}" != true ]]; then phase installing; fi
+rm -f "$pending/identity"
 install_virtualhere
 install -m 0755 "$runner" /usr/local/bin/fidont-pi
 install -m 0755 "$helper" /usr/local/bin/fidont-provision-store
@@ -272,7 +296,13 @@ rm -f "$DEFAULT_CFG_TMP"
 # 4. Configure USB peripheral mode overlay under [all] in /boot/firmware/config.txt (only on gadget-capable Pis)
 BOOT_CFG="/boot/firmware/config.txt"
 if [[ "$GADGET_CAPABLE" == "true" && -f "$BOOT_CFG" ]]; then
-  if ! grep -Fxq 'dtoverlay=dwc2,dr_mode=peripheral' "$BOOT_CFG"; then
+  # A matching directive inside a model-specific section is not global.
+  if ! awk '
+    { sub(/#.*/, ""); gsub(/[[:space:]]/, "") }
+    /^\[/ { global_section = ($0 == "[all]") }
+    global_section && $0 == "dtoverlay=dwc2,dr_mode=peripheral" { found = 1 }
+    END { exit !found }
+  ' "$BOOT_CFG"; then
     echo "==> Appending '[all] dtoverlay=dwc2,dr_mode=peripheral' to ${BOOT_CFG}"
     NEEDS_REBOOT="true"
     phase "reboot-$(cat /proc/sys/kernel/random/boot_id)"
@@ -297,7 +327,10 @@ systemctl enable fidont-usb-gadget.service fidont-pi.service
 if [[ "${NEEDS_REBOOT:-false}" == "true" ]]; then
   echo "==> Reboot required to activate dtoverlay=dwc2; skipping immediate service restart."
 else
+  "$runner" --build-info > "$pending/next"
+  mv "$pending/next" "$pending/identity"
   phase starting
+  sync -f "$pending"
   systemctl restart fidont-usb-gadget.service
   systemctl restart fidont-pi.service
   verify_service_health "$EXPECTED_VERSION" "$(resolve_http_base)" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN"

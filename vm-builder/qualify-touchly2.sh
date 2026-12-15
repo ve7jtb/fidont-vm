@@ -41,9 +41,11 @@ trap restore EXIT
 trap 'exit 1' INT TERM HUP
 sudo systemctl stop fidont-pi
 sudo "$PWD/scripts/fidont-usb-gadget.sh" gadget
-sudo systemd-run --unit="$unit" --property=RuntimeMaxSec=210 --setenv=FIDONT_CREDENTIAL_MANAGEMENT=full "$candidate" --store "$state/store.bin" --http-addr 127.0.0.1:19086 --gpio-pin 17 --up-mode interactive --hid-device /dev/hidg0 --ccid-ffs-dir /dev/ffs-ccid --gadget-script "$PWD/scripts/fidont-usb-gadget.sh"
+session=$(tr -d '-' </proc/sys/kernel/random/uuid)
+sudo systemd-run --setenv="FIDONT_QUALIFICATION=$session" --unit="$unit" --property=RuntimeMaxSec=210 --setenv=FIDONT_CREDENTIAL_MANAGEMENT=full "$candidate" --store "$state/store.bin" --http-addr 127.0.0.1:19086 --gpio-pin 17 --up-mode interactive --hid-device /dev/hidg0 --ccid-ffs-dir /dev/ffs-ccid --gadget-script "$PWD/scripts/fidont-usb-gadget.sh"
 sleep 4
 if ! systemctl is-active --quiet "$unit";then sudo journalctl -u "$unit" -n 12 --no-pager;exit 1;fi
 sudo "$PWD/scripts/fidont-usb-gadget.sh" verify-mode gadget composite
+echo "Qualification session $session"
 echo "Ready. Finish by creating $state/done"
 for i in $(seq 1 175);do test ! -e "$state/done" || break;sleep 1;done

@@ -8,6 +8,9 @@ import hashlib
 import json
 import os
 import sys
+import subprocess
+from pathlib import Path
+from cryptography.exceptions import InvalidSignature
 import time
 import urllib.request as u
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +30,10 @@ parser.add_argument(
     "--isolated-source",
     help="Expected test build source SHA256 on the isolated Touchly2 tunnel",
 )
+parser.add_argument("--session")
 args = parser.parse_args()
+if bool(args.session) != bool(args.isolated_source):
+    parser.error("--isolated-source and --session are required together")
 if args.target == "nordic" and args.isolated_source:
     parser.error("Nordic tests are read-only")
 product = "Wasefire" if args.target == "nordic" else "Wasefire FIDOnt (touchly2)"
@@ -62,6 +68,9 @@ assert "FIDO_2_3" in a[1] and len(a[10]) > 0
 assert len({entry["alg"] for entry in a[10]}) == len(a[10])
 if not args.isolated_source:
     sys.exit(0)
+verifier = Path(os.environ.get("FIDONT_VERIFIER", Path(__file__).resolve().parents[1] / "pi-runner/target/debug/verify-fndsa"))
+if not os.access(verifier, os.X_OK):
+    raise SystemExit("Build verify-fndsa before isolated qualification")
 base = "http://127.0.0.1:19086"
 
 
@@ -172,6 +181,12 @@ def ccid(m):
     return data
 
 
+def approve(transport, message):
+    channel = dev._channel_id.to_bytes(4, "big") if transport == "HID" else b""
+    digest = hashlib.sha256(channel + message).hexdigest()
+    api(f"qualification/touch?session={args.session}&transport={transport}&digest={digest}", True)
+
+
 def command(transport, cmd, body):
     m = bytes([cmd]) + cbor.encode(body)
     with ThreadPoolExecutor(1) as pool:
@@ -181,7 +196,7 @@ def command(transport, cmd, body):
         )
         while not result.done() and time.monotonic() - started < 4:
             if api("status")["waiting_for_up"]:
-                api("touch", True)
+                approve(transport, m)
                 break
             time.sleep(0.025)
         raw = result.result(10)
@@ -195,6 +210,28 @@ def command(transport, cmd, body):
             flush=True,
         )
         return cbor.decode(raw[1:])
+
+
+def verify_assertion(key, message, signature):
+    def valid(sig):
+        if key[3] == -7:
+            try:
+                ES256(key).verify(message, sig)
+                return True
+            except InvalidSignature:
+                return False
+        assert key[1] == 7 and key[3] in (-59, -60)
+        result = subprocess.run(
+            [verifier, str(key[3]), key[-1].hex(), message.hex(), sig.hex()],
+            timeout=5,
+        )
+        if result.returncode not in (0, 1):
+            result.check_returncode()
+        return result.returncode == 0
+
+    assert valid(signature), "invalid assertion signature"
+    corrupted = bytes([signature[0] ^ 1]) + signature[1:]
+    assert not valid(corrupted), "accepted corrupted signature"
 
 
 for alg in (-7, -59, -60):
@@ -222,9 +259,8 @@ for alg in (-7, -59, -60):
             get, 2, {1: rp, 2: challenge, 3: [{"type": "public-key", "id": cred}]}
         )
         assert a[2][:32] == auth[:32] and a[2][32] & 1 and len(a[3]) > 0
-        if alg == -7:
-            ES256(key).verify(a[2] + challenge, a[3])
-        print(alg, make, "->", get, "signature bytes", len(a[3]), flush=True)
+        verify_assertion(key, a[2] + challenge, a[3])
+        print(alg, make, "->", get, "verified, corruption rejected, signature bytes", len(a[3]), flush=True)
 assert api("status")["authenticator"]["resident_keys"] == 0
 assert api("credentials")["total"] == 0
 rp = "resident.qual.fidont.test"
@@ -289,7 +325,7 @@ def reset(kind):
             ok(l.SCardDisconnect(card, 2))
         time.sleep(0.15)
         assert api("status")["waiting_for_up"] and not hid.done()
-        api("touch", True)
+        approve("HID", bytes([11]))
         hid.result(5)
         time.sleep(0.25)
         assert not api("status")["waiting_for_up"]

@@ -15,6 +15,16 @@ trap cleanup EXIT
 for arch in arm64 amd64; do
  test -s "out/FIDOnt-CTAP23-$arch.qcow2.xz"
  qemu-img convert -f qcow2 -O raw out/fidont-ctap23-$arch.qcow2 "$work/disk.raw"
+ # Check the full reconstructed disk, including free blocks and partition gaps.
+ if LC_ALL=C grep -aFq 'fidont-deleted-' "$work/disk.raw"; then
+   echo "Deleted canary present in $arch image" >&2
+   exit 1
+ else
+   test "$?" = 1
+ fi
+ for name in /vmlinuz /initrd.img /loader/entries/fidont.conf /EFI/BOOT; do
+   mdir -i "$work/disk.raw@@1048576" "::$name" >/dev/null
+ done
  loop=$(sudo losetup --read-only --show -fP "$work/disk.raw")
  sudo mount -o ro,noload "${loop}p2" "$work/mnt"
  state="$work/mnt/var/lib/fidont"
@@ -35,6 +45,22 @@ python3 - "$work" <<'PY'
 import sys,subprocess,urllib.request,json,time,shutil
 from pathlib import Path
 root=Path(sys.argv[1])
+bad = root / 'invalid'
+shutil.copytree(root / 'arm64', bad)
+image = bad / 'store.bin'
+data = bytearray(image.read_bytes())
+# Damage the active seal in a disposable copy without changing the flash geometry.
+offset = data.rindex(b'FIDONT01')
+data[offset + 12] ^= 1
+image.write_bytes(data)
+failed = subprocess.run(['out/fidont-pi-arm64', '--store', image, '--http-addr', 'none',
+                         '--gpio-pin', 'none', '--gadget-script', '/usr/bin/false',
+                         '--hid-device', bad/'nohid', '--ccid-ffs-dir', 'none'],
+                        capture_output=True, timeout=10)
+assert failed.returncode != 0 and b'checksum' in failed.stderr, failed.stderr
+assert (bad / 'store.initialize').exists() and not (bad / 'scp_keys.bin').exists()
+assert image.read_bytes() == data
+print('Invalid seal preserved marker and store without creating an SCP identity')
 shutil.copytree(root/'arm64',root/'second')
 identities = set()
 metadata = []

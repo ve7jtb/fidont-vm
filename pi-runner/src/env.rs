@@ -693,6 +693,13 @@ fn buffer_options() -> BufferOptions {
     }
 }
 
+/// Check the on-disk image under the first-boot lock before creating an identity.
+pub fn validate_first_boot(path: &Path) -> std::io::Result<()> {
+    let (storage, _) = load_buffer_storage(Some(path), false)?;
+    let store = Store::new(storage).map_err(|(err, _)| image_error(err))?;
+    validate_image(&store)
+}
+
 fn load_buffer_storage(path: Option<&Path>, initialize: bool) -> std::io::Result<(BufferStorage, Option<[u8; 32]>)> {
     use sha2::{Digest, Sha256};
     let mut digest = None;

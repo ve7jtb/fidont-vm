@@ -740,6 +740,16 @@ fn release_store_rejects_device_state_and_discards_deleted_bytes() {
     };
     assert!(valid(&path));
     for key in [
+        keys::ATTESTATION_CERTIFICATE_EXTRA_SHARDS.end - 1,
+        keys::ENTERPRISE_ATTESTATION_PRIVATE_KEY,
+        keys::ENTERPRISE_ATTESTATION_CERTIFICATE_EXTRA_SHARDS.end - 1,
+        fidont_pi::attestation::PROFILE_TAIL,
+    ] {
+        env.insert(key, &[0xab; 32]).unwrap();
+        assert!(!valid(&path) && !export() && !clean.exists(), "orphan {key}");
+        env.remove(key).unwrap();
+    }
+    for key in [
         keys::ATTESTATION_ID,
         keys::ATTESTATION_PRIVATE_KEY,
         keys::ATTESTATION_CERTIFICATE,

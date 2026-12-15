@@ -185,6 +185,11 @@ for ARCH in arm64 amd64; do
     exit 1
   fi
   sudo rm -f "$MNT/root/.bash_history" "$MNT/var/lib/fidont/"*.tmp
+  # A deleted canary must never reach any sector of the distribution disk.
+  canary="fidont-deleted-$(cat /proc/sys/kernel/random/uuid)"
+  echo "$canary" | sudo tee "$MNT/var/lib/fidont/.release-canary" >/dev/null
+  sudo sync
+  sudo unlink "$MNT/var/lib/fidont/.release-canary"
   sudo chmod 0700 "$MNT/var/lib/fidont"
   if sudo test -f "$MNT/var/lib/fidont/store.bin"; then
     sudo chmod 0600 "$MNT/var/lib/fidont/store.bin"
@@ -211,11 +216,46 @@ for ARCH in arm64 amd64; do
 
   sudo python3 -I scripts/deploy_state.py guest-units "$MNT"
   sudo "$helper" --validate-release-store "$guest_store"
-  sudo sync
+  # Rebuild from live files only. Never convert the previously used disk.
+  stage="$run/repack-$ARCH"
+  mkdir -p "$stage"/{root,esp}
+  extra=()
+  if sudo test -L "$MNT/lib64"; then extra+=(lib64); fi
+  sudo tar -C "$MNT" --xattrs --acls --one-file-system \
+    --exclude=var/lib/fidont --exclude=var/log/\* --exclude=root/.ssh \
+    -cf - bin boot dev etc home lib media mnt opt proc root run sbin srv sys tmp usr var "${extra[@]}" \
+    | sudo tar --xattrs --acls -C "$stage/root" -xf -
+  sudo install -d -m 0700 "$stage/root/var/lib/fidont"
+  sudo install -m 0600 "$guest_store" "$MNT/var/lib/fidont/store.initialize" "$stage/root/var/lib/fidont/"
   sudo umount "$MNT"
   sudo losetup -d "$LOOP"
   LOOP=""
   rmdir "$MNT"
+  # Same GPT layout and labels as build-vm-image.sh.
+  mcopy -s -i "$RAW@@1048576" ::/EFI ::/loader ::/vmlinuz ::/initrd.img "$stage/esp/"
+  truncate -s 128M "$stage/esp.img"
+  mkfs.vfat -F 32 -s 1 -n EFI "$stage/esp.img"
+  mcopy -s -i "$stage/esp.img" "$stage/esp/"* ::/
+  truncate -s 1024M "$stage/root.img"
+  sudo mke2fs -q -t ext4 -L fidont-root -d "$stage/root" "$stage/root.img"
+  RAW="$stage/distribution.raw"
+  truncate -s 1168M "$RAW"
+  sfdisk --quiet "$RAW" <<'GPT'
+label: gpt
+unit: sectors
+first-lba: 2048
+
+start=2048, size=262144, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI"
+start=264192, size=2097152, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="rootfs"
+GPT
+  dd if="$stage/esp.img" of="$RAW" bs=1M seek=1 conv=notrunc status=none
+  dd if="$stage/root.img" of="$RAW" bs=1M seek=129 conv=notrunc status=none
+  if LC_ALL=C grep -aFq "$canary" "$RAW"; then
+    echo "Deleted data survived disk rebuild" >&2
+    exit 1
+  else
+    test "$?" = 1
+  fi
 
   qemu-img convert -c -f raw -O qcow2 "$RAW" "$out/fidont-ctap23-${ARCH}.qcow2"
   qemu-img convert -f raw -O vmdk "$RAW" "$out/fidont-ctap23-${ARCH}.vmdk"

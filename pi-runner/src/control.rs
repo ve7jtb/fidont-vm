@@ -92,6 +92,7 @@ pub enum PresenceOwner {
 
 #[derive(Default)]
 struct PresenceState {
+    qualified_request: Option<(PresenceOwner, [u8; 32])>,
     next_id: u64,
     // Single smart-card slot. Removing an ID permanently cancels that request.
     ccid: Option<u64>,
@@ -313,6 +314,7 @@ pub struct ControlState {
     pending_packed_attestation: Mutex<AttestationQueue>,
     apply_packed_attestation_fn: Mutex<Option<ApplyPackedAttestationFn>>,
     manage_credential_fn: Mutex<Option<ManageCredentialFn>>,
+    qualification: Option<String>,
     presence: Mutex<PresenceState>,
     last_event: Mutex<String>,
     active_scp: Mutex<String>,
@@ -355,6 +357,8 @@ impl ControlState {
             pending_packed_attestation: Mutex::new(AttestationQueue::default()),
             apply_packed_attestation_fn: Mutex::new(None),
             manage_credential_fn: Mutex::new(None),
+            qualification: std::env::var("FIDONT_QUALIFICATION").ok()
+                .filter(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit())),
             presence: Mutex::default(),
             last_event: Mutex::new("Started".to_string()),
             active_scp: Mutex::new("none".to_string()),
@@ -886,6 +890,37 @@ impl ControlState {
         state
             .waiting
             .filter(|owner| matches!(owner, PresenceOwner::HidU2f(_) | PresenceOwner::CcidU2f))
+    }
+
+    pub fn qualifying(&self) -> bool {
+        self.qualification.is_some()
+    }
+
+    // Only the CTAP mutex holder may set the request being processed.
+    pub fn bind_qualification(&self, request: Option<(PresenceOwner, [u8; 32])>) {
+        if self.qualifying() {
+            self.presence.lock().unwrap().qualified_request = request;
+        }
+    }
+
+    fn qualify_touch(&self, session: &str, transport: &str, digest: &str) -> bool {
+        if self.qualification.as_deref() != Some(session) {
+            return false;
+        }
+        let mut state = self.presence.lock().unwrap();
+        let Some((owner, expected)) = state.qualified_request else { return false };
+        let matches = match owner {
+            PresenceOwner::Hid => transport == "HID",
+            PresenceOwner::Ccid(id) => transport == "CCID" && state.ccid == Some(id),
+            _ => false,
+        };
+        if !matches || state.waiting != Some(owner) || state.decision.is_some()
+            || crate::credentials::hex(&expected) != digest {
+            return false;
+        }
+        state.qualified_request = None;
+        state.decision = Some(UpDecision::Approve);
+        true
     }
 
     pub fn begin_up_wait(&self, owner: PresenceOwner) {
@@ -1823,7 +1858,11 @@ pub fn serve_dashboard(
         while !control.shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    // Accepted sockets inherit O_NONBLOCK on BSD systems.
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     handle_client(&mut stream, &control);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1838,18 +1877,38 @@ pub fn serve_dashboard(
 }
 
 fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) {
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
-        return;
+    let mut buf = [0u8; 16384];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut n = 0;
+    let error = |socket: &mut std::net::TcpStream, status: &str| {
+        let _ = write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     };
-    if n == 0 {
-        return;
-    };
+    loop {
+        if n == buf.len() {
+            return error(stream, "431 Request Header Fields Too Large");
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return error(stream, "408 Request Timeout");
+        }
+        let start = n.saturating_sub(3);
+        match stream.read(&mut buf[n..]) {
+            Ok(0) => return error(stream, "400 Bad Request"),
+            Ok(count) => n += count,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return error(stream, "408 Request Timeout"),
+        }
+        if buf[start..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
     let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
+    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+    let (Some(method), Some(target), Some("HTTP/1.0" | "HTTP/1.1"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return error(stream, "400 Bad Request");
+    };
     let path = target.split('?').next().unwrap_or("/");
 
     if method == "GET" && (path == "/api/touchly/capture.csv" || path == "/api/touchly/capture.pcap") {
@@ -1899,6 +1958,14 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         ("POST", "/api/logs/clear") => {
             control.clear_logs();
             ("200 OK", "application/json", "{\"ok\":true}".to_string())
+        }
+        ("POST", "/api/qualification/touch") => {
+            let param = |key| query_param(target, key).unwrap_or("");
+            if control.qualify_touch(param("session"), param("transport"), param("digest")) {
+                ("200 OK", "application/json", "{}".to_string())
+            } else {
+                ("409 Conflict", "application/json", "{}".to_string())
+            }
         }
         ("POST", "/api/touch") => {
             control.approve_up("Web/HTTP");
@@ -3630,6 +3697,20 @@ mod build_info_tests {
 #[cfg(test)]
 mod presence_tests {
     use super::*;
+
+    #[test]
+    fn qualified_touch_requires_the_exact_active_request() {
+        let mut c = ControlState::new(UpMode::Interactive, 0, false, "/bin/false".into());
+        c.qualification = Some("test".into());
+        c.begin_up_wait(PresenceOwner::Hid);
+        c.bind_qualification(Some((PresenceOwner::Hid, [1; 32])));
+        let digest = "01".repeat(32);
+        assert!(!c.qualify_touch("old", "HID", &digest));
+        assert!(!c.qualify_touch("test", "CCID", &digest));
+        assert!(!c.qualify_touch("test", "HID", "wrong"));
+        assert!(c.qualify_touch("test", "HID", &digest));
+        assert!(!c.qualify_touch("test", "HID", &digest));
+    }
 
     #[test]
     fn decisions_belong_to_one_wait_and_cancellation_survives_queueing() {

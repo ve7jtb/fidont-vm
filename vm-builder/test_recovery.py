@@ -77,6 +77,52 @@ sync() { :; }
             subprocess.run(["bash", "-c", script.replace("/proc/sys/kernel/random/boot_id", "/dev/null"), "test", tmp], check=True)
             self.assertEqual(cfg.read_text().count("dtoverlay="), 1)
 
+    def test_pi4_overlay_does_not_satisfy_pi5(self):
+        text = (Path(__file__).resolve().parents[1] / "pi-runner/install-pi5.sh").read_text()
+        overlay = text[text.index('if [[ "$GADGET_CAPABLE" == "true" && -f "$BOOT_CFG"'):text.index("# Ensure usbip userland")]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.txt"
+            cfg.write_text("[pi4]\ndtoverlay=dwc2,dr_mode=peripheral\n")
+            script = """
+set -eu
+pending=$1
+BOOT_CFG=$pending/config.txt
+GADGET_CAPABLE=true
+phase() { echo "$1" >> "$pending/journal"; }
+sync() { :; }
+""" + overlay + overlay
+            subprocess.run(["bash", "-c", script.replace("/proc/sys/kernel/random/boot_id", "/dev/null"), "test", tmp], check=True)
+            self.assertEqual(cfg.read_text().count("[all]"), 1)
+            self.assertEqual((Path(tmp) / "journal").read_text().splitlines(), ["reboot-"])
+
+    def test_interrupted_upgrade_checks_previous_identity_first(self):
+        text = (Path(__file__).resolve().parents[1] / "pi-runner/install-pi5.sh").read_text()
+        recovery = text[text.index("    installed=/usr/local/bin/fidont-pi"):text.index("    exit 0", text.index("    installed=/usr/local/bin/fidont-pi"))]
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = Path(tmp) / "previous"
+            record = {"version": "A", "build": {"fidont_commit": "old", "opensk_commit": "dep"}}
+            previous.write_text("#!/bin/sh\necho '" + json.dumps(record) + "'\n")
+            previous.chmod(0o700)
+            (Path(tmp) / "identity").write_text(json.dumps(record))
+            (Path(tmp) / "api").mkdir()
+            status = Path(tmp) / "api/status"
+            status.write_text(json.dumps(record))
+            script = """
+set -eu
+pending=$1
+runner=$1/new
+helper=$1/helper
+resolve_http_base() { echo "file://$pending"; }
+verify_service_health() { test "$1-$3-$4" = A-old-dep; echo checked; }
+finish_install() { echo done; }
+deploy_candidate() { echo upgraded; }
+install_virtualhere() { :; }
+""" + recovery.replace("/usr/local/bin/fidont-pi", str(previous))
+            command = ["bash", "-c", script, "test", tmp]
+            self.assertEqual(subprocess.check_output(command, text=True).split(), ["checked", "done", "upgraded"])
+            status.write_text(json.dumps(dict(record, version="B")))
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
     def test_every_replacement_recovers_twice(self):
         from unittest.mock import patch
         state.apply(self.root, self.backup, True)

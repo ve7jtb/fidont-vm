@@ -249,7 +249,7 @@ fn usage_error(message: &str) -> ! {
     std::process::exit(2)
 }
 
-fn validate_release_store(image: &OfflineStore) -> Result<(), String> {
+fn rebuild_release_store(image: &OfflineStore) -> Result<OfflineStore, String> {
     if !(16..=64).contains(&image.store.storage().num_pages()) {
         return Err("Expected a Pi VM store".into());
     }
@@ -261,37 +261,50 @@ fn validate_release_store(image: &OfflineStore) -> Result<(), String> {
     if image.pin_hash().map_err(|e| format!("Cannot verify PIN state: {e:?}"))?.is_some() {
         return Err("Release store contains a user PIN".into());
     }
-    if image.get_attestation(AttestationId::Batch).map_err(|e| format!("{e:?}"))?.is_none() {
-        return Err("Release store has no provisioned batch attestation".into());
+    use fidont_pi::attestation::{self, BatchProfile};
+    use opensk::api::persist::keys::AAGUID;
+    use sha2::{Digest, Sha256};
+    let size = image.store.storage().num_pages() * PAGE_SIZE;
+    let mut clean = OfflineStore::from_bytes(vec![0xff; size], String::new())?;
+    let err = |e| format!("Invalid release material: {e:?}");
+    let guid = image.aaguid().map_err(err)?;
+    if image.find(AAGUID).map_err(err)?.is_some() {
+        clean.insert(AAGUID, &guid).map_err(err)?;
     }
-    use opensk::api::persist::keys::*;
-    use fidont_pi::attestation::{PACKED_PROFILE, PROFILE_TAIL};
-    for key in image.iter().map_err(|e| format!("{e:?}"))? {
-        let key = key.map_err(|e| format!("{e:?}"))?;
-        if !matches!(key, AAGUID | ATTESTATION_PRIVATE_KEY | ATTESTATION_CERTIFICATE |
-            ATTESTATION_ID | ENTERPRISE_ATTESTATION_PRIVATE_KEY | ENTERPRISE_ATTESTATION_CERTIFICATE |
-            ENTERPRISE_ATTESTATION_ID | PACKED_PROFILE | PROFILE_TAIL | fidont_pi::env::IMAGE_RECORD)
-            && !ATTESTATION_CERTIFICATE_EXTRA_SHARDS.contains(&key)
-            && !ENTERPRISE_ATTESTATION_CERTIFICATE_EXTRA_SHARDS.contains(&key)
-        {
+    let batch = image.get_attestation(AttestationId::Batch).map_err(err)?
+        .ok_or("Release store has no provisioned batch attestation")?;
+    attestation::checked_packed_leaf(&batch, &guid)?;
+    clean.set_attestation(AttestationId::Batch, Some(&batch)).map_err(err)?;
+    if let Some(ent) = image.get_attestation(AttestationId::Enterprise).map_err(err)? {
+        attestation::checked_packed_leaf(&ent, &guid)?;
+        clean.set_attestation(AttestationId::Enterprise, Some(&ent)).map_err(err)?;
+    }
+    // Legacy images without a profile get their issuer bound by the builder.
+    if image.find(attestation::PACKED_PROFILE).map_err(err)?.is_some() {
+        match attestation::read_profile(image) {
+            BatchProfile::Generated(cfg) => attestation::write_profile(&mut clean, cfg).map_err(err)?,
+            BatchProfile::External(root) => attestation::bind_external(
+                &mut clean, &Sha256::digest(&batch.certificate), &root,
+            )?,
+            _ => return Err("Invalid release profile".into()),
+        }
+    }
+    // Every logical input record must be accounted for by the typed encoders.
+    for key in image.iter().map_err(err)? {
+        let key = key.map_err(err)?;
+        if key != fidont_pi::env::IMAGE_RECORD && image.find(key).map_err(err)? != clean.find(key).map_err(err)? {
             return Err(format!("Unexpected device record {key} in release store"));
         }
     }
-    Ok(())
+    Ok(clean)
 }
 
-// Rebuild from logical records. Flash pages can retain deleted values.
+fn validate_release_store(image: &OfflineStore) -> Result<(), String> {
+    rebuild_release_store(image).map(drop)
+}
+
 fn export_release_store(image: &OfflineStore, output: &Path) -> Result<(), String> {
-    validate_release_store(image)?;
-    let size = image.store.storage().num_pages() * PAGE_SIZE;
-    let mut clean = OfflineStore::from_bytes(vec![0xff; size], String::new())?;
-    for key in image.iter().map_err(|e| format!("{e:?}"))? {
-        let key = key.map_err(|e| format!("{e:?}"))?;
-        if key != fidont_pi::env::IMAGE_RECORD {
-            let bytes = image.find(key).map_err(|e| format!("{e:?}"))?.ok_or("Missing record")?;
-            clean.insert(key, &bytes).map_err(|e| format!("{e:?}"))?;
-        }
-    }
+    let mut clean = rebuild_release_store(image)?;
     fidont_pi::env::seal_image(&mut clean.store).map_err(|e| e.to_string())?;
     validate_release_store(&clean)?;
     clean.save(output, true)

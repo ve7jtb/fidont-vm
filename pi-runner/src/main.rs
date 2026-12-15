@@ -34,9 +34,9 @@ fn initialize_state(store: &std::path::Path, seeds: &std::path::Path) -> std::io
     if !marker.symlink_metadata()?.is_file() || seeds != store.with_file_name("scp_keys.bin") {
         return Err(std::io::Error::other("Unexpected initialization paths"));
     }
+    let _lock = fidont_pi::lock_store(store)?;
     match fs::read_to_string(&marker)?.trim() {
         "fresh" if !seeds.try_exists()? && !store.try_exists()? => {
-            let _lock = fidont_pi::lock_store(store)?;
             fidont_pi::publish_private(store, true, |out| {
                 use std::io::Write;
                 out.write_all(&vec![0xff; 64 * 4096])
@@ -51,7 +51,14 @@ fn initialize_state(store: &std::path::Path, seeds: &std::path::Path) -> std::io
             ));
         }
     }
-    ScpKeySeeds::load_or_create(Some(seeds))?;
+    fidont_pi::env::validate_first_boot(store)?;
+    match seeds.symlink_metadata() {
+        Ok(_) => { ScpKeySeeds::load_existing(seeds)?; }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ScpKeySeeds::load_or_create(Some(seeds))?;
+        }
+        Err(e) => return Err(e),
+    }
     fs::remove_file(marker)?;
     fs::File::open(store.parent().unwrap())?.sync_all()
 }
@@ -640,6 +647,7 @@ fn main() {
             monitor.push_log("First boot health check pending. Rerun the installer.".to_string());
         });
     }
+    let mut qualification = LegacyFrame::default();
     let mut legacy = LegacyFrame::default();
     let mut had_connected = hid.is_connected();
     let mut rebind = HidRebind::default();
@@ -735,6 +743,7 @@ fn main() {
                 ctap_shared.lock().unwrap().env().discard_upload();
             }
             control.disconnect_legacy_hid();
+            qualification = LegacyFrame::default();
             legacy = LegacyFrame::default();
             control.hid_connected.store(false, Ordering::Relaxed);
             match hid.reconnect() {
@@ -800,11 +809,15 @@ fn main() {
                     if decision == Some(UpDecision::Approve) {
                         ctap.u2f_grant_user_presence();
                     }
+                    if control.qualifying() && qualification.complete_for(&packet, true) {
+                        control.bind_qualification(Some((PresenceOwner::Hid, qualification.digest())));
+                    }
                     let mut out_packets: Vec<[u8; 64]> =
                         hid.with_processing(&packet, &control.waiting_for_up, || {
                             ctap.process_hid_packet(&packet, Transport::MainHid)
                                 .collect()
                         });
+                    control.bind_qualification(None);
                     if out_packets.first().is_some_and(|p| p[4] == 0x83) {
                         if matches!(decision, Some(UpDecision::Decline | UpDecision::Cancel)) {
                             out_packets.truncate(1);
@@ -1228,18 +1241,24 @@ impl LegacyFrame {
         self.1.clone().finalize().into()
     }
     fn complete(&mut self, p: &[u8; 64]) -> bool {
+        self.complete_for(p, false)
+    }
+    fn complete_for(&mut self, p: &[u8; 64], cbor: bool) -> bool {
         use sha2::Digest;
         let cid = p[..4].try_into().unwrap();
         if p[4] & 0x80 != 0 {
             self.0 = None;
-            if p[4] != 0x83 {
+            if p[4] != (if cbor { 0x90 } else { 0x83 }) {
                 return false;
             }
-            if p[7] != 0 || !(p[8] == 1 || (p[8] == 2 && p[9] == 3)) {
+            if !cbor && (p[7] != 0 || !(p[8] == 1 || (p[8] == 2 && p[9] == 3))) {
                 return false;
             }
             let len = u16::from_be_bytes([p[5], p[6]]) as usize;
             self.1 = sha2::Sha256::new();
+            if cbor {
+                self.1.update(&p[..4]);
+            }
             self.1.update(&p[7..7 + len.min(57)]);
             if len <= 57 {
                 return true;
@@ -1293,7 +1312,16 @@ fn first_boot_is_one_shot() {
     fs::write(&marker, "seeded").unwrap();
     assert!(initialize_state(&store, &scp).is_err());
     assert!(!scp.exists());
+    fs::write(&store, b"bad").unwrap();
+    assert!(initialize_state(&store, &scp).is_err());
+    assert!(marker.exists() && !scp.exists());
+    fs::remove_file(&store).unwrap();
     fs::write(&marker, "fresh").unwrap();
+    {
+        let _held = fidont_pi::lock_store(&store).unwrap();
+        assert!(initialize_state(&store, &scp).is_err());
+        assert!(marker.exists() && !scp.exists() && !store.exists());
+    }
     initialize_state(&store, &scp).unwrap();
     assert!(store.exists() && !marker.exists());
     assert!(ScpKeySeeds::load_existing(&scp).is_ok());
@@ -1388,12 +1416,22 @@ mod credential_management_tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let server = fidont_pi::control::serve_dashboard(listener, control.clone()).unwrap();
+            let mut split = TcpStream::connect(addr).unwrap();
+            split.write_all(b"GET /api/sta").unwrap();
+            thread::sleep(Duration::from_millis(40));
+            split.write_all(b"tus HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = String::new();
+            split.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK") && response.contains("waiting_for_up"), "{response}");
             let request = |method: &str, suffix: &str, status: u16| {
                 let mut socket = TcpStream::connect(addr).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                write!(socket, "{method} /api/credentials{suffix} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+                write!(socket, "{method} /api/credentials").unwrap();
+                thread::sleep(Duration::from_millis(35));
+                write!(socket, "{suffix} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r").unwrap();
+                socket.write_all(b"\n").unwrap();
                 let mut response = String::new();
                 socket.read_to_string(&mut response).unwrap();
                 let (headers, body) = response.split_once("\r\n\r\n").unwrap();

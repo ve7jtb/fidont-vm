@@ -93,7 +93,12 @@ impl CtapSmartCardDispatcher {
             return vec![Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8];
         }
         guard.env().user_presence().owner = PresenceOwner::Ccid(id);
+        if control.qualifying() {
+            use sha2::Digest;
+            control.bind_qualification(Some((PresenceOwner::Ccid(id), sha2::Sha256::digest(&data).into())));
+        }
         let response = guard.process_apdu_cbor(data);
+        control.bind_qualification(None);
         guard.env().user_presence().owner = PresenceOwner::Hid;
         control.finish_ccid(id);
         // Publish before releasing CTAP even if the host has stopped polling.

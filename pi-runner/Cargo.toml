@@ -30,6 +30,7 @@ fndsa-float-emulated = ["opensk/fndsa-float-emulated"]
 fndsa-self-check = ["opensk/fndsa-self-check"]
 
 [dependencies]
+fn-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "86f76bee87081fe15bc144f58bdd1f4c43f2e49c", default-features = false }
 der = { version = "0.8", features = ["alloc"] }
 opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "86f76bee87081fe15bc144f58bdd1f4c43f2e49c", default-features = false, features = [
   "std",

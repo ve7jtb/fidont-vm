@@ -424,10 +424,13 @@ ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:19086:127.0.0.1:19086 touchly2.loca
   'bash -s -- "$HOME/fidont-builds/runs/RUN_ID"' < vm-builder/qualify-touchly2.sh
 ```
 
-Wait for the ready message. In a second terminal use the printed source digest.
+Build the host verifier before starting the SSH session with
+`(cd pi-runner && cargo build --locked --bin verify-fndsa)`. Set
+`FIDONT_VERIFIER` to its absolute path when using a custom Cargo target.
+Wait for the ready message. In a second terminal use the printed source digest and session.
 
 ```bash
-python3 vm-builder/test_hardware.py touchly2 --isolated-source SOURCE_SHA256
+python3 vm-builder/test_hardware.py touchly2 --isolated-source SOURCE_SHA256 --session PRINTED_SESSION
 ```
 
 This mode creates disposable credentials, approves test prompts through the

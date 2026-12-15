@@ -632,31 +632,6 @@ fn reject_batch_guid_change_with_existing_enterprise_certificate() {
 #[test]
 fn disabled_record_survives_upgrade_and_rollback() {
     use fidont_pi::credentials::{self, CredentialAction};
-    use opensk::ctap::data_formats::{PublicKeyCredentialSource, PublicKeyCredentialType};
-    fn stored(id: u8, rp: &str) -> Vec<u8> {
-        let source = PublicKeyCredentialSource {
-            key_type: PublicKeyCredentialType::PublicKey,
-            credential_id: vec![id; 32],
-            wrapped_private_key: sk_cbor::cbor_array![
-                sk_cbor::cbor_int!(-49),
-                sk_cbor::cbor_bytes!(vec![7; 32])
-            ],
-            rp_id: rp.into(),
-            user_handle: vec![id],
-            user_display_name: Some("Alice".into()),
-            cred_protect_policy: None,
-            creation_order: u64::from(id),
-            user_name: Some("alice@example.com".into()),
-            user_icon: None,
-            cred_blob: None,
-            large_blob_key: Some(vec![0; 32]),
-            third_party_payment: false,
-        };
-        let mut out = Vec::new();
-        opensk::ctap::cbor_write(source.into(), &mut out).unwrap();
-        out
-    }
-
     let dir = std::env::temp_dir().join(format!("fidont-rollback-{}", std::process::id()));
     let state = dir.join("var/lib/fidont");
     fs::create_dir_all(&state).unwrap();
@@ -718,5 +693,95 @@ d.apply(root, backup, action == "rollback")
         assert_eq!(env.iter_credentials().unwrap().count(), 0);
     }
     assert_eq!(fs::read(&path).unwrap(), original);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn release_store_rejects_device_state_and_discards_deleted_bytes() {
+    use opensk::api::persist::keys;
+    let dir = std::env::temp_dir().join(format!("fidont-release-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let clean = dir.join("clean.bin");
+    let mut env = PiEnv::new(Some(path.clone()), SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()))).unwrap();
+    let pair = generate_packed_attestation(PackedAttestationConfig {
+        batch_key: BatchKeyAlg::P256, cert_sig: CertSigAlg::P256,
+    }, &[0; 16]).unwrap();
+    env.install_packed(&pair).unwrap();
+    let tool = env!("CARGO_BIN_EXE_fidont-provision-store");
+    let valid = |file: &PathBuf| Command::new(tool).arg("--validate-release-store")
+        .arg(file).output().unwrap().status.success();
+    let export = || Command::new(tool).arg("--export-release-store")
+        .arg(&path).arg(&clean).output().unwrap().status.success();
+    assert!(valid(&path));
+    for (key, size) in [(keys::LARGE_BLOB_SHARDS.start, 32), (keys::ENC_IDENTIFIER, 16),
+                        (keys::PERSISTENT_PIN_UV_AUTH_TOKEN, 32), (999, 32)] {
+        env.insert(key, &vec![0xab; size]).unwrap();
+        assert!(!valid(&path) && !export() && !clean.exists());
+        env.remove(key).unwrap();
+    }
+    assert!(export() && valid(&clean));
+    assert!(!export());
+    assert!(!fs::read(clean).unwrap().windows(16).any(|w| w == [0xab; 16]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn stored(id: u8, rp: &str) -> Vec<u8> {
+    use opensk::ctap::data_formats::{PublicKeyCredentialSource, PublicKeyCredentialType};
+    let source = PublicKeyCredentialSource {
+        key_type: PublicKeyCredentialType::PublicKey,
+        credential_id: vec![id; 32],
+        wrapped_private_key: sk_cbor::cbor_array![
+            sk_cbor::cbor_int!(-49),
+            sk_cbor::cbor_bytes!(vec![7; 32])
+        ],
+        rp_id: rp.into(),
+        user_handle: vec![id],
+        user_display_name: Some("Alice".into()),
+        cred_protect_policy: None,
+        creation_order: u64::from(id),
+        user_name: Some("alice@example.com".into()),
+        user_icon: None,
+        cred_blob: None,
+        large_blob_key: Some(vec![0; 32]),
+        third_party_payment: false,
+    };
+    let mut out = Vec::new();
+    opensk::ctap::cbor_write(source.into(), &mut out).unwrap();
+    out
+}
+
+#[test]
+fn credential_and_state_share_one_commit() {
+    use opensk::api::persist::keys::ENC_CRED_STORE_STATE as STATE;
+    let dir = std::env::temp_dir().join(format!("fidont-atomic-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let open = || PiEnv::new(Some(path.clone()), SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()))).unwrap();
+    let mut env = open();
+    env.insert(STATE, &[0; 16]).unwrap();
+    for (i, value) in [Some(stored(1, "a.example")), Some(stored(2, "a.example")),
+                       Some(stored(2, "b.example")), None].into_iter().enumerate() {
+        let before = fs::read(&path).unwrap();
+        let old = env.find(1700).unwrap();
+        let revision = env.credential_revision();
+        let next = [(i + 1) as u8; 16];
+        // Simulate a lost mount at publication, after the entire edit was staged.
+        let saved = dir.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        assert!(env.commit_credential_change(1700, value.as_deref(), Some(next)).is_err());
+        assert_eq!(env.credential_revision(), revision);
+        assert_eq!(env.find(1700).unwrap(), old);
+        assert_eq!(env.find(STATE).unwrap().unwrap(), [i as u8; 16]);
+        assert_eq!(fs::read(&saved).unwrap(), before);
+        fs::rename(saved, &path).unwrap();
+        env.commit_credential_change(1700, value.as_deref(), Some(next)).unwrap();
+        drop(env);
+        env = open();
+        assert_eq!(env.find(1700).unwrap(), value);
+        assert_eq!(env.find(STATE).unwrap().unwrap(), next);
+    }
     fs::remove_dir_all(dir).unwrap();
 }

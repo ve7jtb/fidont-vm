@@ -80,7 +80,8 @@ fi
 HOST_HELPER="${FIDONT_HOST_HELPER:-$OUT_DIR/fidont-provision-store-linux-$(dpkg --print-architecture)}"
 "$HOST_HELPER" --validate-release-store "$STORE_BIN"
 
-for f in "$FIDONT_BIN" "$GADGET_SH" "$VH_BIN"; do
+PROVISION_BIN="$OUT_DIR/fidont-provision-store-linux-${ARCH}"
+for f in "$PROVISION_BIN" "$FIDONT_BIN" "$GADGET_SH" "$VH_BIN"; do
   if [[ ! -f "$f" ]]; then
     echo "Error: required input file missing: $f" >&2
     exit 1
@@ -261,17 +262,13 @@ install -d -m 0700 "$ROOTFS/var/lib/fidont"
 install -m 0755 "$FIDONT_BIN" "$ROOTFS/usr/local/bin/fidont-pi"
 install -m 0755 "$GADGET_SH" "$ROOTFS/usr/local/bin/fidont-usb-gadget.sh"
 
-SCRIPT_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROVISION_BIN="${SCRIPT_REPO_ROOT}/pi-runner/bin/fidont-provision-store-linux-${ARCH}"
-if [[ -f "$PROVISION_BIN" ]]; then
-  install -m 0755 "$PROVISION_BIN" "$ROOTFS/usr/local/bin/fidont-provision-store"
-fi
+install -m 0755 "$PROVISION_BIN" "$ROOTFS/usr/local/bin/fidont-provision-store"
 
 if [[ -f "$VH_BIN" ]]; then
   install -m 0755 "$VH_BIN" "$ROOTFS/usr/local/sbin/vhusbd"
   ln -sf vhusbd "$ROOTFS/usr/local/sbin/${VH_ARCH_LINK}"
 fi
-install -m 0600 "$STORE_BIN" "$ROOTFS/var/lib/fidont/store.bin"
+"$HOST_HELPER" --export-release-store "$STORE_BIN" "$ROOTFS/var/lib/fidont/store.bin"
 echo seeded > "$ROOTFS/var/lib/fidont/store.initialize"
 
 cat > "$ROOTFS/usr/local/etc/virtualhere/config.ini" <<'EOF'

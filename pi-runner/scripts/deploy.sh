@@ -1,4 +1,18 @@
 # Shared by the native installer and Touchly2 builder from pi-runner/.
+# Both callers retain fd 8 until rollout and any rollback have finished.
+# /run is root-owned. A read-only descriptor suffices for flock on Linux.
+lock_deployment() {
+  local lock=/run/fidont-install.lock
+  if [[ ! -e "$lock" ]]; then
+    sudo touch "$lock" || return 1
+  fi
+  if [[ ! -r "$lock" ]]; then
+    sudo chmod 0644 "$lock" || return 1
+  fi
+  exec 8<"$lock" || return 1
+  flock -n 8 || { echo "Another installation is running" >&2; return 1; }
+}
+
 resolve_http_base() {
   local addr="127.0.0.1:8080"
   if [[ -f /etc/default/fidont-pi ]]; then

@@ -3,6 +3,7 @@ set -eEuo pipefail
 export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # Run as the build user. Only image mounting and optional deployment use sudo.
+builder=$(realpath "${BASH_SOURCE[0]}")
 root="$HOME/fidont-builds"
 deploy=false
 images=true
@@ -56,6 +57,7 @@ cp "$1" "$run/source.tar.gz"
 (cd "$run" && sha256sum source.tar.gz > source.sha256)
 tar -C "$run/source" -xzf "$run/source.tar.gz"
 cd "$run/source/fidont-pi-bundle/pi-runner"
+cmp "$builder" ../vm-builder/build-touchly2.sh || { echo "Builder differs from source bundle" >&2; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1
 export CARGO_TARGET_DIR="$root/cache"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
@@ -93,7 +95,9 @@ for f in prov_path.parent.rglob("*"):
                 "size_bytes": f.stat().st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()
             }
 sys.path.insert(0, str(pi_runner / "scripts"))
-from release_provenance import inventory_digest, vendor_digest
+from release_provenance import inventory_digest, vendor_digest, builder_inventory_digest
+if builder_inventory_digest(inventory) != prov.get("builder_sha256"):
+    raise SystemExit("Builder inventory mismatch")
 if vendor_digest(inventory) != prov.get("vendor_sha256"):
     raise SystemExit("Offline dependency inventory mismatch")
 if inventory_digest(inventory) != prov.get("source_sha256") or type(prov.get("source_dirty")) is not bool:
@@ -193,7 +197,8 @@ for ARCH in arm64 amd64; do
     echo "Refusing to distribute a preinitialized SCP identity" >&2
     exit 1
   fi
-  sudo "$helper" --validate-release-store "$guest_store"
+  sudo "$helper" --export-release-store "$guest_store" "$guest_store.clean"
+  sudo mv -T "$guest_store.clean" "$guest_store"
   echo seeded | sudo tee "$MNT/var/lib/fidont/store.initialize" >/dev/null
   sudo "$helper" --store "$guest_store" --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem
   sudo "$helper" --vm-mtc "$guest_store" > "$run/$ARCH.mtc"
@@ -261,6 +266,7 @@ out_prov = {
     "vendor_sha256": prov["vendor_sha256"],
     "source_archive_sha256": source_sha,
     "fidont_vm_version": ct.get("package", {}).get("version", ""),
+    "builder_sha256": prov["builder_sha256"],
     "source_sha256": prov["source_sha256"], "source_dirty": prov["source_dirty"],
     "fidont_vm_commit": prov.get("fidont_vm_commit", ""),
     "opensk_commit": ct.get("dependencies", {}).get("opensk", {}).get("rev", ""),
@@ -290,15 +296,17 @@ from pathlib import Path
 import sys
 sys.path.insert(0, "scripts")
 import json
-from release_provenance import verify_outputs, source_digest, vendor_tree
+from release_provenance import verify_outputs, source_digest, vendor_tree, builder_digest
 source = json.loads(Path("../BUILD_PROVENANCE.json").read_text())
-source.update(source_sha256=source_digest(Path.cwd().parent), vendor_sha256=vendor_tree(Path.cwd()))
+source.update(builder_sha256=builder_digest(Path.cwd().parent), source_sha256=source_digest(Path.cwd().parent), vendor_sha256=vendor_tree(Path.cwd()))
 verify_outputs(Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true", source, sys.argv[4] == "true")
 PY
+cmp "$builder" ../vm-builder/build-touchly2.sh
 echo "All requested outputs verified: $out"
 
 if $deploy; then
   source scripts/deploy.sh
+  lock_deployment
   deploy_candidate "$out/fidont-pi-arm64" "$out/fidont-provision-store-linux-arm64"
 fi
 

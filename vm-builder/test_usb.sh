@@ -235,3 +235,14 @@ echo "Power-cycle recovery and readiness checks passed"
   if ensure_configfs ccid; then exit 1; fi
 )
 echo "Cold FunctionFS startup and missing-driver checks passed"
+
+# Mode startup must honor configured profile even when /run is stale.
+sed -n '/^get_active_profile() {/,/^}/p; /^CMD=/,$p' "$script" > "$tmp/cli"
+PROFILE_FILE="$tmp/profile"
+echo hid > "$PROFILE_FILE"
+FIDONT_USB_PROFILE=composite
+require_root() { :; }
+start_mode() {
+  [[ "$1" == gadget && "$2" == composite && "$(get_active_profile)" == hid ]]
+}
+source "$tmp/cli" gadget

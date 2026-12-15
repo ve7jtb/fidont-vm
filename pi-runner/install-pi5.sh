@@ -139,8 +139,7 @@ print(expected["fidont_vm_version"], commit, expected["opensk_commit"], expected
 PYTHON
 )
 read -r EXPECTED_VERSION EXPECTED_FIDONT_COMMIT EXPECTED_OPENSK_COMMIT EXPECTED_RUST_TOOLCHAIN <<< "$identity"
-exec 9>/run/fidont-install.lock
-flock -n 9 || { echo "Another installation is running" >&2; exit 1; }
+lock_deployment
 # Optional VirtualHere USB Server installation & config (only exports FIDOn't 18d1:0239)
 install_virtualhere() (
   [[ "$INSTALL_VH" == "true" ]] || exit 0
@@ -183,15 +182,14 @@ fi
 
 if [[ -d "$pending" ]]; then
   [[ ! -L "$pending" && "$(stat -c %u "$pending")" == 0 ]] || exit 1
-  if systemctl is-active --quiet fidont-pi.service; then
+  if [[ -e "$pending/phase" && "$(cat "$pending/phase")" == "reboot-$(cat /proc/sys/kernel/random/boot_id)" ]]; then
+    NEEDS_REBOOT=true
+  elif systemctl is-active --quiet fidont-pi.service; then
     verify_service_health "$EXPECTED_VERSION" "$(resolve_http_base)" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN"
     finish_install
     exit 0
   fi
   echo "Resuming interrupted installation"
-  if [[ -e "$pending/phase" && "$(cat "$pending/phase")" == "reboot-$(cat /proc/sys/kernel/random/boot_id)" ]]; then
-    NEEDS_REBOOT=true
-  fi
   if [[ ! -f "$init" && ( -e /var/lib/fidont/store.bin || -e /var/lib/fidont/scp_keys.bin || -e "$pending/phase" ) ]]; then
     python3 -I scripts/deploy_state.py preflight /
   fi
@@ -274,11 +272,13 @@ rm -f "$DEFAULT_CFG_TMP"
 # 4. Configure USB peripheral mode overlay under [all] in /boot/firmware/config.txt (only on gadget-capable Pis)
 BOOT_CFG="/boot/firmware/config.txt"
 if [[ "$GADGET_CAPABLE" == "true" && -f "$BOOT_CFG" ]]; then
-  if ! grep -q '# Enable Pi 5 USB-C gadget/peripheral mode for FIDOnt' "$BOOT_CFG"; then
+  if ! grep -Fxq 'dtoverlay=dwc2,dr_mode=peripheral' "$BOOT_CFG"; then
     echo "==> Appending '[all] dtoverlay=dwc2,dr_mode=peripheral' to ${BOOT_CFG}"
-    printf '\n[all]\n# Enable Pi 5 USB-C gadget/peripheral mode for FIDOnt\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "$BOOT_CFG"
     NEEDS_REBOOT="true"
     phase "reboot-$(cat /proc/sys/kernel/random/boot_id)"
+    sync -f "$pending"
+    printf '\n[all]\n# Enable Pi 5 USB-C gadget/peripheral mode for FIDOnt\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "$BOOT_CFG"
+    sync -f "$BOOT_CFG"
   fi
 fi
 

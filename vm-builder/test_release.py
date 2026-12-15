@@ -20,6 +20,13 @@ from release_provenance import source_digest, source_files, verify_algorithms, P
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_single_image_builder(self):
+        self.assertFalse((ROOT / "pi-runner/utm/build-utm-image.sh").exists())
+        script = (ROOT / "vm-builder/build-vm-image.sh").read_text()
+        self.assertIn('-ef /var/lib/fidont/store.bin', script)
+        self.assertIn('--validate-release-store', script)
+        self.assertIn('store.initialize', script)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -30,7 +37,7 @@ class ReleaseTests(unittest.TestCase):
         self.vendor = {"pi-runner/.cargo/config.toml": b"config", "pi-runner/vendor/example/lib.rs": b"source"}
         vendor_sha = pkg.vendor_digest({k: {"sha256": pkg.hashlib.sha256(v).hexdigest()} for k, v in self.vendor.items()})
         self.source = {
-            "vendor_sha256": vendor_sha,
+            "vendor_sha256": vendor_sha, "builder_sha256": pkg.builder_digest(ROOT),
             "source_sha256": source_digest(ROOT), "source_dirty": False,
             "fidont_vm_version": cargo["package"]["version"],
             "fidont_vm_commit": "a" * 40,
@@ -136,6 +143,23 @@ class ReleaseTests(unittest.TestCase):
                 result.stdout = data
                 with self.assertRaises(RuntimeError):
                     pkg.run_cargo_audit(self.disk, False)
+
+    def test_builder_drift_rejected(self):
+        from release_provenance import BUILDERS
+        for path in BUILDERS:
+            dest = self.dist / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, dest)
+        self.assertEqual(pkg.builder_digest(self.dist), self.source["builder_sha256"])
+        script = self.dist / "vm-builder/build-touchly2.sh"
+        with script.open("a") as out:
+            out.write("# drift")
+        self.builder["builder_sha256"] = pkg.builder_digest(self.dist)
+        with self.assertRaisesRegex(RuntimeError, "builder_sha256"):
+            self.run_manifest(self.exe)
+        script.unlink()
+        with self.assertRaises(RuntimeError):
+            pkg.builder_digest(self.dist)
 
     def test_release_policy(self):
         with self.assertRaisesRegex(RuntimeError, "clean checkout"):

@@ -69,7 +69,7 @@ from pathlib import Path
 root, bundle = map(Path, sys.argv[1:])
 sys.path.insert(0, str(root / "pi-runner/scripts"))
 from release_provenance import source_files, file_record
-extras = ("README.md", "utm/README.md", "utm/build-utm-image.sh", "utm/create-utm-vm.py")
+extras = ("README.md", "utm/README.md")
 for name in [*source_files(root), *("pi-runner/" + n for n in extras)]:
     file_record(root / name)
     (bundle / name).parent.mkdir(parents=True, exist_ok=True)
@@ -114,8 +114,8 @@ expected = {
 }
 sys.path.insert(0, str(pi_runner / "scripts"))
 from release_provenance import check_sources, check_record, file_record, verify_binary
-from release_provenance import source_digest, dirty_tree
-expected.update(source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
+from release_provenance import source_digest, builder_digest, builder_inventory_digest, dirty_tree
+expected.update(builder_sha256=builder_digest(repo_root), source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
 from release_provenance import vendor_tree, verify_helper, TARGETS
 expected["vendor_sha256"] = vendor_tree(pathlib.Path(sys.argv[4]))
 check_sources(prov, expected)
@@ -167,11 +167,13 @@ prov = {
 }
 sys.path.insert(0, str(pi_runner / "scripts"))
 from release_provenance import bundle_inventory, verify_binary
-from release_provenance import source_digest, dirty_tree, inventory_digest
-prov.update(source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
+from release_provenance import source_digest, builder_digest, builder_inventory_digest, dirty_tree, inventory_digest
+prov.update(builder_sha256=builder_digest(repo_root), source_sha256=source_digest(repo_root), source_dirty=dirty_tree(repo_root))
 from release_provenance import vendor_digest
 prov["artifacts"] = bundle_inventory(out_path.parent)
 prov["vendor_sha256"] = vendor_digest(prov["artifacts"])
+if builder_inventory_digest(prov["artifacts"]) != prov["builder_sha256"]:
+    raise SystemExit("Packaged builders differ from checkout")
 if inventory_digest(prov["artifacts"]) != prov["source_sha256"]:
     raise SystemExit("Packaged sources differ from checkout")
 if prebuilt_verified:

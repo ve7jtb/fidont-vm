@@ -72,7 +72,7 @@ def management_files(root, rev, pi):
     for name in ["README.md", "bin/fidont-vm", *("metadata/" + n for n in METADATA)]:
         files[name] = (root / name).read_bytes()
     if pi:
-        for extra in ("README.md", "utm/README.md", "utm/build-utm-image.sh", "utm/create-utm-vm.py"):
+        for extra in ("README.md", "utm/README.md", "utm/create-utm-vm.py"):
             name = "pi-runner/" + extra
             files[name] = (root / name).read_bytes()
         for unit in ("fidont-pi", "fidont-usb-gadget", "virtualhere-fidont"):
@@ -196,7 +196,7 @@ def verify_outputs(out, native_only, images, source, allow_unverified=False):
                     for line in lines)):
                 raise RuntimeError(f"{arch} base image verification mismatch")
     identity = {k: source[k] for k in ("fidont_vm_version", "fidont_vm_commit", "opensk_commit",
-                "source_sha256", "vendor_sha256", "rust_toolchain", "cargo_lock_sha256", "source_dirty")}
+                "source_sha256", "builder_sha256", "vendor_sha256", "rust_toolchain", "cargo_lock_sha256", "source_dirty")}
     check_sources(manifest, identity)
     for name in expected:
         record = file_record(out / name)
@@ -210,9 +210,28 @@ def verify_outputs(out, native_only, images, source, allow_unverified=False):
             raise RuntimeError(f"Recorded {arch} identity differs from compiled markers")
 
 
+BUILDERS = (
+    "vm-builder/build-touchly2.sh", "vm-builder/build-vm-image.sh", "vm-builder/package-all.py",
+    "pi-runner/package-bundle.sh", "pi-runner/install-pi5.sh", "pi-runner/utm/create-utm-vm.py",
+    "pi-runner/scripts/deploy.sh", "pi-runner/scripts/deploy_state.py",
+    "pi-runner/scripts/release_provenance.py", "pi-runner/scripts/vm_metadata.py",
+)
+
+
+def builder_inventory_digest(records):
+    if missing := set(BUILDERS) - records.keys():
+        raise RuntimeError(f"Missing builder inputs: {sorted(missing)}")
+    selected = {k: records[k]["sha256"] for k in BUILDERS}
+    return hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def builder_digest(root):
+    return builder_inventory_digest({k: file_record(Path(root) / k) for k in BUILDERS})
+
+
 def source_candidates(root):
     root = Path(root)
-    for pattern in ("pi-runner/Cargo.toml", "pi-runner/Cargo.lock", "pi-runner/build.rs",
+    for pattern in (*BUILDERS, "pi-runner/Cargo.toml", "pi-runner/Cargo.lock", "pi-runner/build.rs",
                     "pi-runner/rust-toolchain.toml", "pi-runner/install-pi5.sh", "pi-runner/package-bundle.sh",
                     "pi-runner/src/**/*.rs", "pi-runner/systemd/*.service", "pi-runner/tests/*.rs",
                     "pi-runner/scripts/*.py", "pi-runner/scripts/*.sh", *("metadata/" + n for n in METADATA)):
@@ -227,7 +246,7 @@ def source_files(root):
     actual = set(source_candidates(root))
     if (root / ".git").exists():
         tracked = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", "metadata", "pi-runner"], cwd=root)
+            ["git", "ls-files", "-z", "--", "metadata", "pi-runner", "vm-builder"], cwd=root)
         allowed = set(tracked.decode().split(chr(0)))
     else:
         # Offline bundles carry the source inventory in lieu of a Git index.

@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -38,6 +39,43 @@ class Recovery(unittest.TestCase):
         state.apply(self.root, self.backup, False)
         self.assertEqual(self.binary.read_bytes(), b"new")
         self.assertEqual(self.store.read_bytes(), b"migrated")
+
+    def test_shared_deploy_lock(self):
+        import fcntl
+        root = Path(__file__).resolve().parents[1]
+        for path in ("pi-runner/install-pi5.sh", "vm-builder/build-touchly2.sh"):
+            text = (root / path).read_text()
+            self.assertLess(text.index("lock_deployment"), text.index("deploy_candidate "))
+        with tempfile.NamedTemporaryFile() as lock:
+            script = (root / "pi-runner/scripts/deploy.sh").read_text().replace(
+                "/run/fidont-install.lock", lock.name)
+            # macOS has no flock CLI. Exercise the inherited fd through fcntl.
+            script += """
+flock() { python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)'; }
+lock_deployment
+"""
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertNotEqual(subprocess.run(["bash", "-c", script], capture_output=True).returncode, 0)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            subprocess.run(["bash", "-c", script], check=True)
+
+    def test_reboot_journal_precedes_overlay_and_survives_retry(self):
+        text = (Path(__file__).resolve().parents[1] / "pi-runner/install-pi5.sh").read_text()
+        overlay = text[text.index('if [[ "$GADGET_CAPABLE" == "true" && -f "$BOOT_CFG"'):text.index("# Ensure usbip userland")]
+        resume = text[text.index('  if [[ -e "$pending/phase"'):text.index('  elif systemctl is-active')]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.txt"
+            cfg.write_text("# Enable Pi 5 USB-C gadget/peripheral mode for FIDOnt\n")
+            script = """
+set -eu
+pending=$1
+BOOT_CFG=$pending/config.txt
+GADGET_CAPABLE=true
+phase() { test "$(grep -c ^dtoverlay "$BOOT_CFG")" = 0; echo "$1" > "$pending/phase"; }
+sync() { :; }
+""" + overlay + "unset NEEDS_REBOOT\n" + resume + "  fi\n" + overlay + 'test "$NEEDS_REBOOT" = true'
+            subprocess.run(["bash", "-c", script.replace("/proc/sys/kernel/random/boot_id", "/dev/null"), "test", tmp], check=True)
+            self.assertEqual(cfg.read_text().count("dtoverlay="), 1)
 
     def test_interrupted_upgrade(self):
         for _ in range(2):

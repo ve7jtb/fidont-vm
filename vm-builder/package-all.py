@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pi-runner" / "scripts"))
 from release_provenance import (
-    verify_builder_inputs, management_files, source_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
+    verify_builder_inputs, builder_digest, builder_inventory_digest, management_files, source_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
     file_record, verify_binary, verify_identity, vendor_digest, locked_vendor_digest, verify_helper,
 )
 
@@ -271,11 +271,12 @@ def verify_tarball_provenance(
     expected_toolchain: str,
     expected_lock_sha256: str,
     source_sha256: str,
+    builder_sha256: str,
     source_dirty: bool,
     vendor_sha256: str,
     allow_missing_provenance: bool = False,
 ) -> dict:
-    expected = dict(vendor_sha256=vendor_sha256, fidont_vm_version=expected_version, fidont_vm_commit=expected_commit,
+    expected = dict(builder_sha256=builder_sha256, vendor_sha256=vendor_sha256, fidont_vm_version=expected_version, fidont_vm_commit=expected_commit,
                     opensk_commit=expected_opensk_rev, rust_toolchain=expected_toolchain,
                     cargo_lock_sha256=expected_lock_sha256, source_sha256=source_sha256, source_dirty=source_dirty)
     root = tar_path.name.removesuffix(".tar.gz")
@@ -348,6 +349,8 @@ def verify_tarball_provenance(
                 raise RuntimeError("Incomplete Pi source bundle")
             if vendor_digest(inventory) != vendor_sha256:
                 raise RuntimeError("Archive offline dependencies differ from locked inputs")
+            if builder_inventory_digest(inventory) != builder_sha256:
+                raise RuntimeError("Archive builders differ from checkout")
             if inventory_digest(inventory) != source_sha256:
                 raise RuntimeError("Archive runner sources differ from checkout")
             cargo = tomllib.loads(contents["pi-runner/Cargo.toml"].decode())
@@ -698,7 +701,7 @@ def write_release_manifest(
     verified = not (skip_audit or allow_missing_provenance or dirty)
     if dirty and not allow_missing_provenance:
         raise RuntimeError("Production release requires a clean checkout")
-    expected = dict(source_sha256=digest, source_dirty=dirty, fidont_vm_version=release_version, fidont_vm_commit=fidont_commit,
+    expected = dict(builder_sha256=builder_digest(repo_root), source_sha256=digest, source_dirty=dirty, fidont_vm_version=release_version, fidont_vm_commit=fidont_commit,
                     opensk_commit=opensk_rev, rust_toolchain=rust_toolchain,
                     cargo_lock_sha256=cargo_lock_sha256)
     names = {f.name for f in files}
@@ -749,7 +752,7 @@ def write_release_manifest(
         if f.name in BUNDLES:
             embedded_prov = verify_tarball_provenance(
                 f, release_version, fidont_commit, opensk_rev, rust_toolchain,
-                cargo_lock_sha256, digest, dirty, vendor_sha, allow_missing_provenance,
+                cargo_lock_sha256, digest, expected["builder_sha256"], dirty, vendor_sha, allow_missing_provenance,
             )
             if embedded_prov.get("bundle_kind") == "release" and not allow_missing_provenance and not dist_prov:
                 if not (dist_dir / "BUILD_PROVENANCE.json").is_file():
@@ -811,7 +814,7 @@ def write_release_manifest(
                 "commit": fidont_commit,
                 "tag": run_capture(["git", "describe", "--tags", "--exact-match"], repo_root),
                 "branch": run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root),
-                "dirty": dirty, "source_sha256": digest, "vendor_sha256": vendor_sha,
+                "dirty": dirty, "builder_sha256": expected["builder_sha256"], "source_sha256": digest, "vendor_sha256": vendor_sha,
             },
             "opensk": {
                 "git": opensk_dep.get("git", ""),

@@ -49,12 +49,14 @@ When **`FIDOnt CTAP 2.3`** is running in UTM, the following ports are forwarded 
 
 - **Rebuild the `qcow2` disk image** (on any `aarch64` Debian/Pi host):
   ```bash
-  sudo ./build-utm-image.sh /tmp/fidont-utm-arm64.qcow2
+  # From the fidont-vm checkout with current runner and helpers in dist
+  sudo vm-builder/build-vm-image.sh --arch arm64 --out-dir "$HOME/fidont-builds/dist" \
+    --store-bin "$HOME/fidont-builds/inputs/release-store.bin"
   ```
 - **Register & export `.utm` bundle on macOS:**
   ```bash
   python3 ./create-utm-vm.py \
-    --qcow2 "/Users/jbradley/AntiGravity project/fidont-utm-arm64.qcow2" \
+    --qcow2 "/Users/jbradley/AntiGravity project/fidont-ctap23-arm64.qcow2" \
     --export "/Users/jbradley/AntiGravity project/FIDOnt-UTM.utm" \
     --start
   ```

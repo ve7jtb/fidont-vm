@@ -1301,6 +1301,13 @@ fn first_boot_is_one_shot() {
     initialize_state(&store, &scp).unwrap();
     assert!(ScpKeySeeds::load_existing(&scp).is_err());
     assert!(!scp.exists());
+    let original = fs::read(&store).unwrap();
+    fs::write(&marker, "seeded").unwrap();
+    initialize_state(&store, &scp).unwrap();
+    assert!(!marker.exists());
+    ScpKeySeeds::load_existing(&scp).unwrap();
+    assert_eq!(fs::read(&store).unwrap(), original);
+    assert_ne!(fs::read(&scp).unwrap(), fs::read(root.join("saved")).unwrap());
     fs::remove_dir_all(root).unwrap();
 }
 

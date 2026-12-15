@@ -307,8 +307,15 @@ cd fidont-tools
 
 Run the persistent builder as the build user on Touchly2. Pass the new vendored
 Pi source archive explicitly. Generate it with `pi-runner/package-bundle.sh`
-from the matching checkout. Older source archives without a file inventory
-must be rebuilt for this version of the builder.
+from the matching checkout. The installed builder must match the bundled
+`vm-builder/build-touchly2.sh` byte for byte. Rebuild older archives and
+update the installed script together. The separate `builder_sha256` covers
+image construction, packaging and deployment scripts.
+
+For UTM use the same validated arm64 disk as QEMU. The image builder
+requires a dedicated release seed containing only attestation material,
+AAGUID and issuer profile. It exports those records into a fresh store
+and authorizes SCP identity creation on first boot. Never use a live store.
 
 ```bash
 cd ~/fidont-builds

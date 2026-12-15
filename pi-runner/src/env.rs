@@ -37,7 +37,7 @@ const STORE_BYTES: usize = PAGE_SIZE * NUM_PAGES;
 
 // Reserved in the pinned Pi layout. Hash logical records, independent of
 // compaction order. This detects damage, not intentional modification.
-const IMAGE_RECORD: usize = 38;
+pub const IMAGE_RECORD: usize = 38;
 fn image_record(store: &Store<BufferStorage>) -> std::io::Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let mut header = b"FIDONT01".to_vec();
@@ -749,16 +749,33 @@ impl Persist for PiEnv {
     }
 
     fn write_credential_bytes(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
+        self.commit_credential_change(key, Some(value), None)
+    }
+
+    fn commit_credential_change(
+        &mut self,
+        key: usize,
+        value: Option<&[u8]>,
+        state: Option<[u8; 16]>,
+    ) -> CtapResult<()> {
         if !keys::CREDENTIALS.contains(&key) {
             return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
         }
-        let order = crate::credentials::decode(value)
-            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?.creation_order;
-        let high = self.credential_order_floor()?.max(order);
+        let floor = self.credential_order_floor()?;
         self.edit_image(|image| {
-            image.insert(key, value)?;
-            image.insert(crate::credentials::ORDER_KEY, &high.to_le_bytes())?;
-            if image.0.capacity()?.remaining() * 4 < STORE_RESERVE {
+            if let Some(bytes) = value {
+                let order = crate::credentials::decode(bytes)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?
+                    .creation_order;
+                image.insert(key, bytes)?;
+                image.insert(crate::credentials::ORDER_KEY, &floor.max(order).to_le_bytes())?;
+            } else {
+                image.remove_credential(key)?;
+            }
+            if let Some(state) = state {
+                image.insert(keys::ENC_CRED_STORE_STATE, &state)?;
+            }
+            if value.is_some() && image.0.capacity()?.remaining() * 4 < STORE_RESERVE {
                 return Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL);
             }
             Ok(())

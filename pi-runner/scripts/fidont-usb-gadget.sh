@@ -762,7 +762,7 @@ CMD="${1:-status}"
 case "$CMD" in
   gadget|virtualhere|usbip)
     require_root "$@"
-    start_mode "$CMD"
+    start_mode "$CMD" "${2:-${FIDONT_USB_PROFILE:-composite}}"
     ;;
   preflight-mode)
     require_root "$@"

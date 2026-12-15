@@ -31,6 +31,10 @@ impl OfflineStore {
         }
         use sha2::{Digest, Sha256};
         let source_sha256 = format!("{:x}", Sha256::digest(&data));
+        Self::from_bytes(data, source_sha256)
+    }
+
+    fn from_bytes(data: Vec<u8>, source_sha256: String) -> Result<Self, String> {
         let opts = BufferOptions {
             word_size: 4,
             page_size: PAGE_SIZE,
@@ -260,13 +264,44 @@ fn validate_release_store(image: &OfflineStore) -> Result<(), String> {
     if image.get_attestation(AttestationId::Batch).map_err(|e| format!("{e:?}"))?.is_none() {
         return Err("Release store has no provisioned batch attestation".into());
     }
+    use opensk::api::persist::keys::*;
+    use fidont_pi::attestation::{PACKED_PROFILE, PROFILE_TAIL};
+    for key in image.iter().map_err(|e| format!("{e:?}"))? {
+        let key = key.map_err(|e| format!("{e:?}"))?;
+        if !matches!(key, AAGUID | ATTESTATION_PRIVATE_KEY | ATTESTATION_CERTIFICATE |
+            ATTESTATION_ID | ENTERPRISE_ATTESTATION_PRIVATE_KEY | ENTERPRISE_ATTESTATION_CERTIFICATE |
+            ENTERPRISE_ATTESTATION_ID | PACKED_PROFILE | PROFILE_TAIL | fidont_pi::env::IMAGE_RECORD)
+            && !ATTESTATION_CERTIFICATE_EXTRA_SHARDS.contains(&key)
+            && !ENTERPRISE_ATTESTATION_CERTIFICATE_EXTRA_SHARDS.contains(&key)
+        {
+            return Err(format!("Unexpected device record {key} in release store"));
+        }
+    }
     Ok(())
+}
+
+// Rebuild from logical records. Flash pages can retain deleted values.
+fn export_release_store(image: &OfflineStore, output: &Path) -> Result<(), String> {
+    validate_release_store(image)?;
+    let size = image.store.storage().num_pages() * PAGE_SIZE;
+    let mut clean = OfflineStore::from_bytes(vec![0xff; size], String::new())?;
+    for key in image.iter().map_err(|e| format!("{e:?}"))? {
+        let key = key.map_err(|e| format!("{e:?}"))?;
+        if key != fidont_pi::env::IMAGE_RECORD {
+            let bytes = image.find(key).map_err(|e| format!("{e:?}"))?.ok_or("Missing record")?;
+            clean.insert(key, &bytes).map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    fidont_pi::env::seal_image(&mut clean.store).map_err(|e| e.to_string())?;
+    validate_release_store(&clean)?;
+    clean.save(output, true)
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let path_ok = |value: &String| !value.is_empty() && !value.starts_with("--");
     let valid = match args.first().map(String::as_str) {
+        Some("--export-release-store") => args.len() == 3 && path_ok(&args[1]) && path_ok(&args[2]),
         Some("--build-info") => args.len() == 1,
         Some("--metadata") if args.len() == 4 => {
             path_ok(&args[1]) && args[2] == "--root-pem" && path_ok(&args[3])
@@ -287,12 +322,18 @@ fn main() {
         );
         return;
     }
-    if args.first().is_some_and(|a| a == "--validate-release-store") {
+    if args.first().is_some_and(|a| matches!(a.as_str(), "--validate-release-store" | "--export-release-store")) {
         let path = Path::new(&args[1]);
         if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             usage_error("Release store must be a regular file");
         }
-        OfflineStore::open(path).and_then(|image| validate_release_store(&image))
+        OfflineStore::open(path).and_then(|image| {
+            if args[0] == "--export-release-store" {
+                export_release_store(&image, Path::new(&args[2]))
+            } else {
+                validate_release_store(&image)
+            }
+        })
             .unwrap_or_else(|e| usage_error(&e));
         return;
     }

@@ -192,6 +192,16 @@ fn cross(from: &str, to: &str, alg: i64) {
         "corrupted signature accepted"
     );
 }
+fn advance(previous: u32, data: &[u8]) -> u32 {
+    assert!(data.len() >= 37);
+    let next = u32::from_be_bytes(data[33..37].try_into().unwrap());
+    assert!(
+        next > previous || (previous == 0 && next == 0),
+        "signature counter regressed"
+    );
+    next
+}
+
 // A single test-only credential. No private keys cross the transport.
 fn resident(action: &str, bus: &str) {
     use sha2::{Digest, Sha256};
@@ -199,6 +209,18 @@ fn resident(action: &str, bus: &str) {
     let rp = "resident.fidont.test";
     let hash = Sha256::digest(rp);
     let path = "/run/fidont-test/registration";
+    let counter = "/run/fidont-test/counter";
+    if action == "reset" || action == "deleted" {
+        let info = request(bus, &[4]);
+        assert!(field(&info, 4).extract_map().unwrap().contains(&(
+            Value::text_string("clientPin".into()),
+            Value::bool_value(action == "deleted")
+        )));
+        if action == "reset" {
+            check_info(&info);
+        }
+        return;
+    }
     if action == "create" {
         let user = rand::random::<[u8; 16]>().to_vec();
         let make = command(
@@ -212,6 +234,7 @@ fn resident(action: &str, bus: &str) {
         );
         let auth = bytes(&make, 2);
         assert!(auth.starts_with(&hash) && auth[32] & 65 == 65);
+        std::fs::write(counter, &auth[33..37]).unwrap();
         std::fs::write(path, [user, auth.clone()].concat()).unwrap();
         std::io::stdout().write_all(&auth).unwrap();
         return;
@@ -221,6 +244,31 @@ fn resident(action: &str, bus: &str) {
     let n = u16::from_be_bytes([auth[53], auth[54]]) as usize;
     let id = &auth[55..55 + n];
     let key = sk_cbor::read(&auth[55 + n..]).unwrap();
+    if matches!(action, "enumerated" | "updated" | "empty") {
+        // Decode the unmodified CTAP response independently of the JS parser.
+        let mut data = Vec::new();
+        std::io::stdin().take(16385).read_to_end(&mut data).unwrap();
+        assert_eq!(data[0], 0);
+        let result = sk_cbor::read(&data[1..]).unwrap();
+        if action == "empty" {
+            assert_eq!(field(&result, 1), cbor_int!(0));
+            return;
+        }
+        for (index, expected) in [(7, id), (6, user)] {
+            assert!(field(&result, index).extract_map().unwrap().contains(&(
+                Value::text_string("id".into()),
+                Value::byte_string(expected.to_vec())
+            )));
+        }
+        if action == "updated" {
+            assert!(field(&result, 6).extract_map().unwrap().contains(&(
+                Value::text_string("name".into()),
+                Value::text_string("updated".into())
+            )));
+        }
+        return;
+    }
+    assert!(matches!(action, "hidden" | "visible"));
     for discover in [false, true] {
         let challenge = rand::random::<[u8; 32]>().to_vec();
         let mut data = vec![2];
@@ -247,12 +295,34 @@ fn resident(action: &str, bus: &str) {
                 )));
             }
         }
+        let previous = u32::from_be_bytes(std::fs::read(counter).unwrap().try_into().unwrap());
+        let next = advance(previous, &msg);
         msg.extend(challenge);
         assert!(verify(-7, &key, &msg, &bytes(&a, 3)));
+        std::fs::write(counter, next.to_be_bytes()).unwrap();
     }
 }
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["identity"] {
+        println!(
+            "{}",
+            concat!(
+                "FIDONT_TEST_ID=",
+                env!("FIDONT_BUILD_COMMIT"),
+                ":",
+                env!("FIDONT_SOURCE_SHA256"),
+                ":",
+                env!("FIDONT_BUILD_OPENSK_COMMIT"),
+                ":",
+                env!("FIDONT_VENDOR_SHA256"),
+                ":",
+                env!("FIDONT_BUILD_TARGET"),
+                ";"
+            )
+        );
+        return;
+    }
     if let [mode, action, bus] = args.as_slice()
         && mode == "resident"
     {
@@ -313,6 +383,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn counters() {
+        let mut data = [0; 37];
+        assert_eq!(advance(0, &data), 0);
+        data[36] = 2;
+        assert_eq!(advance(1, &data), 2);
+        for previous in [2, 3] {
+            assert!(std::panic::catch_unwind(|| advance(previous, &data)).is_err());
+        }
+    }
     #[test]
     fn unique_cases() {
         let ids = CASES

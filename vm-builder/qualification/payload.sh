@@ -23,8 +23,8 @@ install -m 755 "$root/vm-builder/qualification/guest.sh" "$root/vm-builder/quali
 cp "$root/pi-runner/src/bin/qualification/cases.txt" "$dir/"
 cp "$root/metadata/fidont_mds3_metadata.json" "$dir/metadata.json"
 cp "$suite"/{reference.cjs,suite.json} "$dir/"
-cp "$root/vm-builder/qualification/report.cjs" "$dir/"
-python3 - "$dir" "$arch" "$root/vm-builder/qualification/reference.lock.json" <<'PY'
+cp "$root/vm-builder/qualification/"{preflight,report}.cjs "$dir/"
+python3 - "$dir" "$arch" "$root/vm-builder/qualification/reference.lock.json" "$(dirname "$8")" "$suite/reference-build.json" <<'PY'
 import pathlib, sys, hashlib, json, re
 root, arch = pathlib.Path(sys.argv[1]), sys.argv[2]
 for name in ("node","fidont-test","fidont-pi"):
@@ -49,9 +49,30 @@ for rev in [ref,build["fidont_commit"],build["opensk_commit"]]:
         raise ValueError("Missing source revision")
 build.update(arch=arch,reference=ref,files={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                          for p in sorted(root.iterdir())})
+reference = json.loads(pathlib.Path(sys.argv[5]).read_text())
+if (reference["commit"] != ref or reference["suite"] != build["files"]["suite.json"]
+        or reference["runner"] != build["files"]["reference.cjs"] or type(reference["dirty"]) is not bool):
+    raise ValueError("Reference checkout or bundle mismatch")
+build["reference_dirty"] = reference["dirty"]
+out = pathlib.Path(sys.argv[4])
+prov = json.loads((out/"BUILD_PROVENANCE.json").read_text())
+image = f"fidont-ctap23-{arch}.qcow2"
+with (out/image).open("rb") as stream:
+    image_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+if (image_hash != prov["artifacts"][image]["sha256"]
+        or build["files"]["fidont-pi"] != prov["artifacts"]["fidont-pi-"+arch]["sha256"]
+        or build["fidont_commit"] != prov["fidont_vm_commit"]
+        or any(build[k] != prov[k] for k in ("opensk_commit","source_sha256","vendor_sha256","rust_toolchain"))
+        or build["files"]["node"] != pins["node"][arch]):
+    raise ValueError("Image, source or runtime mismatch")
+identity = ":".join(build[k] for k in ("fidont_commit","source_sha256","opensk_commit","vendor_sha256","target"))
+if ("FIDONT_TEST_ID="+identity+";").encode() not in (root/"fidont-test").read_bytes():
+    raise ValueError("Native runner does not match daemon")
+build.update(image_sha256=image_hash,source_dirty=prov["source_dirty"],node_version=pins["node_version"],
+             provenance_sha256=hashlib.sha256((out/"BUILD_PROVENANCE.json").read_bytes()).hexdigest())
 (root/"build.json").write_text(json.dumps(build,sort_keys=True)+"\n")
 PY
-(cd "$dir"; sha256sum build.json report.cjs fidont-pi factory.bin gadget.sh node fidont-test guest.sh fixture.sh cases.txt metadata.json reference.cjs suite.json > SHA256SUMS)
+(cd "$dir"; sha256sum build.json preflight.cjs report.cjs fidont-pi factory.bin gadget.sh node fidont-test guest.sh fixture.sh cases.txt metadata.json reference.cjs suite.json > SHA256SUMS)
 truncate -s 192M "$disk"
 mkfs.ext4 -q -L FIDONT-TEST -d "$dir" "$disk"
 cp "$dir/build.json" "$disk.json"

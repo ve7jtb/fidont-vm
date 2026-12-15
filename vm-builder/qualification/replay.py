@@ -13,6 +13,14 @@ from compare import compare, digest
 
 def replay(directory, arch, manifest, session):
     cases = compare(directory, arch, manifest, session)
+    download = verify_dashboard(directory, manifest, session)
+    return controls(directory, arch, manifest, session, cases, download)
+
+
+def verify_dashboard(directory, manifest, session):
+    receipt = json.loads((directory/"result.json").read_text())
+    if digest(directory/"report.html") != receipt.pop("dashboard"):
+        raise ValueError("Dashboard content changed")
     html = (directory / "report.html").read_text()
     match = re.search(r'data:application/json;base64,([^"]+)"', html)
     if not match:
@@ -20,13 +28,25 @@ def replay(directory, arch, manifest, session):
     download = json.loads(base64.b64decode(match.group(1), validate=True))
     if (download["session"] != session or download["status"] != "passed"
             or download["build"] != json.loads(manifest.read_text())
-            or download["receipt"] != json.loads((directory / "result.json").read_text())):
+            or download["receipt"] != receipt
+            or any(download[k] != receipt[k] for k in ("mode","completed","pcsc"))):
         raise ValueError("Dashboard and guest evidence differ")
     for name in ("rust", "reference", "rust-life", "reference-life", "original"):
         if download["reports"][name] != json.loads((directory / (name + ".json")).read_text()):
             raise ValueError("Dashboard runner mismatch")
 
+    return download
+
+
+def controls(directory, arch, manifest, session, cases, download):
     defects = {
+        "missing snapshots": ("rust-life", {"snapshots":[]}),
+        "installed access": ("preflight", {"access":"off"}),
+        "installed binary": ("preflight", {"daemon":"0"*64}),
+        "wrong mode": ("result", {"mode":"integrity"}),
+        "wrong PCSC": ("result", {"pcsc":"failed"}),
+        "invalid timestamp": ("result", {"completed":"invalid"}),
+        "visible status": ("html", None),
         "stale session": ("rust", {"session": str(uuid4())}),
         "wrong architecture": ("reference", {"platform": "other"}),
         "missing transport": ("rust", {"cases": cases[1:]}),
@@ -47,16 +67,19 @@ def replay(directory, arch, manifest, session):
         root = Path(tmp)
         for defect, (name, fields) in defects.items():
             for path in directory.iterdir():
-                if path.is_file() and path.suffix != ".html":
+                if path.is_file():
                     shutil.copyfile(path, root / path.name)
-            if name == "status":
+            if name == "html":
+                path = root/"report.html"
+                path.write_text(path.read_text().replace("Simulated USB · passed","Simulated USB · failed"))
+            elif name == "status":
                 (root / name).write_text("failed")
             else:
                 path = root / (name + ".json")
                 path.write_text(json.dumps(json.loads(path.read_text()) | fields))
                 if name != "result":
                     # Recompute the checksum so a semantic defect must fail on its own.
-                    receipt = download["receipt"] | {name: digest(path)}
+                    receipt = json.loads((root/"result.json").read_text()) | {name: digest(path)}
                     (root / "result.json").write_text(json.dumps(receipt))
             try:
                 compare(root, arch, manifest, session)

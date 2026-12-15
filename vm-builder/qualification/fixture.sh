@@ -31,6 +31,18 @@ echo running > "$report/status"
 rm -f "$report/rust.json" "$report/reference.json"
 gadget=$PWD/gadget.sh
 # Disposable overlay only. Restarting export services would expose the test device.
+verify_stopped(){
+    local attempt
+    for attempt in {1..50}; do
+        if [[ ! -e /sys/kernel/config/usb_gadget/fidont && ! -e /dev/hidg0 && ! -e /dev/hidraw0 ]] &&
+           ! grep -qs ' /dev/ffs-ccid functionfs ' /proc/mounts && ! pgrep -x fidont-pi >/dev/null; then
+            return 0
+        fi
+        sleep .1
+    done
+    echo "USB fixture teardown incomplete" >&2
+    return 1
+}
 cleanup(){
     result=$?
     trap - EXIT
@@ -42,12 +54,26 @@ cleanup(){
     else
         result=1
     fi
+    if [[ ${staged:-0} == 1 ]]; then
+        "$gadget" stop || result=1
+        verify_stopped || result=1
+    fi
+    if (( result )); then
+        # Only bounded counts, never raw commands, credentials or keys.
+        { echo "exit=$result"; echo "phase=$phase"
+          echo "daemon_errors=$(grep -Eic 'error|panic|failed' "$state/daemon.log" 2>/dev/null || :)"
+        } > "$report/failure.txt"
+    fi
     rm -rf -- "$state" || result=1
-    if [[ ${staged:-0} == 1 ]]; then "$gadget" stop || result=1; fi
+    [[ ! -e $state ]] || result=1
+    dmesg | awk '/End Point Request ERROR: -108/{expected++;next}
+        /End Point Request ERROR:/{unexpected++}
+        END{print "disconnect=" expected+0; print "unexpected=" unexpected+0; exit unexpected>0}' > "$report/usb.log" || result=1
     timeout 60 ./node report.cjs "$mode" "$result" || result=1
     if (( result )); then echo failed > "$report/status"; else echo passed > "$report/status"; fi
     exit "$result"
 }
+phase=preflight
 trap cleanup EXIT
 trap 'exit 1' TERM INT
 systemctl stop systemd-networkd-wait-online.service || :
@@ -56,13 +82,15 @@ for n in {1..100}; do
     sleep 1
 done
 [[ -s /var/lib/fidont/scp_keys.bin && ! -e /var/lib/fidont/store.initialize ]]
+systemctl is-active --quiet fidont-pi
+timeout 90 ./node preflight.cjs > "$report/preflight.json"
 systemctl stop virtualhere fidont-pi fidont-usb-gadget
 if pgrep -x vhusbd || pgrep -x usbipd || pgrep -x fidont-pi; then exit 1; fi
 sha256sum /var/lib/fidont/{scp_keys,store}.bin /etc/default/fidont-pi > "$state/before"
 set -a
 source /etc/default/fidont-pi
 set +a
-export FIDONT_CREDENTIAL_MANAGEMENT=full
+[[ $FIDONT_CREDENTIAL_MANAGEMENT == full ]]
 staged=1
 launch(){
     ./fidont-pi --gadget-script "$gadget" --hid-device /dev/hidg0 --ccid-ffs-dir /dev/ffs-ccid \
@@ -83,14 +111,18 @@ stop_candidate(){
     wait "$pid" || true
     unset pid
     "$gadget" stop
+    verify_stopped
 }
 run_group(){
     local name=$1
+    phase=$name
     shift
-    timeout 720 ./node reference.cjs "$@" > "$report/$name.json" &
+    timeout 1500 ./node reference.cjs "$@" > "$report/$name.json" &
     child=$!
     while kill -0 "$child" 2>/dev/null; do
         if [[ -e $state/restart ]]; then
+            access=$(cat "$state/restart")
+            case "$access" in full|off|read-only) export FIDONT_CREDENTIAL_MANAGEMENT="$access";; *) exit 1;; esac
             stop_candidate
             "$gadget" local-test composite
             launch
@@ -105,6 +137,7 @@ run_group(){
     grep -q '"ok":true' "$report/$name.json"
 }
 for runner in rust reference; do
+    phase=$runner
     "$gadget" local-test composite
     # Prevalidated release seed supplied on the read-only disk, never the active store.
     install -m 600 factory.bin "$state/store.bin"

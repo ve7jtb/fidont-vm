@@ -14,9 +14,20 @@ class CompareTests(unittest.TestCase):
             (root/"session").write_text(session)
             manifest = root / "build.json"
             pins = json.loads(Path(__file__).with_name("reference.lock.json").read_text())
-            manifest.write_text(json.dumps(dict(arch="arm64", reference="base",
+            (root/"reference-build.json").write_text(json.dumps(dict(commit="base",dirty=False,
+                        suite="suite",runner=pins["reference_sha256"])))
+            shared = dict(opensk_commit="sk",source_sha256="src",vendor_sha256="vend",rust_toolchain="tc",source_dirty=False)
+            prov = root/"BUILD_PROVENANCE.json"
+            prov.write_text(json.dumps(dict(**shared,fidont_vm_commit="vm",artifacts={
+                "fidont-pi-arm64":{"sha256":"daemon"},"fidont-ctap23-arm64.qcow2":{"sha256":"disk"}})))
+            manifest.write_text(json.dumps(dict(**shared,image_sha256="disk",provenance_sha256=digest(prov),node_version=pins["node_version"],arch="arm64", reference="base", reference_dirty=False, fidont_commit="vm",
                 suite_content_sha256=pins["suite_content_sha256"],
-                files={"cases.txt": digest(INVENTORY), "reference.cjs":pins["reference_sha256"]})))
+                files={"suite.json":"suite","node":pins["node"]["arm64"],"fidont-pi":"daemon","cases.txt": digest(INVENTORY), "reference.cjs":pins["reference_sha256"]})))
+            pre = root/"preflight.json"
+            pre.write_text(json.dumps(dict(session=session,daemon="daemon",access="full",total=0,
+                                           pin_set=False,dashboard=True,commit="vm")))
+            (root/"report.html").write_text("test")
+            (root/"usb.log").write_text("unexpected=0\n")
             base = dict(mode="integrity", ok=True, cases=["info.hid","info.ccid"],
                         elapsed_ms=[1,2], session=session)
             rust = root / "rust.json"
@@ -28,10 +39,14 @@ class CompareTests(unittest.TestCase):
                           {"metadata":meta | dict(pending=["P-2"]*12)}]:
                 path = root / "reference.json"
                 path.write_text(json.dumps(ref | patch))
-                result = dict(session=session, payload=digest(manifest), rust=digest(rust),
+                result = dict(usb=digest(root/"usb.log"),mode="integrity",completed="2026-12-15T12:01:02.123Z",pcsc="not run",
+                              dashboard=digest(root/"report.html"),preflight=digest(pre),session=session, payload=digest(manifest), rust=digest(rust),
                               reference=digest(path), cleanup=True, preserved=True)
                 for status, edit in [("passed",{}),("failed",{}),("passed",dict(preserved=False)),
-                                     ("passed",dict(cleanup=False)),("passed",dict(rust="bad"))]:
+                                     ("passed",dict(cleanup=False)),("passed",dict(rust="bad")),
+                                     ("passed",dict(mode="regression")),("passed",dict(completed="bad")),
+                                     ("passed",dict(pcsc="passed")),("passed",dict(dashboard="bad")),
+                                     ("passed",dict(preflight="bad")),("passed",dict(usb="bad"))]:
                     (root/"status").write_text(status)
                     (root/"result.json").write_text(json.dumps(result | edit))
                     args = (root,"arm64",manifest,session,"integrity")
@@ -40,3 +55,14 @@ class CompareTests(unittest.TestCase):
                             compare(*args)
                     else:
                         self.assertEqual(compare(*args),base["cases"])
+
+            (root/"status").write_text("passed")
+            path.write_text(json.dumps(ref))
+            (root/"result.json").write_text(json.dumps(result | dict(reference=digest(path))))
+            self.assertEqual(compare(*args), base["cases"])
+            original = json.loads(manifest.read_text())
+            for key, replacement in [("image_sha256","wrong"),("reference_dirty",True),
+                                     ("node_version","different"),("opensk_commit","wrong")]:
+                manifest.write_text(json.dumps(original | {key:replacement}))
+                with self.assertRaisesRegex(ValueError, "provenance|checkout"):
+                    compare(*args)

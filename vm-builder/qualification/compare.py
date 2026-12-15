@@ -1,5 +1,6 @@
 """Check reports against an independently retained payload manifest and session."""
 import argparse
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -22,6 +23,19 @@ def compare(directory, arch, manifest, session, mode="regression"):
     if (build["files"]["reference.cjs"] != pins["reference_sha256"]
             or build["suite_content_sha256"] != pins["suite_content_sha256"]):
         raise ValueError("Unreviewed reference bundle")
+    reference = json.loads((manifest.parent/"reference-build.json").read_text())
+    if reference != dict(commit=build["reference"],dirty=build["reference_dirty"],
+                         suite=build["files"]["suite.json"],runner=build["files"]["reference.cjs"]):
+        raise ValueError("Reference checkout or bundle mismatch")
+    provenance = manifest.parent/"BUILD_PROVENANCE.json"
+    prov = json.loads(provenance.read_text())
+    if (digest(provenance) != build["provenance_sha256"]
+            or build["image_sha256"] != prov["artifacts"][f"fidont-ctap23-{arch}.qcow2"]["sha256"]
+            or build["files"]["fidont-pi"] != prov["artifacts"]["fidont-pi-"+arch]["sha256"]
+            or build["files"]["node"] != pins["node"][arch] or build["node_version"] != pins["node_version"]
+            or build["fidont_commit"] != prov["fidont_vm_commit"]
+            or any(build[k] != prov[k] for k in ("opensk_commit","source_sha256","vendor_sha256","rust_toolchain","source_dirty"))):
+        raise ValueError("Qualification provenance mismatch")
     result = json.loads((directory / "result.json").read_text())
     if (result.get("session") != session or result.get("cleanup") is not True
             or result.get("preserved") is not True or result["payload"] != digest(manifest)
@@ -29,6 +43,22 @@ def compare(directory, arch, manifest, session, mode="regression"):
         raise ValueError("Fixture or build mismatch")
     if (directory / "session").read_text().strip() != session:
         raise ValueError("Session file mismatch")
+    datetime.strptime(result.get("completed",""), "%Y-%m-%dT%H:%M:%S.%fZ")
+    log = directory/"pcsc.log"
+    pcsc = log.is_file()
+    if (result.get("mode") != mode or result.get("pcsc") != ("passed" if pcsc else "not run")
+            or result.get("pcsc_sha256") != (digest(log) if pcsc else None)
+            or (pcsc and "AuthenticatorGetInfo OK" not in log.read_text())
+            or result.get("dashboard") != digest(directory/"report.html")):
+        raise ValueError("Invalid dashboard receipt")
+    usb = directory/"usb.log"
+    if result.get("usb") != digest(usb) or usb.read_text().splitlines()[-1:] != ["unexpected=0"]:
+        raise ValueError("USB teardown diagnostics mismatch")
+    preflight = directory / "preflight.json"
+    if (result.get("preflight") != digest(preflight) or json.loads(preflight.read_text()) != dict(
+            session=session, daemon=build["files"]["fidont-pi"], access="full", total=0,
+            pin_set=False, dashboard=True, commit=build["fidont_commit"])):
+        raise ValueError("Installed VM preflight mismatch")
     expected = []
     for line in INVENTORY.read_text().splitlines():
         if not line or line.startswith("#"):
@@ -78,6 +108,14 @@ def compare(directory, arch, manifest, session, mode="regression"):
                     raise ValueError("Missing original conformance cases")
             elif item["target"] != name[:-5] or item["cases"] != ["resident.pin.management.reset"]:
                 raise ValueError("Missing lifecycle checks")
+            else:
+                points = item.get("snapshots", [])
+                labels = "factory filtered restored created disable enable pin-set pin-changed deleted reset matrix-reset".split()
+                if ([p["label"] for p in points] != labels or any(
+                        p["clientPin"] is not (p["label"] in ("pin-set","pin-changed","deleted"))
+                        or p["filtered"] is not (p["label"] == "filtered")
+                        or type(p["capacity"]) is not int or p["capacity"] < 0 for p in points)):
+                    raise ValueError("Incomplete dynamic GetInfo coverage")
     return expected
 
 

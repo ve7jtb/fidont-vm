@@ -11,6 +11,8 @@ const mode=process.argv[2];
 const success=process.argv[3]==='0';
 const result={session,payload:digest('build.json'),cleanup:success,preserved:success};
 const data={session,mode,build,status:success?'passed':'failed',completed:new Date().toISOString(),reports:{}};
+if(success) result.usb=digest(dir+'usb.log');
+if(success) result.preflight=digest(dir+'preflight.json');
 const names=['rust','reference'];
 if(mode==='regression')names.push('rust-life','reference-life','original');
 let rows='';
@@ -27,6 +29,8 @@ for(const name of names){
     rows+='<tr><td>'+name+'</td><td>'+(r.ok?'Passed':'Failed')+'</td><td>'+cases.length+'</td><td>'+esc(cases.join(', '))+'</td><td>'+esc(r.elapsed_ms.join(', '))+'</td></tr>';
 }
 data.pcsc=fs.existsSync(dir+'pcsc.log') && fs.readFileSync(dir+'pcsc.log','utf8').includes('AuthenticatorGetInfo OK')?'passed':'not run';
+Object.assign(result,{mode,completed:data.completed,pcsc:data.pcsc,
+    pcsc_sha256:data.pcsc==='passed'?digest(dir+'pcsc.log'):null});
 data.receipt=result;
 const encoded=Buffer.from(JSON.stringify(data,null,2)).toString('base64');
 const meta=data.reports.reference?.metadata;
@@ -39,4 +43,4 @@ fs.writeFileSync(dir+'report.html',`<!doctype html><meta charset="utf-8"><title>
 <p>Optional PC/SC GetInfo · ${data.pcsc}</p>
 <p>Cleanup and state preservation · ${success?'verified':'qualification incomplete'}</p>
 <a download="qualification.json" href="data:application/json;base64,${encoded}">Download JSON report</a>`);
-if(success)fs.writeFileSync(dir+'result.json',JSON.stringify(result)+'\n');
+if(success)fs.writeFileSync(dir+'result.json',JSON.stringify({...result,dashboard:digest(dir+'report.html')})+'\n');

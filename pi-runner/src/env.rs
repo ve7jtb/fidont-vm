@@ -358,10 +358,15 @@ pub struct PiEnv {
     clock: MonotonicClock,
     hid: SharedHid,
     control: Arc<ControlState>,
+    credential_revision: u128,
     soft_reset: bool,
 }
 
 impl PiEnv {
+    pub fn credential_revision(&self) -> u128 {
+        self.credential_revision
+    }
+
     pub fn new(
         store_path: Option<PathBuf>,
         hid: SharedHid,
@@ -411,6 +416,7 @@ impl PiEnv {
             clock: MonotonicClock::default(),
             hid,
             control,
+            credential_revision: rand::random(),
             soft_reset: false,
         };
         if env.store_path.is_some() && digest.is_none() {
@@ -453,7 +459,7 @@ impl PiEnv {
         &mut self,
         edit: impl FnOnce(&mut StagedStore) -> CtapResult<T>,
     ) -> CtapResult<T> {
-        let mut staged = StagedStore(self.store.clone());
+        let mut staged = StagedStore(self.store.clone(), false);
         let value = edit(&mut staged)?;
         if self.store_path.is_some() {
             seal_image(&mut staged.0)
@@ -461,6 +467,10 @@ impl PiEnv {
         }
         self.flush_image(&staged.0)
             .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        if staged.1 {
+            // New token on each committed mutation, including delete/recreate.
+            self.credential_revision = rand::random();
+        }
         self.store = staged.0;
         Ok(value)
     }
@@ -679,16 +689,18 @@ fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<(BufferStorage, O
     Ok((BufferStorage::new(bytes, buffer_options()), digest))
 }
 
-pub(crate) struct StagedStore(Store<BufferStorage>);
+pub(crate) struct StagedStore(Store<BufferStorage>, bool);
 
 impl Persist for StagedStore {
     fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>> {
         Ok(self.0.find(key)?)
     }
     fn insert(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
+        self.1 |= crate::credentials::managed_slot(key);
         Ok(self.0.insert(key, value)?)
     }
     fn remove(&mut self, key: usize) -> CtapResult<()> {
+        self.1 |= crate::credentials::managed_slot(key);
         Ok(self.0.remove(key)?)
     }
     fn iter(&self) -> CtapResult<PersistIter<'_>> {

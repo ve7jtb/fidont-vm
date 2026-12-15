@@ -67,7 +67,7 @@ Scriptable REST endpoints:
   includes the RP ID, user handle and names, credential ID (hex and base64url),
   algorithm, credProtect level, credBlob size, largeBlobKey presence and
   whether the credential is enabled. Private keys are never returned.
-- `POST /api/credentials?id=<hex>&action=delete|disable|enable` changes one
+- `POST /api/credentials?id=<hex>&action=delete|disable|enable&revision=<revision>` changes one
   credential immediately. A disabled credential stays in the store but is
   hidden from GetAssertion, CredentialManagement and excludeList checks until
   it is enabled again. Enabling fails with HTTP 409 if an enabled credential
@@ -76,6 +76,24 @@ Scriptable REST endpoints:
   HTTP 503 and is not queued. A credential reset removes disabled credentials too.
 
 ---
+
+## Stored credentials
+
+Adapted from [Tim Cappalli’s PR #1](https://github.com/ve7jtb/fidont-vm/pull/1).
+Set FIDONT_CREDENTIAL_MANAGEMENT in /etc/default/fidont-pi and restart fidont-pi.
+The default is off. Use read-only for inspection or full for inspection and changes.
+Enable only on an isolated test system. Everyone who can reach the dashboard can use
+the selected access level. This setting applies only to the stored credentials API.
+It does not change dashboard authentication, factory reset, PIN policies, or host access.
+
+Select Manage credentials beside Resident Keys. Filter by site, account, algorithm,
+protection policy or state. Capacity counts active slots. Disabled records still use
+storage. Disabling is a FIDOnt testing feature. Deletion is permanent.
+
+For scripted changes use the revision from the most recent list response. HTTP 409
+can indicate a stale list. Read the list again and review the target before retrying.
+HTTP 403 indicates a disabled operation. An unreadable inventory returns HTTP 503.
+Changes terminate any outstanding assertion or credential enumeration sequence.
 
 ## Switching USB Modes Anytime
 

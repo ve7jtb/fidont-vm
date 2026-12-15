@@ -1,3 +1,4 @@
+//! Based on Tim Cappalli’s fidont-vm PR #1 (92405c1a2f33ba90f4b6eab3959a2d3ffb461df5).
 //! Dashboard management of discoverable credentials stored in the OpenSK image:
 //! list, inspect, delete, disable and re-enable.
 //!
@@ -15,6 +16,32 @@ use opensk::api::persist::{Persist, keys};
 use opensk::ctap::data_formats::{PublicKeyCredentialSource, extract_array, extract_integer};
 use opensk::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Off,
+    ReadOnly,
+    Full,
+}
+
+impl Access {
+    pub fn configured() -> Self {
+        match std::env::var("FIDONT_CREDENTIAL_MANAGEMENT").as_deref() {
+            Ok("full") => Self::Full,
+            Ok("read-only") => Self::ReadOnly,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "read-only",
+            Self::Full => "full",
+        }
+    }
+}
 
 /// Store keys that hold disabled credentials. Unused by OpenSK and the Pi layout.
 pub const DISABLED_CREDENTIALS: Range<usize> = 600..900;
@@ -160,12 +187,12 @@ fn decode(bytes: &[u8]) -> Option<PublicKeyCredentialSource> {
     PublicKeyCredentialSource::try_from(value).ok()
 }
 
-fn managed_slot(key: usize) -> bool {
+pub(crate) fn managed_slot(key: usize) -> bool {
     keys::CREDENTIALS.contains(&key) || DISABLED_CREDENTIALS.contains(&key)
 }
 
 /// Lists active and disabled credentials, grouped by RP, oldest first.
-/// Records that cannot be decoded are skipped; OpenSK reports those itself.
+/// Reject incomplete views. A missing record must never look like an empty slot.
 pub fn list(store: &impl Persist) -> CtapResult<Vec<ManagedCredential>> {
     let mut out = Vec::new();
     for key in store.iter()? {
@@ -173,8 +200,18 @@ pub fn list(store: &impl Persist) -> CtapResult<Vec<ManagedCredential>> {
         if !managed_slot(key) {
             continue;
         }
-        if let Some(source) = store.find(key)?.as_deref().and_then(decode) {
-            out.push(ManagedCredential::from_source(key, &source));
+        let source = store
+            .find(key)?
+            .as_deref()
+            .and_then(decode)
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        out.push(ManagedCredential::from_source(key, &source));
+    }
+    // Both details and mutations address an entry by ID alone.
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in &out {
+        if entry.credential_id.is_empty() || !ids.insert(entry.credential_id.as_slice()) {
+            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
         }
     }
     out.sort_by(|a, b| {
@@ -191,6 +228,7 @@ pub fn list(store: &impl Persist) -> CtapResult<Vec<ManagedCredential>> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CredentialError {
     NotFound,
+    Stale,
     Duplicate,
     ActiveAccountExists,
     StoreFull,
@@ -212,6 +250,10 @@ impl std::fmt::Display for CredentialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => write!(f, "Credential not found"),
+            Self::Stale => write!(
+                f,
+                "Credentials changed. Refresh the list and review your selection."
+            ),
             Self::Duplicate => write!(f, "Credential ID is stored more than once"),
             Self::ActiveAccountExists => write!(
                 f,
@@ -246,11 +288,13 @@ impl CredentialPlan {
     }
 
     pub fn apply(&self, store: &mut impl Persist) -> CtapResult<()> {
-        if let Some((key, value)) = &self.insert {
-            store.insert(*key, value)?;
-        }
+        // The caller owns a disposable staged image. Free the old slot first
+        // so moving a record does not require space for two full copies.
         if let Some(key) = self.remove {
             store.remove(key)?;
+        }
+        if let Some((key, value)) = &self.insert {
+            store.insert(*key, value)?;
         }
         if self.rotate_store_state && store.find(keys::ENC_CRED_STORE_STATE)?.is_some() {
             store.insert(keys::ENC_CRED_STORE_STATE, &rand::random::<[u8; 16]>())?;
@@ -259,15 +303,20 @@ impl CredentialPlan {
     }
 }
 
-fn locate(store: &impl Persist, id: &[u8]) -> Result<(usize, Vec<u8>, PublicKeyCredentialSource), CredentialError> {
+fn locate(
+    store: &impl Persist,
+    id: &[u8],
+) -> Result<(usize, Vec<u8>, PublicKeyCredentialSource), CredentialError> {
     let mut found = None;
     for key in store.iter()? {
         let key = key?;
         if !managed_slot(key) {
             continue;
         }
-        let Some(bytes) = store.find(key)? else { continue };
-        let Some(source) = decode(&bytes) else { continue };
+        let bytes = store
+            .find(key)?
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
+        let source = decode(&bytes).ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
         if source.credential_id == id {
             if found.is_some() {
                 return Err(CredentialError::Duplicate);
@@ -306,8 +355,8 @@ pub fn plan(
         CredentialAction::Disable if !active => Ok(CredentialPlan::default()),
         CredentialAction::Enable if active => Ok(CredentialPlan::default()),
         CredentialAction::Disable => {
-            let target = free_key(store, DISABLED_CREDENTIALS)?
-                .ok_or(CredentialError::DisabledStoreFull)?;
+            let target =
+                free_key(store, DISABLED_CREDENTIALS)?.ok_or(CredentialError::DisabledStoreFull)?;
             Ok(CredentialPlan {
                 insert: Some((target, bytes)),
                 remove: Some(key),
@@ -319,7 +368,8 @@ pub fn plan(
             // to a newer registration would make it pick either one.
             let mut active_count = 0;
             for entry in store.iter_credentials()? {
-                let Some(other) = decode(&entry?.1) else { continue };
+                let other =
+                    decode(&entry?.1).ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?;
                 active_count += 1;
                 if other.rp_id == source.rp_id && other.user_handle == source.user_handle {
                     return Err(CredentialError::ActiveAccountExists);
@@ -338,14 +388,20 @@ pub fn plan(
     }
 }
 
-pub fn list_json(credentials: &[ManagedCredential]) -> String {
+pub fn list_json(
+    credentials: &[ManagedCredential],
+    revision: u128,
+    capacity: usize,
+    access: Access,
+) -> String {
     let items: Vec<String> = credentials.iter().map(ManagedCredential::to_json).collect();
     let enabled = credentials.iter().filter(|c| c.enabled).count();
     format!(
-        "{{\"total\":{},\"enabled\":{},\"disabled\":{},\"credentials\":[{}]}}",
+        "{{\"total\":{},\"enabled\":{},\"disabled\":{},\"revision\":\"{revision:032x}\",\"capacity\":{capacity},\"access\":\"{}\",\"credentials\":[{}]}}",
         credentials.len(),
         enabled,
         credentials.len() - enabled,
+        access.label(),
         items.join(",")
     )
 }
@@ -355,8 +411,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
-    if s.is_empty() || s.len() % 2 != 0 {
+    if s.is_empty() || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len())
@@ -366,8 +421,7 @@ pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -439,10 +493,34 @@ mod tests {
         store
     }
 
-    fn run(store: &mut MemStore, id: u8, action: CredentialAction, max: usize) -> Result<(), CredentialError> {
+    fn run(
+        store: &mut MemStore,
+        id: u8,
+        action: CredentialAction,
+        max: usize,
+    ) -> Result<(), CredentialError> {
         let plan = plan(store, &[id; 16], action, max)?;
         plan.apply(store)?;
         Ok(())
+    }
+
+    #[test]
+    fn unreadable_slot_is_not_an_empty_inventory() {
+        let store = store_with(&[(600, vec![0xff])]);
+        assert!(list(&store).is_err());
+    }
+
+    #[test]
+    fn duplicate_ids_are_ambiguous_across_active_and_disabled_slots() {
+        let store = store_with(&[
+            (1700, credential(1, "a.test", 1, 1)),
+            (600, credential(1, "b.test", 2, 2)),
+        ]);
+        assert!(list(&store).is_err());
+        assert_eq!(
+            plan(&store, &[1; 16], CredentialAction::Delete, 2),
+            Err(CredentialError::Duplicate)
+        );
     }
 
     #[test]
@@ -455,16 +533,25 @@ mod tests {
         let list = list(&store).unwrap();
         assert_eq!(list.len(), 3);
         assert_eq!(
-            list.iter().map(|c| (c.rp_id.as_str(), c.enabled)).collect::<Vec<_>>(),
-            [("a.example", true), ("a.example", false), ("b.example", true)]
+            list.iter()
+                .map(|c| (c.rp_id.as_str(), c.enabled))
+                .collect::<Vec<_>>(),
+            [
+                ("a.example", true),
+                ("a.example", false),
+                ("b.example", true)
+            ]
         );
         assert_eq!(list[0].algorithm, Some(-7));
         assert_eq!(list[0].cred_blob_len, Some(3));
-        let json = list_json(&list);
+        let json = list_json(&list, 1, 150, Access::Full);
         assert!(json.starts_with("{\"total\":3,\"enabled\":2,\"disabled\":1,"));
         assert!(json.contains("\"alg_name\":\"ES256\""));
         assert!(json.contains("Display \\\"quoted\\\""));
-        assert!(!json.contains("1111111111"), "private key bytes must not leak");
+        assert!(
+            !json.contains("1111111111"),
+            "private key bytes must not leak"
+        );
     }
 
     #[test]
@@ -473,16 +560,31 @@ mod tests {
         run(&mut store, 1, CredentialAction::Disable, 150).unwrap();
         assert_eq!(store.iter_credentials().unwrap().count(), 0);
         assert!(store.find(600).unwrap().is_some());
-        assert_ne!(store.find(keys::ENC_CRED_STORE_STATE).unwrap().unwrap(), [0; 16]);
+        assert_ne!(
+            store.find(keys::ENC_CRED_STORE_STATE).unwrap().unwrap(),
+            [0; 16]
+        );
         // Idempotent.
-        assert!(plan(&store, &[1; 16], CredentialAction::Disable, 150).unwrap().is_noop());
+        assert!(
+            plan(&store, &[1; 16], CredentialAction::Disable, 150)
+                .unwrap()
+                .is_noop()
+        );
 
         run(&mut store, 1, CredentialAction::Enable, 150).unwrap();
-        let active: Vec<_> = store.iter_credentials().unwrap().map(Result::unwrap).collect();
+        let active: Vec<_> = store
+            .iter_credentials()
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].1, credential(1, "a.example", 1, 1));
         assert!(store.find(600).unwrap().is_none());
-        assert!(plan(&store, &[1; 16], CredentialAction::Enable, 150).unwrap().is_noop());
+        assert!(
+            plan(&store, &[1; 16], CredentialAction::Enable, 150)
+                .unwrap()
+                .is_noop()
+        );
     }
 
     #[test]
@@ -512,7 +614,10 @@ mod tests {
             (601, credential(2, "a.example", 2, 2)),
         ]);
         run(&mut store, 2, CredentialAction::Delete, 150).unwrap();
-        assert_eq!(store.find(keys::ENC_CRED_STORE_STATE).unwrap().unwrap(), [0; 16]);
+        assert_eq!(
+            store.find(keys::ENC_CRED_STORE_STATE).unwrap().unwrap(),
+            [0; 16]
+        );
         run(&mut store, 1, CredentialAction::Delete, 150).unwrap();
         assert!(list(&store).unwrap().is_empty());
         assert_eq!(
@@ -539,6 +644,8 @@ mod tests {
         assert_eq!(parse_hex("00aBff"), Some(vec![0, 0xab, 0xff]));
         assert_eq!(parse_hex("abc"), None);
         assert_eq!(parse_hex("zz"), None);
+        assert_eq!(parse_hex("+1"), None);
+        assert_eq!(parse_hex(" 01 "), None);
         assert_eq!(parse_hex(""), None);
     }
 }

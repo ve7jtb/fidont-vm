@@ -2,8 +2,8 @@
 //! and VirtualHere (:7575) + USB/IP (:3240) + Gadget transport controls.
 
 use crate::attestation::{BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
-use crate::credentials::{CredentialAction, CredentialError, ManagedCredential};
 use crate::metadata::{cred_alg_meta, metadata_for_profile};
+use crate::credentials::{Access, CredentialAction, CredentialError, ManagedCredential};
 use crate::touchly::TouchlyManager;
 use opensk::ctap::response::AuthenticatorGetInfoResponse;
 use std::collections::VecDeque;
@@ -165,7 +165,7 @@ impl Drop for CcidReleaseGuard<'_> {
 type PersistAlgorithmsFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 type ApplyPackedAttestationFn = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 type ManageCredentialFn =
-    Box<dyn Fn(&[u8], CredentialAction) -> Result<bool, CredentialRequestError> + Send + Sync>;
+    Box<dyn Fn(&[u8], CredentialAction, u128) -> Result<bool, CredentialRequestError> + Send + Sync>;
 
 /// Outcome of a dashboard credential action that did not change the store.
 #[derive(Debug)]
@@ -185,7 +185,8 @@ pub struct CommittedAuthenticatorState {
     pub profile: crate::attestation::BatchProfile,
     pub disabled_cred_algs: Vec<i64>,
     pub disabled_ps_algs: Vec<i64>,
-    pub credentials: Vec<ManagedCredential>,
+    pub credential_revision: u128,
+    pub credentials: Option<Arc<[ManagedCredential]>>,
 }
 
 impl Default for CommittedAuthenticatorState {
@@ -197,7 +198,8 @@ impl Default for CommittedAuthenticatorState {
             profile: Default::default(),
             disabled_cred_algs: Vec::new(),
             disabled_ps_algs: Vec::new(),
-            credentials: Vec::new(),
+            credential_revision: 0,
+            credentials: None,
         }
     }
 }
@@ -293,6 +295,7 @@ pub struct ControlState {
     pub hid_connected: AtomicBool,
     pub ccid_connected: AtomicBool,
     pub ccid_host_enabled: AtomicBool,
+    credential_access: Access,
     pub ccid_release_requested: AtomicBool,
     pub ccid_fds_open: AtomicBool,
     pub cold_boot_requested: AtomicBool,
@@ -332,6 +335,7 @@ impl ControlState {
             hid_connected: AtomicBool::new(false),
             ccid_connected: AtomicBool::new(false),
             ccid_host_enabled: AtomicBool::new(false),
+            credential_access: Access::Off,
             ccid_release_requested: AtomicBool::new(false),
             ccid_fds_open: AtomicBool::new(false),
             cold_boot_requested: AtomicBool::new(false),
@@ -385,10 +389,23 @@ impl ControlState {
         let (disabled_cred_algs, disabled_ps_algs) = ctap.env().read_persisted_algorithms();
         let snapshot = ctap.env().snapshot();
         let profile = crate::attestation::read_profile(ctap.env());
-        let credentials = crate::credentials::list(ctap.env()).unwrap_or_else(|err| {
-            self.push_log(format!("[credentials] Listing failed: {err:?}"));
-            Vec::new()
-        });
+        let credential_revision = ctap.env().credential_revision();
+        let credentials = if self.credential_access == Access::Off {
+            None
+        } else {
+            let cached = {
+                let state = self.committed.lock().unwrap();
+                (credential_revision == state.credential_revision)
+                    .then(|| state.credentials.clone()).flatten()
+            };
+            cached.or_else(|| match crate::credentials::list(ctap.env()) {
+                Ok(entries) => Some(Arc::from(entries)),
+                Err(err) => {
+                    self.push_log(format!("[credentials] Cannot decode inventory: {err:?}"));
+                    None
+                }
+            })
+        };
         let mut state = self.committed.lock().unwrap();
         *state = CommittedAuthenticatorState {
             snapshot,
@@ -400,6 +417,7 @@ impl ControlState {
             profile,
             disabled_cred_algs,
             disabled_ps_algs,
+            credential_revision,
             credentials,
         };
     }
@@ -1304,9 +1322,14 @@ impl ControlState {
         }
     }
 
+    pub fn with_credential_access(mut self, access: Access) -> Self {
+        self.credential_access = access;
+        self
+    }
+
     pub fn set_manage_credential_fn<F>(&self, f: F)
     where
-        F: Fn(&[u8], CredentialAction) -> Result<bool, CredentialRequestError>
+        F: Fn(&[u8], CredentialAction, u128) -> Result<bool, CredentialRequestError>
             + Send
             + Sync
             + 'static,
@@ -1316,15 +1339,16 @@ impl ControlState {
 
     /// Committed credential list. A GET never acquires CTAP.
     pub fn credentials_json(&self) -> String {
-        crate::credentials::list_json(&self.committed.lock().unwrap().credentials)
+        let state = self.committed_state();
+        match state.credentials {
+            Some(entries) => crate::credentials::list_json(&entries, state.credential_revision,
+                state.snapshot.max_resident_keys, self.credential_access),
+            None => r#"{"error":"Credential inventory unavailable. Check storage and service logs."}"#.into(),
+        }
     }
 
     pub fn credential_json(&self, credential_id: &[u8]) -> Option<String> {
-        self.committed
-            .lock()
-            .unwrap()
-            .credentials
-            .iter()
+        self.committed_state().credentials?.iter()
             .find(|c| c.credential_id == credential_id)
             .map(ManagedCredential::to_json)
     }
@@ -1335,12 +1359,16 @@ impl ControlState {
         &self,
         credential_id: &[u8],
         action: CredentialAction,
+        revision: u128,
     ) -> Result<bool, CredentialRequestError> {
+        if self.credential_access != Access::Full {
+            return Err(CredentialRequestError::Unavailable);
+        }
         let hook = self.manage_credential_fn.lock().unwrap();
         let Some(apply) = hook.as_ref() else {
             return Err(CredentialRequestError::Unavailable);
         };
-        let result = apply(credential_id, action);
+        let result = apply(credential_id, action, revision);
         drop(hook);
         let id = crate::credentials::hex(credential_id);
         let short = &id[..id.len().min(16)];
@@ -1430,9 +1458,10 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
+            self.credential_access.label(),
             *self.factory_reset.lock().unwrap(),
             opensk::api::crypto::fndsa::BACKEND,
             opensk::api::crypto::fndsa::KEYGEN_VERSION,
@@ -2153,6 +2182,16 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
+        (_, "/api/credentials") if control.credential_access == Access::Off
+            || (method != "GET" && control.credential_access != Access::Full) =>
+            ("403 Forbidden", "application/json", r#"{"error":"Credential access is restricted"}"#.into()),
+        (_, "/api/credentials") if control.committed_state().credentials.is_none() =>
+            ("503 Service Unavailable", "application/json", control.credentials_json()),
+        ("GET", "/api/credentials") if query_param(target, "id").is_none()
+            && query_param(target, "revision")
+                .and_then(|s| u128::from_str_radix(s, 16).ok())
+                == Some(control.committed_state().credential_revision) =>
+            ("204 No Content", "application/json", String::new()),
         ("GET", "/api/credentials") => match query_param(target, "id") {
             None => ("200 OK", "application/json", control.credentials_json()),
             Some(raw) => match crate::credentials::parse_hex(&url_decode(raw))
@@ -2172,8 +2211,11 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             let error = |status, msg: &str| {
                 (status, "application/json", format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg)))
             };
-            match (id, action) {
-                (Some(id), Some(action)) => match control.manage_credential(&id, action) {
+            let revision = query_param(target, "revision")
+                .filter(|s| s.len() == 32)
+                .and_then(|s| u128::from_str_radix(s, 16).ok());
+            match (id, action, revision) {
+                (Some(id), Some(action), Some(revision)) => match control.manage_credential(&id, action, revision) {
                     Ok(changed) => (
                         "200 OK",
                         "application/json",
@@ -2193,7 +2235,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 },
                 _ => error(
                     "400 Bad Request",
-                    "Provide id=<hex credential ID> and action=delete|disable|enable",
+                    "Provide id, current revision and action=delete|disable|enable",
                 ),
             }
         }
@@ -2270,6 +2312,12 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
         body.len()
     );
+    // A large inventory must not stall the single dashboard thread on a blocked write.
+    if path == "/api/credentials"
+        && stream.set_write_timeout(Some(Duration::from_secs(2))).is_err()
+    {
+        return;
+    }
     let _ = stream.write_all(response.as_bytes());
 }
 
@@ -2335,17 +2383,21 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .alg-pill.on { background: #064e3b; color: #6ee7b7; border-color: #059669; }
   .alg-pill.arkg.on { background: #1e3a8a; color: #93c5fd; border-color: #3b82f6; }
   .alg-pill.exp.on { background: #451a03; color: #fcd34d; border-color: #b45309; }
+  #credCard { scroll-margin-top: 16px; }
+  #credCard input, #credCard select { min-width: 0; border: 1px solid #334155; color: #e2e8f0; background: #0b1120; border-radius: 7px; padding: 8px; }
+  #credCard select { flex: 1; font-size: 12px; }
+  .cred-group { font-size: 0.82rem; color: #93c5fd; margin: 8px 0 0; overflow-wrap: anywhere; }
   .cred-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 520px; overflow-y: auto; }
   .cred-row { padding: 8px 10px; background: #0b1120; border: 1px solid #1e293b; border-radius: 9px; font-size: 0.8rem; }
   .cred-row.disabled { opacity: 0.72; border-style: dashed; }
-  .cred-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .cred-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
   .cred-rp { font-weight: 700; color: #f1f5f9; word-break: break-all; }
   .cred-user { margin-top: 2px; color: #94a3b8; font-size: 0.76rem; word-break: break-all; }
   .cred-alg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.7rem; color: #93c5fd; white-space: nowrap; }
   .cred-btns { display: flex; gap: 5px; margin-top: 7px; }
   .cred-btns button { flex: 1; }
   .cred-detail { margin-top: 8px; padding-top: 8px; border-top: 1px solid #1f2937; }
-  .cred-detail .kv { grid-template-columns: 112px 1fr; font-size: 0.74rem; }
+  .cred-detail .kv { overflow-wrap: anywhere; grid-template-columns: 112px minmax(0,1fr); font-size: 0.74rem; }
   .cred-empty { color: #64748b; font-size: 0.8rem; padding: 6px 2px; }
   .preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
   .console-wrap { display: flex; flex-direction: column; height: calc(100vh - 96px); min-height: 540px; }
@@ -2558,16 +2610,26 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="credCard" hidden>
       <h2>Stored Credentials <span id="credCount" class="pill off">-</span></h2>
       <div class="field-row" style="margin-top:0">
-        <input id="credFilter" type="text" placeholder="Filter by RP ID, user or credential ID" style="flex:1" oninput="renderCredentials(true)">
+        <input id="credFilter" type="text" aria-label="Search credentials" placeholder="Search site, user or credential ID" style="flex:1" oninput="renderCredentials(true)">
         <button class="btn-sec btn-sm" onclick="pollCredentials(true)">Refresh</button>
       </div>
+      <div class="field-row">
+        <select id="credAlg" aria-label="Algorithm" onchange="renderCredentials()"><option value="">All algorithms</option></select>
+        <select id="credPolicy" aria-label="Credential protection" onchange="renderCredentials()">
+          <option value="">All protection</option><option value="0">Default</option><option value="1">UV optional</option><option value="2">UV or ID list</option><option value="3">UV required</option>
+        </select>
+        <select id="credState" aria-label="Credential status" onchange="renderCredentials()">
+          <option value="">All states</option><option value="active">Active</option><option value="disabled">Disabled</option>
+        </select>
+      </div>
+      <div id="credNotice" role="status" style="margin-top:8px;font-size:.78rem;color:#fbbf24"></div>
       <div id="credList" class="cred-list"><div class="cred-empty">Loading...</div></div>
       <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8;line-height:1.4">
         Discoverable credentials stored on this authenticator. Non-discoverable credentials live inside their credential ID and are not listed.
-        Disabled credentials stay in the store but are invisible to <code>GetAssertion</code>, <code>CredentialManagement</code> and <code>excludeList</code> checks. A credential reset also removes disabled credentials.
+        Disabling is a FIDOnt testing feature. Disabled credentials stay in the store but are invisible to <code>GetAssertion</code>, <code>CredentialManagement</code> and <code>excludeList</code> checks. A credential reset also removes disabled credentials.
       </div>
     </div>
 
@@ -2647,7 +2709,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <div class="k">AAGUID</div><div class="v" id="stAaguid">-</div>
         <div class="k">FN-DSA binary64</div><div class="v" id="stFnDsa">-</div>
         <div class="k">Firmware</div><div class="v" id="stFw">-</div>
-        <div class="k">Resident Keys</div><div class="v" id="stRk">-</div>
+        <div class="k">Resident Keys</div><div class="v"><span id="stRk">-</span> <a id="credLink" hidden href='#credCard' style="color:#93c5fd">Manage credentials</a></div>
         <div class="k">Client PIN</div><div class="v" id="stPin">-</div>
         <div class="k">Batch / MTC Cert</div><div class="v" id="stBatch">-</div>
         <div class="k">Enterprise Cert</div><div class="v" id="stEnt">-</div>
@@ -2702,6 +2764,14 @@ async function pollStatus() {
   try {
     const r = await fetch('/api/status');
     const s = await r.json();
+    const access = s.credential_management || 'off';
+    if (access !== credAccess) {
+      credAccess = access;
+      credEpoch++;
+      clearCredentials();
+      document.getElementById('credLink').hidden = document.getElementById('credCard').hidden = access === 'off';
+      if (access !== 'off') pollCredentials(true);
+    }
     const isPortFwd = (location.port === '18080' || s.ip_addr === '10.0.2.15');
     const clientHost = isPortFwd
       ? (location.hostname || '127.0.0.1')
@@ -3158,20 +3228,42 @@ async function applyPackedAttestation() {
 }
 
 let credData = null;
-let lastCredSig = '';
+let credAccess = 'off', credEpoch = 0;
 const credOpen = new Set();
 
-async function pollCredentials(force) {
+function clearCredentials() {
+  credData = null;
+  credOpen.clear();
+  document.getElementById('credCount').textContent = '—';
+  document.getElementById('credList').replaceChildren();
+  document.getElementById('credNotice').textContent = '';
+  document.getElementById('credAlg').replaceChildren(new Option('All algorithms', ''));
+}
+
+async function pollCredentials(force = false) {
+  if (credAccess === 'off' || (document.hidden && !force)) return;
+  const epoch = ++credEpoch;
   try {
-    const r = await fetch('/api/credentials', {cache: 'no-store'});
-    if (!r.ok) return;
+    const suffix = !force && credData ? '?revision=' + credData.revision : '';
+    const r = await fetch('/api/credentials' + suffix, {cache: 'no-store'});
+    if (r.status === 204) return;
     const data = await r.json();
-    const sig = JSON.stringify(data);
-    if (!force && sig === lastCredSig) return;
-    lastCredSig = sig;
+    if (epoch !== credEpoch) return;
+    if (!r.ok || !Array.isArray(data.credentials)) throw new Error(data.error || 'Credential inventory unavailable');
     credData = data;
-    renderCredentials(true);
-  } catch (_) {}
+    const select = document.getElementById('credAlg');
+    const previous = select.value;
+    select.replaceChildren(new Option('All algorithms', ''));
+    const algorithms = new Map(data.credentials.map(c => [String(c.alg), c.alg_name]));
+    for (const [id, name] of algorithms) select.add(new Option(name, id));
+    if (algorithms.has(previous)) select.value = previous;
+    document.getElementById('credNotice').textContent = data.access === 'read-only' ? 'Read-only access' : '';
+    renderCredentials();
+  } catch (err) {
+    if (epoch !== credEpoch) return;
+    clearCredentials();
+    document.getElementById('credNotice').textContent = err.message;
+  }
 }
 
 function credLabel(c) {
@@ -3199,14 +3291,19 @@ function renderCredentials() {
   if (!credData) return;
   const list = credData.credentials || [];
   const pill = document.getElementById('credCount');
-  pill.textContent = credData.disabled
-    ? `${credData.enabled} enabled · ${credData.disabled} disabled`
-    : `${credData.enabled}`;
+  const revision = credData.revision;
+  pill.textContent = [credData.enabled + ' active', credData.disabled + ' disabled',
+    Math.max(0, credData.capacity - credData.enabled) + ' available'].join(' · ');
   pill.className = 'pill ' + (credData.total > 0 ? 'on' : 'off');
-
   const q = document.getElementById('credFilter').value.trim().toLowerCase();
-  const shown = !q ? list : list.filter(c => [c.rp_id, c.user_name, c.user_display_name, c.id, c.id_b64url]
-    .some(v => v && String(v).toLowerCase().includes(q)));
+  const alg = document.getElementById('credAlg').value;
+  const policy = document.getElementById('credPolicy').value;
+  const state = document.getElementById('credState').value;
+  const shown = list.filter(c => (!alg || String(c.alg) === alg)
+    && (!policy || String(c.cred_protect ?? 0) === policy)
+    && (!state || c.enabled === (state === 'active'))
+    && (!q || [c.rp_id, c.user_name, c.user_display_name, c.id, c.id_b64url, c.user_handle]
+      .some(v => v && String(v).toLowerCase().includes(q))));
 
   const box = document.getElementById('credList');
   box.innerHTML = '';
@@ -3217,7 +3314,15 @@ function renderCredentials() {
     box.appendChild(empty);
     return;
   }
+  let group;
   for (const c of shown) {
+    if (group !== c.rp_id) {
+      group = c.rp_id;
+      const title = document.createElement('h3');
+      title.className = 'cred-group';
+      title.textContent = group;
+      box.appendChild(title);
+    }
     const row = document.createElement('div');
     row.className = 'cred-row' + (c.enabled ? '' : ' disabled');
 
@@ -3225,7 +3330,7 @@ function renderCredentials() {
     head.className = 'cred-head';
     const rp = document.createElement('span');
     rp.className = 'cred-rp';
-    rp.textContent = c.rp_id;
+    rp.textContent = c.user_display_name || c.user_name || 'Unnamed account';
     const tags = document.createElement('span');
     tags.style.whiteSpace = 'nowrap';
     const alg = document.createElement('span');
@@ -3242,7 +3347,7 @@ function renderCredentials() {
 
     const user = document.createElement('div');
     user.className = 'cred-user';
-    const names = [c.user_display_name, c.user_name].filter(Boolean);
+    const names = [c.user_name !== rp.textContent && c.user_name, c.id.slice(0,16) + "…"].filter(Boolean);
     user.textContent = names.length ? [...new Set(names)].join(' · ') : '(no user name)';
     row.appendChild(user);
 
@@ -3258,14 +3363,13 @@ function renderCredentials() {
     const bToggle = document.createElement('button');
     bToggle.className = 'btn-sec btn-sm';
     bToggle.textContent = c.enabled ? 'Disable' : 'Enable';
-    bToggle.onclick = () => credAction(c, c.enabled ? 'disable' : 'enable', bToggle);
+    bToggle.onclick = () => credAction(c, c.enabled ? 'disable' : 'enable', bToggle, revision);
     const bDel = document.createElement('button');
     bDel.className = 'btn-danger btn-sm';
     bDel.textContent = 'Delete';
-    bDel.onclick = () => credAction(c, 'delete', bDel);
+    bDel.onclick = () => credAction(c, 'delete', bDel, revision);
     btns.appendChild(bDetail);
-    btns.appendChild(bToggle);
-    btns.appendChild(bDel);
+    if (credData.access === 'full') btns.append(bToggle, bDel);
     row.appendChild(btns);
 
     if (credOpen.has(c.id)) {
@@ -3295,7 +3399,10 @@ function renderCredentials() {
         const b = document.createElement('button');
         b.className = 'btn-sec btn-sm';
         b.textContent = label;
-        b.onclick = () => navigator.clipboard.writeText(value);
+        b.onclick = async () => {
+          try { await navigator.clipboard.writeText(value); b.textContent = 'Copied'; }
+          catch (_) { window.prompt('Copy credential ID', value); }
+        };
         copyRow.appendChild(b);
       }
       det.appendChild(copyRow);
@@ -3305,14 +3412,14 @@ function renderCredentials() {
   }
 }
 
-async function credAction(c, action, btn) {
+async function credAction(c, action, btn, revision) {
   if (action === 'delete' && !confirm(`Permanently delete the credential for ${credLabel(c)}?\n\nThe relying party will no longer be able to sign in with it. This cannot be undone.`)) return;
   if (action === 'disable' && !confirm(`Disable the credential for ${credLabel(c)}?\n\nIt will be hidden from all hosts until you enable it again.`)) return;
   btn.disabled = true;
   const old = btn.textContent;
   btn.textContent = '...';
   try {
-    const r = await fetch(`/api/credentials?id=${encodeURIComponent(c.id)}&action=${action}`, {method: 'POST'});
+    const r = await fetch(`/api/credentials?id=${encodeURIComponent(c.id)}&action=${action}&revision=${revision}`, {method: 'POST'});
     let j = {};
     try { j = await r.json(); } catch (_) {}
     if (!r.ok) alert(j.error || `Request failed (HTTP ${r.status})`);

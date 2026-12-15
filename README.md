@@ -380,3 +380,59 @@ Core CTAP 2.3 authenticator crates (`opensk`, `sk-cbor`, `ml-dsa`, `fn-dsa`) are
 - **FIDOn't / OpenSK Runner & Build Tooling**: Licensed under the [Apache License 2.0](./LICENSE).
 - **Debian GNU/Linux (`minbase` packages & Linux kernel)**: Respective Debian DFSG open-source licenses.
 - **VirtualHere USB Server (`vhusbdarm64` / `vhusbdx86_64`)**: Included in pre-built VM images for single-device evaluation convenience courtesy of VirtualHere Pty. Ltd. (see [virtualhere.com](https://www.virtualhere.com/) for commercial/multi-device licensing; use **Direct USB/IP (`:3240`)** for a 100% open-source transport).
+
+## Regression and device qualification
+
+From the repository root, run the offline suites after fetching the locked dependencies.
+The dashboard check uses a temporary browser profile. Set `CHROME` to a Chrome or
+Chromium executable if it is outside the standard search paths.
+
+```bash
+(cd pi-runner && cargo test --locked --offline --all-targets)
+python3 vm-builder/test_release.py
+python3 vm-builder/test_recovery.py
+python3 vm-builder/test_dashboard.py
+bash vm-builder/test_usb.sh
+(cd ../OpenSK/libraries/opensk && cargo test --locked --offline --features std)
+```
+
+For a completed, trusted Touchly2 build, run
+`bash vm-builder/test_images.sh "$HOME/fidont-builds/runs/RUN_ID"` on ARM64 Linux.
+The check needs sudo for read-only loop mounts, free space for one decompressed disk,
+and a free local port 19089. It checks the binaries and seed files in both images,
+then starts the native runner twice on each copied seed, including a second copy of
+the same ARM64 seed. Full guest OS boot tests remain separate.
+
+### Live hardware
+
+On macOS with Python `fido2` installed and the hardware attached, the following
+checks use HID ping and GetInfo only. Each requires one matching device.
+
+```bash
+python3 vm-builder/test_hardware.py nordic
+python3 vm-builder/test_hardware.py touchly2
+```
+
+For a dedicated Touchly2 test window, use a trusted completed build and the
+matching checkout. Confirm that no user is using the authenticator. This temporarily
+disconnects USB and stops the regular service. The test runner uses a fresh store,
+interactive presence, composite USB and a loopback-only dashboard. Leave both
+ports 19086 free. On the Mac, substitute the actual run directory and SSH identity.
+
+```bash
+ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:19086:127.0.0.1:19086 touchly2.local \\
+  'bash -s -- "$HOME/fidont-builds/runs/RUN_ID"' < vm-builder/qualify-touchly2.sh
+```
+
+Wait for the ready message. In a second terminal use the printed source digest.
+
+```bash
+python3 vm-builder/test_hardware.py touchly2 --isolated-source SOURCE_SHA256
+```
+
+This mode creates disposable credentials, approves test prompts through the
+temporary API and exercises HID, CCID and dashboard operations. Use it only with
+the qualification service. Create the printed `done` file on Touchly2 to finish
+early or wait for the 175-second timeout. Verify the original service is active
+and all three checksums match. If the machine loses power during the test, check
+the original service and hashes manually before resuming use.

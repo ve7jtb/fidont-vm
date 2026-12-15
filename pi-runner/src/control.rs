@@ -1793,7 +1793,6 @@ pub fn spawn_http_server(
     control: Arc<ControlState>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&bind_addr)?;
-    listener.set_nonblocking(true)?;
     let sampler = Arc::downgrade(&control);
     thread::Builder::new().name("daemon-status".into()).spawn(move || {
         while let Some(state) = sampler.upgrade() {
@@ -1810,6 +1809,16 @@ pub fn spawn_http_server(
     })?;
     control.push_log(format!("[http] Dashboard & CTAP console listening on http://{bind_addr}/"));
 
+    serve_dashboard(listener, control)
+}
+
+/// Serve a pre-bound socket without spawning system status probes. Callers
+/// using port zero can keep the socket bound while discovering its address.
+pub fn serve_dashboard(
+    listener: TcpListener,
+    control: Arc<ControlState>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    listener.set_nonblocking(true)?;
     Ok(thread::spawn(move || {
         while !control.shutdown.load(Ordering::Relaxed) {
             match listener.accept() {

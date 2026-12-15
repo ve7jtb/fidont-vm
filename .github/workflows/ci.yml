@@ -48,6 +48,9 @@ jobs:
           python3 vm-builder/test_release.py
           python3 vm-builder/test_recovery.py
           bash vm-builder/test_usb.sh
+          bash -n vm-builder/test_images.sh
+          bash -n vm-builder/qualify-touchly2.sh
+          python3 vm-builder/test_dashboard.py
       - name: Install pinned Rust toolchain
         run: rustup show
         working-directory: pi-runner
@@ -63,3 +66,15 @@ jobs:
           cargo vendor --locked vendor > .cargo/config.toml
           cargo check --locked --offline --bins --tests
         working-directory: pi-runner
+
+      - name: Build the actual distribution from an empty Cargo cache
+        run: |
+          python3 -m venv "$RUNNER_TEMP/packager"
+          source "$RUNNER_TEMP/packager/bin/activate"
+          python3 -m pip install cryptography
+          # The security-audit job independently checks the lock file.
+          SKIP_AUDIT=1 bash pi-runner/package-bundle.sh "$RUNNER_TEMP/fidont-pi-bundle.tar.gz"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/fidont-pi-bundle.tar.gz"
+          cd "$RUNNER_TEMP/fidont-pi-bundle/pi-runner"
+          export CARGO_HOME="$RUNNER_TEMP/empty-cargo"
+          cargo check --locked --offline --bins --tests

@@ -703,27 +703,93 @@ fn release_store_rejects_device_state_and_discards_deleted_bytes() {
     fs::create_dir(&dir).unwrap();
     let path = dir.join("store.bin");
     let clean = dir.join("clean.bin");
-    let mut env = PiEnv::new(Some(path.clone()), SharedHid::new(MemoryHidTransport::default()),
-        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()))).unwrap();
-    let pair = generate_packed_attestation(PackedAttestationConfig {
-        batch_key: BatchKeyAlg::P256, cert_sig: CertSigAlg::P256,
-    }, &[0; 16]).unwrap();
+    let mut env = PiEnv::new(
+        Some(path.clone()),
+        SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new())),
+    )
+    .unwrap();
+    let pair = generate_packed_attestation(
+        PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P256,
+            cert_sig: CertSigAlg::P256,
+        },
+        &[0; 16],
+    )
+    .unwrap();
     env.install_packed(&pair).unwrap();
     let tool = env!("CARGO_BIN_EXE_fidont-provision-store");
-    let valid = |file: &PathBuf| Command::new(tool).arg("--validate-release-store")
-        .arg(file).output().unwrap().status.success();
-    let export = || Command::new(tool).arg("--export-release-store")
-        .arg(&path).arg(&clean).output().unwrap().status.success();
+    let valid = |file: &PathBuf| {
+        Command::new(tool)
+            .arg("--validate-release-store")
+            .arg(file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let export = || {
+        Command::new(tool)
+            .arg("--export-release-store")
+            .arg(&path)
+            .arg(&clean)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
     assert!(valid(&path));
-    for (key, size) in [(keys::LARGE_BLOB_SHARDS.start, 32), (keys::ENC_IDENTIFIER, 16),
-                        (keys::PERSISTENT_PIN_UV_AUTH_TOKEN, 32), (999, 32)] {
+    for key in [
+        keys::ATTESTATION_ID,
+        keys::ATTESTATION_PRIVATE_KEY,
+        keys::ATTESTATION_CERTIFICATE,
+    ] {
+        let bytes = env.find(key).unwrap().unwrap();
+        env.remove(key).unwrap();
+        assert!(
+            !valid(&path) && !export() && !clean.exists(),
+            "missing {key}"
+        );
+        env.insert(key, &bytes).unwrap();
+    }
+    for key in [
+        keys::DISABLED_CREDENTIAL_ALGORITHMS,
+        keys::DISABLED_PREVIEW_SIGN_ALGORITHMS,
+    ] {
+        env.insert(key, &(-7i64).to_le_bytes()).unwrap();
+        assert!(!valid(&path) && !export() && !clean.exists());
+        env.remove(key).unwrap();
+    }
+    for (key, size) in [
+        (keys::LARGE_BLOB_SHARDS.start, 32),
+        (keys::LARGE_BLOB_SHARDS.end - 1, 32),
+        (keys::ENC_IDENTIFIER, 16),
+        (keys::PERSISTENT_PIN_UV_AUTH_TOKEN, 32),
+        (keys::ENC_CRED_STORE_STATE, 16),
+        (keys::ALWAYS_UV, 0),
+        (keys::FORCE_PIN_CHANGE, 0),
+        (keys::GLOBAL_SIGNATURE_COUNTER, 4),
+        (keys::KEY_STORE, 32),
+        (keys::RESET_COMPLETION, 0),
+        (keys::MIN_PIN_LENGTH, 1),
+        (keys::MIN_PIN_LENGTH_RP_IDS, 8),
+        (keys::PIN_RETRIES, 1),
+        (keys::PIN_PROPERTIES, 17),
+        (599, 8), // Pi credential order
+        (999, 32),
+    ] {
         env.insert(key, &vec![0xab; size]).unwrap();
         assert!(!valid(&path) && !export() && !clean.exists());
         env.remove(key).unwrap();
     }
     assert!(export() && valid(&clean));
     assert!(!export());
-    assert!(!fs::read(clean).unwrap().windows(16).any(|w| w == [0xab; 16]));
+    assert!(
+        !fs::read(clean)
+            .unwrap()
+            .windows(16)
+            .any(|w| w == [0xab; 16])
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -783,5 +849,52 @@ fn credential_and_state_share_one_commit() {
         assert_eq!(env.find(1700).unwrap(), value);
         assert_eq!(env.find(STATE).unwrap().unwrap(), next);
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn publication_survives_interrupted_writer() {
+    use fidont_pi::publish_private;
+    use std::io::Write;
+    // Run the writer in a subprocess so exit skips destructor cleanup.
+    if let Some(dir) = std::env::var_os("FIDONT_PUBLICATION_TEST_DIR") {
+        let path = PathBuf::from(dir).join("store.bin");
+        let _ = publish_private(&path, false, |out| {
+            out.write_all(b"incomplete").unwrap();
+            out.sync_all().unwrap();
+            std::process::exit(71)
+        });
+        panic!("writer never reached the fault point");
+    }
+    let dir = std::env::temp_dir().join(format!("fidont-publish-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let write = |bytes: &[u8], exclusive| {
+        publish_private(&path, exclusive, |out| {
+            out.write_all(bytes).map_err(|e| e.to_string())
+        })
+    };
+    write(b"original", true).unwrap();
+    assert!(write(b"overwrite", true).is_err());
+    for size in [0, 1, 4095, 4096, 65536] {
+        let result = publish_private(&path, false, |out| {
+            out.write_all(&vec![1; size]).unwrap();
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC).to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "publication_survives_interrupted_writer"])
+        .env("FIDONT_PUBLICATION_TEST_DIR", &dir)
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(71));
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    write(b"recovered", false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"recovered");
+    assert!(publish_private(&path.join("missing"), false, |_| Ok(())).is_err());
+    assert!(publish_private(&dir, false, |_| Ok(())).is_err());
     fs::remove_dir_all(dir).unwrap();
 }

@@ -77,6 +77,65 @@ sync() { :; }
             subprocess.run(["bash", "-c", script.replace("/proc/sys/kernel/random/boot_id", "/dev/null"), "test", tmp], check=True)
             self.assertEqual(cfg.read_text().count("dtoverlay="), 1)
 
+    def test_every_replacement_recovers_twice(self):
+        from unittest.mock import patch
+        state.apply(self.root, self.backup, True)
+        unit = self.root / state.VH
+        unit.write_text("[Unit]\nAfter=network.target fidont-usb-gadget.service\n[Service]\nExecStart=/custom\n")
+        backup = self.root / "interrupt"
+        plan = state.snapshot(self.root, backup, "old", "new")
+        self.stage(plan, backup, b"new")
+        state.stage_units(backup, plan)
+        candidate = backup / "candidate.bin"
+        candidate.write_bytes(b"migrated")
+        plan["migration"] = state.digest(candidate)
+        (backup / "plan.json").write_text(json.dumps(plan))
+        original = {name: (self.root / name).read_bytes() for name in state.FILES}
+        replace = state.replace
+        for rollback in (False, True):
+            for target in (state.STORE, state.VH, *plan["executables"]):
+                with self.subTest(rollback=rollback, target=target):
+                    if rollback:
+                        state.apply(self.root, backup, False)
+
+                    def interrupt(src, dst, mode, expected):
+                        replace(src, dst, mode, expected)
+                        if dst == self.root / target:
+                            raise InterruptedError(target)
+
+                    with patch.object(state, "replace", interrupt), self.assertRaises(InterruptedError):
+                        state.apply(self.root, backup, rollback)
+                    for _ in range(2):
+                        state.apply(self.root, backup, True)
+                        for name, data in original.items():
+                            self.assertEqual((self.root / name).read_bytes(), data)
+
+    def test_previous_journal_leaves_untracked_units_alone(self):
+        journal = self.backup / "plan.json"
+        plan = json.loads(journal.read_text())
+        plan["format"] = 3
+        for unit in state.UNITS:
+            del plan["files"][unit]
+            (self.root / unit).write_bytes(b"custom unit")
+        journal.write_text(json.dumps(plan))
+        state.apply(self.root, self.backup, True)
+        for unit in state.UNITS:
+            self.assertEqual((self.root / unit).read_bytes(), b"custom unit")
+        self.assertEqual(self.store.read_bytes(), state.STORE.encode())
+        self.assertEqual(self.binary.read_bytes(), b"usr/local/bin/fidont-pi")
+
+    def test_preflight_checks_every_staged_file_before_installing(self):
+        state.apply(self.root, self.backup, True)
+        for path in [self.backup / "candidate.bin", *(self.backup / "executables" / n for n in state.BIN)]:
+            with self.subTest(path=path):
+                data = path.read_bytes()
+                path.write_bytes(b"truncated")
+                with self.assertRaisesRegex(ValueError, "damaged staged"):
+                    state.apply(self.root, self.backup, False)
+                for name in state.FILES:
+                    self.assertEqual((self.root / name).read_bytes(), name.encode())
+                path.write_bytes(data)
+
     def test_interrupted_upgrade(self):
         for _ in range(2):
             state.apply(self.root, self.backup, True)

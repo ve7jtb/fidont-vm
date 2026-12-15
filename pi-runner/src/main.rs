@@ -1321,9 +1321,16 @@ mod credential_management_tests {
     use std::fs;
 
     fn open(path: &std::path::Path) -> (Arc<Mutex<Ctap<PiEnv>>>, Arc<ControlState>) {
+        open_access(path, fidont_pi::credentials::Access::Full)
+    }
+
+    fn open_access(
+        path: &std::path::Path,
+        access: fidont_pi::credentials::Access,
+    ) -> (Arc<Mutex<Ctap<PiEnv>>>, Arc<ControlState>) {
         let control = Arc::new(
             ControlState::new(UpMode::Auto, 0, false, PathBuf::new())
-                .with_credential_access(fidont_pi::credentials::Access::Full),
+                .with_credential_access(access),
         );
         let hid = SharedHid::new(MemoryHidTransport::default());
         let env = PiEnv::new(Some(path.to_owned()), hid, control.clone()).unwrap();
@@ -1356,6 +1363,94 @@ mod credential_management_tests {
         let mut out = Vec::new();
         opensk::ctap::cbor_write(source.into(), &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn credential_http_access_concurrency_and_recovery() {
+        use fidont_pi::credentials::Access;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let dir = std::env::temp_dir().join(format!("fidont-http-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.bin");
+        let id = "01".repeat(32);
+        let detail = format!("?id={id}");
+        let (shared, control) = open(&path);
+        {
+            let mut ctap = shared.lock().unwrap();
+            ctap.env().insert(1700, &stored(1, "a.example")).unwrap();
+            control.publish_authenticator(&mut ctap, None);
+        }
+        drop((shared, control));
+        for access in [Access::Off, Access::ReadOnly, Access::Full] {
+            let (shared, control) = open_access(&path, access);
+            // Keep the test isolated from the daemon sampler and its child processes.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = fidont_pi::control::serve_dashboard(listener, control.clone()).unwrap();
+            let request = |method: &str, suffix: &str, status: u16| {
+                let mut socket = TcpStream::connect(addr).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                write!(socket, "{method} /api/credentials{suffix} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).unwrap();
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                assert!(
+                    headers.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{response}"
+                );
+                assert!(headers.contains("Cache-Control: no-store"));
+                body.to_owned()
+            };
+            let revision = || format!("{:032x}", control.committed_state().credential_revision);
+            let action = |name: &str| format!("{detail}&action={name}&revision={}", revision());
+            let first = action("disable");
+            if access == Access::Off {
+                for suffix in ["", &detail] {
+                    assert!(!request("GET", suffix, 403).contains(&id));
+                }
+            } else {
+                assert!(request("GET", "", 200).contains(&id));
+                assert!(request("GET", &detail, 200).contains("a.example"));
+                assert!(request("GET", &format!("?revision={}", revision()), 204).is_empty());
+                request("GET", "?id=ab", 404);
+            }
+            if access != Access::Full {
+                request("POST", &first, 403);
+            } else {
+                for bad in [
+                    "?id=xx",
+                    "?id=01&action=delete",
+                    "?id=01&action=delete&revision=bad",
+                ] {
+                    request("POST", bad, 400);
+                }
+                request("POST", &action("unknown"), 400);
+                request("POST", &first.replace(&id, &"ff".repeat(32)), 404);
+                let held = shared.lock().unwrap();
+                request("POST", &first, 503);
+                drop(held);
+                let saved = dir.join("saved");
+                fs::rename(&path, &saved).unwrap();
+                request("POST", &first, 500);
+                fs::rename(saved, &path).unwrap();
+                assert_eq!(first, action("disable"));
+                assert!(request("POST", &first, 200).contains("\"changed\":true"));
+                request("POST", &first.replace("disable", "delete"), 409);
+                assert!(request("POST", &action("disable"), 200).contains("\"changed\":false"));
+                assert!(request("GET", &detail, 200).contains("\"enabled\":false"));
+                request("POST", &action("enable"), 200);
+                request("POST", &action("delete"), 200);
+                request("GET", &detail, 404);
+            }
+            control.shutdown.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+        }
+        let (_shared, control) = open(&path);
+        assert!(control.credentials_json().contains("\"total\":0"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn resident_keys(control: &ControlState) -> usize {
@@ -1735,4 +1830,35 @@ mod credential_management_tests {
         assert!(control.credential_json(&a).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn interrupted_initialization_reuses_identity_and_preserves_failed_marker() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("fidont-resume-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let marker = path.with_extension("initialize");
+    let seeds = dir.join("scp_keys.bin");
+    let image = vec![0xff; 64 * 4096];
+    fs::write(&path, &image).unwrap();
+    fs::write(&marker, "fresh").unwrap();
+    fs::write(&seeds, b"truncated").unwrap();
+    assert!(initialize_state(&path, &seeds).is_err());
+    assert_eq!(fs::read(&seeds).unwrap(), b"truncated");
+    assert!(marker.exists());
+    fs::remove_file(&seeds).unwrap();
+    initialize_state(&path, &seeds).unwrap();
+    let identity = fs::read(&seeds).unwrap();
+    for mode in ["fresh", "seeded"] {
+        fs::write(&marker, mode).unwrap();
+        initialize_state(&path, &seeds).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(fs::read(&seeds).unwrap(), identity);
+        assert_eq!(fs::read(&path).unwrap(), image);
+    }
+    fs::write(&marker, "invalid").unwrap();
+    assert!(initialize_state(&path, &seeds).is_err());
+    assert!(marker.exists());
+    fs::remove_dir_all(dir).unwrap();
 }

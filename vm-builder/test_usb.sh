@@ -246,3 +246,43 @@ start_mode() {
   [[ "$1" == gadget && "$2" == composite && "$(get_active_profile)" == hid ]]
 }
 source "$tmp/cli" gadget
+
+# Drive the deployment shell through failed health verification. Mock every
+# privileged operation and record its order without touching the host.
+for fail in health recovery; do
+  if (
+    source "$(dirname "$0")/../pi-runner/scripts/deploy.sh"
+    EXPECTED_VERSION=new
+    EXPECTED_FIDONT_COMMIT=next
+    EXPECTED_OPENSK_COMMIT=next
+    EXPECTED_RUST_TOOLCHAIN=test
+    GADGET_SH="$script"
+    resolve_http_base() { echo "http://fixture.invalid"; }
+    curl() { echo '{"version":"old","build":{"fidont_commit":"old","opensk_commit":"old"}}'; }
+    systemctl() { [[ "$1" == is-active ]]; }
+    verify_service_health() { echo "verify $1"; [[ "$1" == old ]]; }
+    sudo() {
+      case "$1" in
+        cat) echo gadget ;;
+        test) return 1 ;;
+        chmod|install) return 0 ;;
+        systemctl) echo "$2" ;;
+        python3)
+          echo "$4"
+          [[ "$4" != recover || "$fail" != recovery ]] ;;
+        *) exit 99 ;;
+      esac
+    }
+    deploy_candidate /usr/bin/true /usr/bin/true
+  ) >"$tmp/$fail" 2>&1; then
+    echo "Unexpected success after failed health check" >&2
+    exit 1
+  fi
+  grep -qx 'verify new' "$tmp/$fail"
+  grep -qx 'recover' "$tmp/$fail"
+done
+grep -q 'ROLLBACK VERIFIED' "$tmp/health"
+grep -q 'Recovery stopped' "$tmp/recovery"
+[[ "$(grep -cx restart "$tmp/health")" == 2 ]]
+[[ "$(grep -cx restart "$tmp/recovery")" == 1 ]]
+echo "Failed candidate health and rollback refusal checks passed"

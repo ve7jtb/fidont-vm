@@ -1272,3 +1272,266 @@ fn power_cycle_discards_unfinished_provisioning() {
         "should reject continuation from preceding card session"
     );
 }
+
+#[test]
+fn ctap_registration_rotation_and_restart() {
+    use opensk::api::persist::{Persist, keys::ENC_CRED_STORE_STATE as STATE};
+    let dir = std::env::temp_dir().join(format!("fidont-wire-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let open = || TestRig::with_store(UpMode::Auto, Some(path.clone()));
+    let rig = open();
+    let mut ctap = rig.ctap.lock().unwrap();
+    ctap.get_info().unwrap();
+    let initial = ctap.env().find(STATE).unwrap().unwrap();
+    let rp = "rotation.example";
+    assert_eq!(ctap.process_apdu_cbor(&build_make_cred(rp, -7))[0], 0);
+    assert_eq!(ctap.env().find(STATE).unwrap().unwrap(), initial);
+    let mut last = initial;
+    let mut previous = None;
+    for _ in 0..2 {
+        let response = ctap.process_apdu_cbor(&build_rk_make_cred(rp, -7));
+        assert_eq!(response[0], 0);
+        let id = extract_cred_id(&response[1..]);
+        assert_ne!(previous.as_ref(), Some(&id));
+        previous = Some(id);
+        let next = ctap.env().find(STATE).unwrap().unwrap();
+        assert_ne!(next, last);
+        last = next;
+        assert_eq!(ctap.env().iter_credentials().unwrap().count(), 1);
+    }
+    let revision = ctap.env().credential_revision();
+    let failed = ctap.process_apdu_cbor(&build_rk_make_cred(rp, -9999));
+    assert_eq!(
+        failed[0],
+        Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM as u8
+    );
+    assert_eq!(ctap.env().credential_revision(), revision);
+    drop(ctap);
+    drop(rig);
+    let rig = open();
+    let mut ctap = rig.ctap.lock().unwrap();
+    assert_eq!(ctap.env().find(STATE).unwrap().unwrap(), last);
+    let entries = fidont_pi::credentials::list(ctap.env()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].credential_id, previous.unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Send actual CTAPHID initialization and continuation frames into the shared engine.
+fn hid_cbor(ctap: &mut Ctap<PiEnv>, command: &[u8]) -> Vec<u8> {
+    let mut frame = [0u8; 64];
+    frame[..4].fill(0xff);
+    frame[4] = 0x86;
+    frame[6] = 8;
+    let init = ctap
+        .process_hid_packet(&frame, Transport::MainHid)
+        .next()
+        .unwrap();
+    frame[..4].copy_from_slice(&init[15..19]);
+    frame[4] = 0x90;
+    frame[5..7].copy_from_slice(&(command.len() as u16).to_be_bytes());
+    let n = command.len().min(57);
+    frame[7..7 + n].copy_from_slice(&command[..n]);
+    let mut reply = ctap
+        .process_hid_packet(&frame, Transport::MainHid)
+        .collect::<Vec<_>>();
+    for (seq, chunk) in command[n..].chunks(59).enumerate() {
+        assert!(reply.is_empty());
+        frame[4] = seq as u8;
+        frame[5..].fill(0);
+        frame[5..5 + chunk.len()].copy_from_slice(chunk);
+        reply.extend(ctap.process_hid_packet(&frame, Transport::MainHid));
+    }
+    assert_eq!(reply[0][4], 0x90);
+    let len = u16::from_be_bytes([reply[0][5], reply[0][6]]) as usize;
+    let mut data = reply[0][7..].to_vec();
+    for (seq, next) in reply.iter().skip(1).enumerate() {
+        assert_eq!(next[4], seq as u8);
+        data.extend_from_slice(&next[5..]);
+    }
+    assert!(data.len() >= len);
+    data.truncate(len);
+    data
+}
+
+#[test]
+fn concurrent_hid_registration_and_ccid_get_info() {
+    let mut rig = TestRig::new(UpMode::Interactive);
+    rig.power_on();
+    rig.select_aid(aid::FIDO2);
+    let rp = "parallel.example";
+    let shared = rig.ctap.clone();
+    let worker = std::thread::spawn(move || {
+        hid_cbor(&mut shared.lock().unwrap(), &build_rk_make_cred(rp, -7))
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !rig.control.waiting_for_up.load(Ordering::Relaxed) {
+        assert!(!worker.is_finished() && std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let info = build_extended_capdu(
+        0x80,
+        ins::NFCCTAP_MSG,
+        ctap_iso7816::P1_GETRESPONSE_SUPPORTED,
+        0,
+        &[4],
+        true,
+    );
+    assert_eq!(
+        rig.xfr_apdu(&info),
+        (
+            vec![ctap_iso7816::KEEPALIVE_STATUS_PROCESSING],
+            sw::FIDO_KEEPALIVE_UP_NEEDED
+        )
+    );
+    assert!(rig.control.waiting_for_up.load(Ordering::Relaxed));
+    rig.control.approve_up("test");
+    while !worker.is_finished() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker.join().unwrap()[0], 0);
+    let data = poll_until_complete(&mut rig, ctap_iso7816::P1_POLL);
+    assert_eq!(data[0], 0);
+    assert!(opensk::ctap::cbor_read(&data[1..]).is_ok());
+    assert_eq!(rig.ctap.lock().unwrap().env().snapshot().resident_keys, 1);
+}
+
+#[test]
+fn repeated_cross_transport_replacement_and_cancellation() {
+    let mut rig = TestRig::new(UpMode::Interactive);
+    let rp = "shared.example";
+    let mut current = None;
+    for i in 0..12 {
+        rig.power_on();
+        assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+        if i % 3 == 0 {
+            let shared = rig.ctap.clone();
+            let worker = std::thread::spawn(move || {
+                hid_cbor(&mut shared.lock().unwrap(), &build_rk_make_cred(rp, -7))
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !rig.control.waiting_for_up.load(Ordering::Relaxed) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rig.control.approve_up("HID test");
+            let reply = worker.join().unwrap();
+            assert_eq!(reply[0], 0);
+            current = Some(extract_cred_id(&reply[1..]));
+        } else {
+            let response = rig.xfr_apdu(&resident_request(rp));
+            wait_for_ccid_touch(&mut rig, response);
+            if i % 3 == 1 {
+                assert_eq!(
+                    poll_until_complete(&mut rig, ctap_iso7816::P1_CANCEL),
+                    [Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL as u8]
+                );
+            } else {
+                rig.control.approve_up("CCID test");
+                let reply = poll_until_complete(&mut rig, ctap_iso7816::P1_POLL);
+                assert_eq!(reply[0], 0);
+                current = Some(extract_cred_id(&reply[1..]));
+            }
+        }
+        rig.power_off();
+        let mut ctap = rig.ctap.lock().unwrap();
+        assert_eq!(hid_cbor(&mut ctap, &[4])[0], 0);
+        let list = fidont_pi::credentials::list(ctap.env()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(Some(&list[0].credential_id), current.as_ref());
+        assert!(!rig.control.waiting_for_up.load(Ordering::Relaxed));
+    }
+}
+
+#[test]
+fn metadata_matches_hid_ccid_and_offline_store_after_restart() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("fidont-parity-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.bin");
+    let open = || TestRig::with_store(UpMode::Auto, Some(path.clone()));
+    let info = build_extended_capdu(0x80, ins::NFCCTAP_MSG, 0, 0, &[4], true);
+    let stable = |data: &[u8]| {
+        assert_eq!(data[0], 0);
+        let mut map = extract_map(opensk::ctap::cbor_read(&data[1..]).unwrap()).unwrap();
+        // encIdentifier and encCredStoreState are independently randomized.
+        map.retain(|(key, _)| key != &cbor_int!(25) && key != &cbor_int!(30));
+        map
+    };
+    fn stable_metadata(json: &str) -> Vec<&str> {
+        let mut lines = Vec::new();
+        for line in json.trim().lines() {
+            if line.contains("\"encIdentifier\"") || line.contains("\"encCredStoreState\"") {
+                let hex = line.split('"').nth(3).unwrap();
+                assert_eq!(hex.len(), 64);
+                assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+                lines.push(line.split_once(':').unwrap().0);
+            } else {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+    for preset in [
+        "pq",
+        "classical",
+        "experimental",
+        "fido",
+        "es256",
+        "composite",
+        "all",
+        "single-off",
+        "mixed",
+        "restored",
+    ] {
+        let rig = open();
+        let mut c = rig.ctap.lock().unwrap();
+        let disabled = match preset {
+            "single-off" => vec![-7],
+            "mixed" => vec![-7, -59],
+            "restored" => vec![],
+            _ => {
+                fidont_pi::metadata::preset_disabled_algorithms(preset)
+                    .unwrap()
+                    .0
+            }
+        };
+        c.env().update_algorithms(Some(&disabled), None).unwrap();
+        rig.control.publish_authenticator(&mut c, None);
+        let before = stable(&hid_cbor(&mut c, &[4]));
+        let published = rig.control.mds3_metadata_json().unwrap();
+        drop(c);
+        drop(rig);
+        let offline = Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+            .arg("--metadata")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            offline.status.success(),
+            "{}",
+            String::from_utf8_lossy(&offline.stderr)
+        );
+        assert_eq!(
+            stable_metadata(&String::from_utf8(offline.stdout).unwrap()),
+            stable_metadata(&published),
+            "{preset}"
+        );
+        let mut reopened = open();
+        reopened.power_on();
+        assert_eq!(reopened.select_aid(aid::FIDO2).1, sw::SUCCESS);
+        let (ccid, status) = reopened.xfr_apdu(&info);
+        assert_eq!(status, sw::SUCCESS);
+        assert_eq!(stable(&ccid), before, "{preset}");
+        let mut ctap = reopened.ctap.lock().unwrap();
+        assert_eq!(stable(&hid_cbor(&mut ctap, &[4])), before, "{preset}");
+        reopened.control.publish_authenticator(&mut ctap, None);
+        assert_eq!(
+            stable_metadata(&reopened.control.mds3_metadata_json().unwrap()),
+            stable_metadata(&published)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

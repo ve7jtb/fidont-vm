@@ -1,0 +1,9 @@
+# id mode source expected
+info.hid integrity CTAP2/GetInfo factory-match
+info.ccid integrity CTAP2/GetInfo factory-match
+cross.hid.ccid.-7 regression MakeCredential/GetAssertion verified+corruption-rejected
+cross.ccid.hid.-7 regression MakeCredential/GetAssertion verified+corruption-rejected
+cross.hid.ccid.-59 regression MakeCredential/GetAssertion verified+corruption-rejected
+cross.ccid.hid.-59 regression MakeCredential/GetAssertion verified+corruption-rejected
+cross.hid.ccid.-60 regression MakeCredential/GetAssertion verified+corruption-rejected
+cross.ccid.hid.-60 regression MakeCredential/GetAssertion verified+corruption-rejected

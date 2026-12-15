@@ -233,7 +233,7 @@ def source_candidates(root):
     root = Path(root)
     for pattern in (*BUILDERS, "pi-runner/Cargo.toml", "pi-runner/Cargo.lock", "pi-runner/build.rs",
                     "pi-runner/rust-toolchain.toml", "pi-runner/install-pi5.sh", "pi-runner/package-bundle.sh",
-                    "pi-runner/src/**/*.rs", "pi-runner/systemd/*.service", "pi-runner/tests/*.rs",
+                    "pi-runner/src/**/*.rs", "pi-runner/src/bin/qualification/cases.txt", "pi-runner/systemd/*.service", "pi-runner/tests/*.rs",
                     "pi-runner/scripts/*.py", "pi-runner/scripts/*.sh", *("metadata/" + n for n in METADATA)):
         for p in root.glob(pattern):
             if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts and p.name != ".DS_Store":

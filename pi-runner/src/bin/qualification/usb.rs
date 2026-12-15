@@ -1,0 +1,251 @@
+//! Linux host side only. Use the composite device on dummy_hcd, never a physical token.
+use rand::RngCore;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+fn text(p: PathBuf) -> String {
+    fs::read_to_string(p).unwrap_or_default().trim().to_owned()
+}
+fn one(dir: &str, check: impl Fn(&Path) -> bool) -> PathBuf {
+    let found: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.path().canonicalize().ok())
+        .filter(|p| check(p))
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "need one local simulated FIDOnt endpoint in {dir}"
+    );
+    found.into_iter().next().unwrap()
+}
+fn rw(p: impl AsRef<Path>) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(p)
+        .expect("open simulated USB")
+}
+fn endpoint(hid: bool) -> File {
+    let dev = one("/sys/bus/usb/devices", |p| {
+        p.components()
+            .any(|s| s.as_os_str().to_string_lossy().starts_with("dummy_hcd."))
+            && text(p.join("idVendor")) == "18d1"
+            && text(p.join("idProduct")) == "0239"
+            && text(p.join("serial")) == "FIDONT-VM-0001"
+    });
+    if hid {
+        let h = one("/sys/class/hidraw", |p| p.starts_with(&dev));
+        rw(Path::new("/dev").join(h.file_name().unwrap()))
+    } else {
+        let iface = dev.join(format!(
+            "{}:1.1",
+            dev.file_name().unwrap().to_str().unwrap()
+        ));
+        assert!(iface.join("ep_07").is_dir() && iface.join("ep_86").is_dir());
+        let num = |s: &str| text(dev.join(s)).parse::<u16>().unwrap();
+        let f = rw(format!(
+            "/dev/bus/usb/{:03}/{:03}",
+            num("busnum"),
+            num("devnum")
+        ));
+        // USBDEVFS_CLAIMINTERFACE, Linux arm64 and x86_64.
+        let i = 1u32;
+        assert_eq!(
+            unsafe { libc::ioctl(f.as_raw_fd(), 0x8004550f as libc::c_ulong, &i) },
+            0,
+            "CCID in use"
+        );
+        f
+    }
+}
+fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= 7609);
+    let mut packet = [0u8; 65];
+    packet[1..5].copy_from_slice(cid);
+    packet[5] = cmd;
+    packet[6..8].copy_from_slice(&(data.len() as u16).to_be_bytes());
+    let n = 57.min(data.len());
+    packet[8..8 + n].copy_from_slice(&data[..n]);
+    assert_eq!(f.write(&packet).unwrap(), 65);
+    for (i, part) in data[n..].chunks(59).enumerate() {
+        packet[5] = i as u8;
+        packet[6..].fill(0);
+        packet[6..6 + part.len()].copy_from_slice(part);
+        assert_eq!(f.write(&packet).unwrap(), 65);
+    }
+    let end = Instant::now() + Duration::from_secs(45);
+    let mut frame = || {
+        let mut p = libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = end.saturating_duration_since(Instant::now()).as_millis() as i32;
+        assert!(
+            ms > 0 && unsafe { libc::poll(&mut p, 1, ms) } == 1,
+            "HID deadline"
+        );
+        let mut r = [0u8; 64];
+        assert_eq!(f.read(&mut r).unwrap(), 64);
+        assert!(r.starts_with(cid));
+        r
+    };
+    let first = loop {
+        let r = frame();
+        if r[4] != 0xbb {
+            break r;
+        }
+    };
+    assert_eq!(first[4], cmd, "HID command");
+    let length = u16::from_be_bytes([first[5], first[6]]) as usize;
+    assert!(length <= 7609);
+    let mut result = first[7..].to_vec();
+    let mut seq = 0;
+    while result.len() < length {
+        let r = frame();
+        assert_eq!(r[4], seq);
+        seq += 1;
+        result.extend_from_slice(&r[5..]);
+    }
+    result.truncate(length);
+    result
+}
+fn hid(data: &[u8]) -> Vec<u8> {
+    let mut f = endpoint(true);
+    let mut nonce = [0; 8];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let init = hid_msg(&mut f, &[255; 4], 0x86, &nonce);
+    assert!(init.len() == 17 && init.starts_with(&nonce));
+    let cid = &init[8..12];
+    if data == [4] {
+        for n in [1, 57, 58, 64, 512, 1024] {
+            let mut ping = vec![0; n];
+            rand::thread_rng().fill_bytes(&mut ping);
+            assert!(hid_msg(&mut f, cid, 0x81, &ping) == ping, "ping mismatch");
+        }
+    }
+    hid_msg(&mut f, cid, 0x90, data)
+}
+#[repr(C)]
+struct Bulk {
+    ep: u32,
+    len: u32,
+    timeout: u32,
+    buf: *mut u8,
+}
+fn bulk(f: &File, ep: u32, b: &mut [u8]) -> usize {
+    let mut req = Bulk {
+        ep,
+        len: b.len() as u32,
+        timeout: 15000,
+        buf: b.as_mut_ptr(),
+    };
+    // USBDEVFS_BULK. The slice remains live for the synchronous ioctl.
+    let n = unsafe { libc::ioctl(f.as_raw_fd(), 0xc0185502 as libc::c_ulong, &mut req) };
+    assert!(n >= 0, "CCID bulk: {}", std::io::Error::last_os_error());
+    n as usize
+}
+fn ccid(data: &[u8]) -> Vec<u8> {
+    let f = endpoint(false);
+    std::thread::scope(|scope| {
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        scope.spawn(|| drain_notifications(&f, done));
+        let result = ccid_exchange(&f, data);
+        drop(stop);
+        result
+    })
+}
+fn drain_notifications(f: &File, done: std::sync::mpsc::Receiver<()>) {
+    while matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+        // FunctionFS may block the gadget's event loop on NotifySlotChange
+        // until a host reader polls the interrupt endpoint. Drain every enable event.
+        let mut notification = [0u8; 8];
+        let mut poll = Bulk {
+            ep: 0x85,
+            len: 8,
+            timeout: 250,
+            buf: notification.as_mut_ptr(),
+        };
+        let count = unsafe { libc::ioctl(f.as_raw_fd(), 0xc0185502 as libc::c_ulong, &mut poll) };
+        if count < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ETIMEDOUT),
+                "CCID interrupt poll"
+            );
+        } else {
+            assert!(
+                count == 2 && notification[0] == 0x50,
+                "unexpected CCID notification"
+            );
+        }
+    }
+}
+fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
+    let mut seq = 0;
+    let mut transfer = |cmd: u8, data: &[u8]| {
+        seq += 1;
+        let mut b = vec![cmd];
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&[0, seq, 0, 0, 0]);
+        b.extend_from_slice(data);
+        assert_eq!(bulk(f, 7, &mut b), b.len());
+        b.resize(65548, 0);
+        let end = Instant::now() + Duration::from_secs(45);
+        loop {
+            assert!(Instant::now() < end, "CCID deadline");
+            let n = bulk(f, 0x86, &mut b);
+            assert!(n >= 10 && b[0] == 0x80 && b[5] == 0 && b[6] == seq);
+            assert_eq!(
+                u32::from_le_bytes(b[1..5].try_into().unwrap()) as usize,
+                n - 10
+            );
+            if b[7] & 0xc0 == 0x80 {
+                continue;
+            }
+            assert_eq!(b[7] & 0xc0, 0, "CCID error");
+            if cmd == 0x62 {
+                return Vec::new();
+            }
+            assert!(n >= 12 && b[n - 2..n] == [0x90, 0], "APDU status");
+            return b[10..n - 2].to_vec();
+        }
+    };
+    transfer(0x62, &[]);
+    transfer(
+        0x6f,
+        &[0, 164, 4, 0, 0, 0, 8, 0xa0, 0, 0, 6, 0x47, 0x2f, 0, 1, 0, 0],
+    );
+    let mut apdu = vec![128, 16, 0, 0, 0];
+    apdu.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    apdu.extend_from_slice(data);
+    apdu.extend_from_slice(&[0, 0]);
+    transfer(0x6f, &apdu)
+}
+pub fn exchange(bus: &str, request: &[u8]) -> Vec<u8> {
+    assert!(!request.is_empty() && request.len() <= 7609);
+    if request != [4] {
+        assert!(matches!(request[0], 1 | 2));
+        let pid = text("/run/fidont-test/pid".into())
+            .parse::<u32>()
+            .expect("disposable fixture required");
+        let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let argv = args.split(|&b| b == 0).collect::<Vec<_>>();
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == b"--store" && w[1] == b"/run/fidont-test/store.bin")
+        );
+    }
+    match bus {
+        "hid" => hid(request),
+        "ccid" => ccid(request),
+        _ => panic!("unknown transport"),
+    }
+}

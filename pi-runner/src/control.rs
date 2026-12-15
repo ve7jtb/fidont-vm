@@ -1943,6 +1943,15 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         ("GET", "/") | ("GET", "/index.html") => {
             ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
         }
+        ("GET", "/api/qualification") => {
+            let status = std::fs::read_to_string("/run/fidont-qualification/status")
+                .unwrap_or_default();
+            let state = match status.trim() {
+                "running" | "passed" | "failed" => status.trim(),
+                _ => "unavailable",
+            };
+            ("200 OK", "application/json", format!(r#"{{"state":"{state}"}}"#))
+        }
         ("GET", "/api/status") => ("200 OK", "application/json", control.status_json()),
         ("GET", "/api/scp-trust-anchor") => (
             "200 OK",
@@ -2524,6 +2533,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <div class="header">
   <h1 id="hdrTitle">FIDOn't Authenticator</h1>
   <div class="badges">
+    <span id="qualificationBadge" class="badge" hidden></span>
     <span id="verBadge" class="badge">v-</span>
     <span id="confBadge" class="badge warn" style="display:none">CONFORMANCE TEST MODE</span>
     <span id="upBadge" class="badge">Idle</span>
@@ -2872,6 +2882,15 @@ function colorizeLine(text) {
 async function pollStatus() {
   try {
     const r = await fetch('/api/status');
+    if (!window.qualificationDue || Date.now() >= window.qualificationDue) {
+      window.qualificationDue = Date.now() + 10000;
+      fetch('/api/qualification', {cache:'no-store'}).then(res => res.json()).then(({state}) => {
+        const badge = document.getElementById('qualificationBadge');
+        badge.hidden = !['running','passed','failed'].includes(state);
+        badge.className = 'badge ' + (state === 'passed' ? 'ok' : 'warn');
+        badge.textContent = 'Simulated USB tests ' + state;
+      }).catch(() => {});
+    }
     const s = await r.json();
     const access = s.credential_management || 'off';
     const snapshot = s.authenticator;

@@ -597,6 +597,12 @@ resolve_transport() {
     gadget)
       udc="$(find_hardware_udc)" || return 1
       ;;
+    local-test)
+      [[ -d /run/fidont-test && "$(ls /sys/class/net)" == lo ]] || return 1
+      modprobe dummy_hcd
+      udc="$(find_virtual_udc)" || return 1
+      [[ "$udc" == dummy_udc* ]] || return 1
+      ;;
     virtualhere)
       if [[ ! -x "$VH_BIN" ]] && ! vh_unit >/dev/null; then
         echo "VirtualHere server is unavailable" >&2
@@ -760,7 +766,7 @@ print_status() {
 
 CMD="${1:-status}"
 case "$CMD" in
-  gadget|virtualhere|usbip)
+  gadget|virtualhere|usbip|local-test)
     require_root "$@"
     start_mode "$CMD" "${2:-${FIDONT_USB_PROFILE:-composite}}"
     ;;

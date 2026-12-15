@@ -131,6 +131,53 @@ class ReleaseTests(unittest.TestCase):
             path, _ = pkg.write_release_manifest(ROOT, self.dist, list(files), **kwargs)
         return json.loads(path.read_text())
 
+    def test_cleanup_preserves_run_inputs_and_outputs(self):
+        import subprocess
+        text = (ROOT / "vm-builder/build-touchly2.sh").read_text()
+        gate = text.index("if $images && ! $keep_intermediates;")
+        self.assertLess(text.index("verify_outputs(Path("), gate)
+        cleanup = text[gate:text.index("if $deploy; then",gate)]
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            for name in ("source", "out", "base", "cache", "repack-arm64", "repack-amd64"):
+                (run/name).mkdir()
+            for arch in ("arm64", "amd64"):
+                (run/f"disk-{arch}.raw").touch()
+            script = """
+set -eu
+run=$1
+images=true
+keep_intermediates=$2
+sudo(){ test "$1" = rm; rmdir "$5"; }
+""" + cleanup
+            for keep in ("true","false"):
+                subprocess.run(["bash","-c",script,"test",tmp,keep],check=True)
+                for name in ("source","out","base","cache"):
+                    self.assertTrue((run/name).is_dir())
+                for arch in ("arm64","amd64"):
+                    self.assertEqual((run/f"disk-{arch}.raw").exists(),keep=="true")
+                    self.assertEqual((run/f"repack-{arch}").exists(),keep=="true")
+
+    def test_guest_copy_excludes_host_material(self):
+        import subprocess
+        source = (ROOT / "vm-builder/build-touchly2.sh").read_text()
+        selection = source[source.index('  sudo tar -C "$MNT"'):source.index('    | sudo tar')]
+        selection = selection.replace("sudo ", "").replace("--xattrs --acls --one-file-system", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in "bin boot etc lib sbin usr var/lib/dpkg var/lib/pam var/lib/systemd".split():
+                (base / name).mkdir(parents=True)
+            for name in ("home/demo/file", "root/.history", "tmp/test", "var/tmp/test",
+                         "var/backups/store.bin", "var/lib/fidont/scp_keys.bin",
+                         "etc/machine-id", "etc/ssh/ssh_host_ed25519_key",
+                         "var/lib/systemd/random-seed", "usr/bin/approved"):
+                path = base / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            data = subprocess.check_output(["bash", "-c", 'export COPYFILE_DISABLE=1; MNT=$1; extra=();' + selection, "test", tmp])
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                self.assertEqual([f.name for f in archive if f.isfile()], ["usr/bin/approved"])
+
     def test_audit_requires_complete_clean_result(self):
         good = {"database": {"advisory-count": 1}, "vulnerabilities": {"count": 0, "found": False, "list": []}}
         with patch.object(pkg.shutil, "which", return_value="cargo-audit"), patch.object(pkg.subprocess, "run") as run:
@@ -167,6 +214,24 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.run_manifest(self.exe, skip_audit=True)["provenance_verified"])
         with self.assertRaisesRegex(RuntimeError, "Cannot sign"):
             self.run_manifest(self.exe, skip_audit=True, sign_key=self.disk)
+
+    def test_qualification_checks_sources_before_loading_scripts(self):
+        import subprocess
+        script = (ROOT / "vm-builder/qualify-touchly2.sh").read_text()
+        gate = script.split("<<'VERIFY'\n")[1].split("\nVERIFY")[0]
+        self.assertLess(script.index("verify_outputs(out,"), script.index("source scripts/deploy.sh"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source/fidont-pi-bundle"
+            gadget = root / "pi-runner/scripts/fidont-usb-gadget.sh"
+            gadget.parent.mkdir(parents=True)
+            gadget.write_text("original")
+            (root / "BUILD_PROVENANCE.json").write_text(json.dumps({
+                "artifacts": {gadget.relative_to(root).as_posix():file_record(gadget)}}))
+            with tarfile.open(Path(tmp) / "source.tar.gz", "w:gz") as tar:
+                tar.add(root, arcname=root.name)
+            gadget.write_text("modified")
+            proc = subprocess.run(["python3", "-IB", "-c", gate], cwd=tmp, capture_output=True)
+            self.assertIn(b"source inventory mismatch", proc.stderr)
 
     def test_predeploy_gate(self):
         from release_provenance import verify_outputs

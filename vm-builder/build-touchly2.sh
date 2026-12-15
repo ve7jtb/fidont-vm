@@ -5,6 +5,7 @@ export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 # Run as the build user. Only image mounting and optional deployment use sudo.
 builder=$(realpath "${BASH_SOURCE[0]}")
 root="$HOME/fidont-builds"
+keep_intermediates=false
 deploy=false
 images=true
 native_only=false
@@ -12,6 +13,7 @@ allow_unverified_base=false
 base_verified=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --keep-intermediates) keep_intermediates=true ;;
     --deploy) deploy=true ;;
     --native-only) native_only=true; images=false ;;
     --binaries-only) images=false ;;
@@ -22,7 +24,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ $# != 1 || ! -f "$1" || $EUID == 0 ]]; then
-  echo "Usage: $0 [--deploy] [--native-only|--binaries-only] [--allow-unverified-base] SOURCE.tar.gz (as build user)" >&2
+  echo "Usage: $0 [--deploy] [--keep-intermediates] [--native-only|--binaries-only] [--allow-unverified-base] SOURCE.tar.gz (as build user)" >&2
   exit 2
 fi
 mkdir -p "$root"/{runs,cache,inputs}
@@ -221,10 +223,22 @@ for ARCH in arm64 amd64; do
   mkdir -p "$stage"/{root,esp}
   extra=()
   if sudo test -L "$MNT/lib64"; then extra+=(lib64); fi
+  # Carry the OS and package database, never user, backup or runtime trees.
   sudo tar -C "$MNT" --xattrs --acls --one-file-system \
-    --exclude=var/lib/fidont --exclude=var/log/\* --exclude=root/.ssh \
-    -cf - bin boot dev etc home lib media mnt opt proc root run sbin srv sys tmp usr var "${extra[@]}" \
+    --exclude=etc/machine-id --exclude=etc/ssh/ssh_host_\* --exclude=etc/hostid \
+    --exclude=etc/NetworkManager/system-connections --exclude=etc/wpa_supplicant/\*.conf \
+    --exclude=var/lib/systemd/random-seed --exclude=var/lib/systemd/credential.secret \
+    --exclude=var/lib/systemd/timesync --exclude=var/lib/systemd/coredump \
+    --exclude=\*.bak --exclude=\*~ --exclude=store.bin --exclude=scp_keys.bin \
+    -cf - bin boot etc lib sbin usr var/lib/dpkg var/lib/pam var/lib/systemd "${extra[@]}" \
     | sudo tar --xattrs --acls -C "$stage/root" -xf -
+  sudo install -d -m 0755 "$stage/root"/{dev,home,media,mnt,opt,proc,run,srv,sys,var/{backups,cache,local,log,mail,opt,spool,lib/dbus}}
+  sudo install -d -m 0700 "$stage/root/root"
+  sudo install -d -m 1777 "$stage/root"/{tmp,var/tmp}
+  sudo ln -s /run "$stage/root/var/run"
+  sudo ln -s /run/lock "$stage/root/var/lock"
+  sudo install -m 0444 /dev/null "$stage/root/etc/machine-id"
+  sudo ln -s /etc/machine-id "$stage/root/var/lib/dbus/machine-id"
   sudo install -d -m 0700 "$stage/root/var/lib/fidont"
   sudo install -m 0600 "$guest_store" "$MNT/var/lib/fidont/store.initialize" "$stage/root/var/lib/fidont/"
   sudo umount "$MNT"
@@ -264,7 +278,6 @@ GPT
   mv "$out/fidont-ctap23-${ARCH}.qcow2.xz" "$out/FIDOnt-CTAP23-${ARCH}.qcow2.xz"
   qemu-img check "$out/fidont-ctap23-${ARCH}.qcow2"
   xz -t "$out/FIDOnt-CTAP23-${ARCH}.qcow2.xz"
-  rm -f "$RAW"
 
   python3 - "$BASE_META_JSON" "$ARCH" "$BASE_SHA" "$GUEST_KVER" "$base_verified" <<'PY'
 import json, pathlib, sys
@@ -343,6 +356,16 @@ verify_outputs(Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true", 
 PY
 cmp "$builder" ../vm-builder/build-touchly2.sh
 echo "All requested outputs verified: $out"
+
+# Only discard this invocation's reconstruction scratch after verification.
+if $images && ! $keep_intermediates; then
+  for arch in arm64 amd64; do
+    stage="$run/repack-$arch"
+    test ! -L "$stage" && test -d "$stage" || exit 1
+    sudo rm -rf --one-file-system -- "$stage"
+    rm -f -- "$run/disk-$arch.raw"
+  done
+fi
 
 if $deploy; then
   source scripts/deploy.sh

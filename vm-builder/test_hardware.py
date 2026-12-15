@@ -7,6 +7,7 @@ import ctypes as c
 import hashlib
 import json
 import os
+import re
 import sys
 import subprocess
 from pathlib import Path
@@ -30,8 +31,15 @@ parser.add_argument(
     "--isolated-source",
     help="Expected test build source SHA256 on the isolated Touchly2 tunnel",
 )
+parser.add_argument("--check-composite", action="store_true")
 parser.add_argument("--session")
+parser.add_argument("--restart-host", default="touchly2.local")
+parser.add_argument("--identity-file")
 args = parser.parse_args()
+if args.session and not re.fullmatch("[a-f0-9]{32}", args.session):
+    parser.error("Expected the qualification session identifier")
+if args.check_composite and (args.target != "touchly2" or args.isolated_source):
+    parser.error("--check-composite is for read-only Touchly2 checks")
 if bool(args.session) != bool(args.isolated_source):
     parser.error("--isolated-source and --session are required together")
 if args.target == "nordic" and args.isolated_source:
@@ -66,10 +74,10 @@ with h.CtapHidDevice(d, h.open_connection(d)) as dev:
 
 assert "FIDO_2_3" in a[1] and len(a[10]) > 0
 assert len({entry["alg"] for entry in a[10]}) == len(a[10])
-if not args.isolated_source:
+if not args.isolated_source and not args.check_composite:
     sys.exit(0)
 verifier = Path(os.environ.get("FIDONT_VERIFIER", Path(__file__).resolve().parents[1] / "pi-runner/target/debug/verify-fndsa"))
-if not os.access(verifier, os.X_OK):
+if args.isolated_source and not os.access(verifier, os.X_OK):
     raise SystemExit("Build verify-fndsa before isolated qualification")
 base = "http://127.0.0.1:19086"
 
@@ -87,11 +95,17 @@ def ok(code):
 l = c.CDLL("/System/Library/Frameworks/PCSC.framework/PCSC")
 ctx = c.c_int32()
 ok(l.SCardEstablishContext(2, None, None, c.byref(ctx)))
-n = c.c_uint32(4096)
-r = c.create_string_buffer(4096)
-ok(l.SCardListReaders(ctx, None, r, c.byref(n)))
-(reader,) = [x for x in r.raw[: n.value].split(b"\0") if b"FIDOnt (touchly2)" in x]
 
+
+def find_reader():
+    readers = c.create_string_buffer(4096)
+    length = c.c_uint32(len(readers))
+    ok(l.SCardListReaders(ctx, None, readers, c.byref(length)))
+    (match,) = [x for x in readers.raw[:length.value].split(bytes(1)) if b"FIDOnt (touchly2)" in x]
+    return match
+
+
+reader = find_reader()
 print(reader.decode(), d.product_name, flush=True)
 dev = h.CtapHidDevice(d, h.open_connection(d))
 ct = Ctap2(dev)
@@ -118,6 +132,16 @@ def apdu(ins, p1=0, data=b""):
 def select():
     data, sw = apdu(164, 4, bytes.fromhex("A0000006472F0001"))
     assert sw == "9000", (data, sw)
+
+
+if args.check_composite:
+    select()
+    response, sw = apdu(16, 0, b"\x04")
+    assert sw == "9000" and response[0] == 0
+    ccid_info = cbor.decode(response[1:])
+    assert all(a[k] == ccid_info[k] for k in (1, 3, 4, 10, 14))
+    print("Restored HID and CCID GetInfo agree")
+    sys.exit(0)
 
 
 def baseline():
@@ -187,7 +211,7 @@ def approve(transport, message):
     api(f"qualification/touch?session={args.session}&transport={transport}&digest={digest}", True)
 
 
-def command(transport, cmd, body):
+def command(transport, cmd, body, expected=0):
     m = bytes([cmd]) + cbor.encode(body)
     with ThreadPoolExecutor(1) as pool:
         started = time.monotonic()
@@ -200,7 +224,9 @@ def command(transport, cmd, body):
                 break
             time.sleep(0.025)
         raw = result.result(10)
-        assert raw[0] == 0, (transport, cmd, raw[0])
+        assert raw[0] == expected, (transport, cmd, raw[0], expected)
+        if expected:
+            return None
         print(
             transport,
             cmd,
@@ -284,26 +310,73 @@ for transport in ["HID", "CCID"]:
     entries = api("credentials")
     assert entries["total"] == 1 and entries["credentials"][0]["id"] == cred.hex()
     print(transport, "single resident entry confirmed")
-for action in ["disable", "enable"]:
+def restart_candidate():
+    global dev, ct, reader
+    ok(l.SCardDisconnect(card, 0))
+    dev.close()
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+    if args.identity_file:
+        ssh.extend(["-i", args.identity_file])
+    subprocess.run(ssh + ["--", args.restart_host, "sudo", "-n", "systemctl", "restart",
+                          "fidont-qualification-" + args.session], check=True, timeout=25)
+    deadline = time.monotonic() + 20
+    while True:
+        time.sleep(1)
+        try:
+            status = api("status")
+            if (status["build"]["source_sha256"] == args.isolated_source
+                    and status["credential_management"] == "full"
+                    and status["hid_connected"] and status["ccid_connected"]):
+                break
+        except OSError:
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError("Qualification service did not return")
+    time.sleep(2)
+    (descriptor,) = [x for x in h.list_descriptors() if x.product_name == product
+                     and x.vid == d.vid and x.pid == d.pid]
+    dev = h.CtapHidDevice(descriptor, h.open_connection(descriptor))
+    ct = Ctap2(dev)
+    reader = find_reader()
+    ok(l.SCardConnect(ctx, reader, 2, 3, c.byref(card), c.byref(proto)))
+    select()
+
+
+def check_resident(label, visible):
+    for transport in ("HID", "CCID"):
+        for discovery in (False, True):
+            challenge = os.urandom(32)
+            body = {1: rp, 2: challenge}
+            if not discovery:
+                body[3] = [{"type": "public-key", "id": cred}]
+            result = command(transport, 2, body, expected=0 if visible else 0x2E)
+            if visible:
+                assert result[2][:32] == hashlib.sha256(rp.encode()).digest()
+                assert result[2][32] & 1
+                if discovery:
+                    assert result[1]["id"] == cred and result[4]["id"] == user
+                ES256(auth.credential_data.public_key).verify(result[2] + challenge, result[3])
+        print(label, transport, "allow-list and discovery passed", flush=True)
+
+
+check_resident("active", True)
+for action in ("disable", "enable", "delete"):
+    entries = api("credentials")
+    assert entries["total"] == 1 and entries["credentials"][0]["id"] == cred.hex()
     result = api(
         f"credentials?id={cred.hex()}&action={action}&revision={entries['revision']}",
         True,
     )
     assert result["changed"]
-    entries = result["list"]
-    assert entries["disabled"] == int(action == "disable")
-    print(action, "passed")
-challenge = os.urandom(32)
-a = command("HID", 2, {1: rp, 2: challenge, 3: [{"type": "public-key", "id": cred}]})
-ES256(auth.credential_data.public_key).verify(a[2] + challenge, a[3])
-assert (
-    api(
-        f"credentials?id={cred.hex()}&action=delete&revision={entries['revision']}",
-        True,
-    )["list"]["total"]
-    == 0
-)
-print("ES256 signature verified and test entry deleted")
+    assert result["list"]["disabled"] == int(action == "disable")
+    assert result["list"]["total"] == int(action != "delete")
+    check_resident(action, action == "enable")
+    if action != "delete":
+        restart_candidate()
+        entries = api("credentials")
+        assert entries["total"] == 1 and entries["disabled"] == int(action == "disable")
+        assert entries["credentials"][0]["id"] == cred.hex()
+        check_resident(action + " after restart", action == "enable")
 
 
 def wait():

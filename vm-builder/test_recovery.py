@@ -77,6 +77,45 @@ sync() { :; }
             subprocess.run(["bash", "-c", script.replace("/proc/sys/kernel/random/boot_id", "/dev/null"), "test", tmp], check=True)
             self.assertEqual(cfg.read_text().count("dtoverlay="), 1)
 
+    def test_recovery_requires_controller_without_toolchain(self):
+        from unittest.mock import patch
+        text = (Path(__file__).resolve().parents[1] / "pi-runner/scripts/deploy.sh").read_text()
+        gate = text[text.index("profile = st.get"):text.index('if profile in ("composite", "hid")')]
+        with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "verify-mode")) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                exec(gate, dict(Path=Path, expected_tc="", st=dict(usb_mode="gadget", usb_profile="composite")))
+            self.assertEqual(run.call_args.args[0][-3:], ["verify-mode", "gadget", "composite"])
+
+    def test_restore_fails_closed(self):
+        text = (Path(__file__).resolve().parent / "qualify-touchly2.sh").read_text()
+        runtime = text[text.index("check_runtime(){"):text.index("check_runtime before")]
+        restore = text[text.index("restore(){"):text.index("trap restore EXIT")]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = dict(version="1", build={}, up_mode="interactive", gpio_button="17",
+                         usb_mode="gadget", usb_profile="composite", usb_udc="usb",
+                         waiting_for_up=False, hid_connected=True, ccid_connected=True)
+            script = """
+state=$1
+unit=demo
+started=true
+sleep(){ :; }
+systemctl(){ [[ "$*" != *demo* ]]; }
+sudo(){ [[ "$*" != "$fail" ]]; }
+curl(){ cat "$state/status"; }
+""" + runtime + restore + """
+fail=$2
+cp "$state/original" "$state/status"
+check_runtime before || exit 2
+cp "$state/after" "$state/status"
+restore
+"""
+            (Path(tmp)/"original").write_text(json.dumps(state))
+            for failure, change in [("", {}), ("systemctl stop demo", {}), ("", {"build":{"id":"B"}}),
+                                    ("", {"hid_connected":False}), ("", {"up_mode":"auto"})]:
+                (Path(tmp)/"after").write_text(json.dumps(state | change))
+                proc = subprocess.run(["bash", "-c", script, "test", tmp, failure], capture_output=True)
+                self.assertEqual(proc.returncode, int(bool(change or failure)), proc.stderr)
+
     def test_pi4_overlay_does_not_satisfy_pi5(self):
         text = (Path(__file__).resolve().parents[1] / "pi-runner/install-pi5.sh").read_text()
         overlay = text[text.index('if [[ "$GADGET_CAPABLE" == "true" && -f "$BOOT_CFG"'):text.index("# Ensure usbip userland")]

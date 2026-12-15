@@ -44,6 +44,25 @@ async function run() {
   credAccess='full';
   renderCredentials();
   check(el('credList').querySelectorAll('.btn-danger').length===2,'full');
+  window.confirm = () => true;
+  window.pollStatus = window.pollLogs = () => {};
+  for (const action of ['disable','enable','delete']) {
+    const before = credData;
+    const after = {...before, revision:action,
+      credentials:action==='delete' ? [second] : [{...first,enabled:action==='enable'},second]};
+    let delayedGet;
+    window.fetch = (url,opts) => opts.method==='POST' ?
+      Promise.resolve(result({changed:true,list:after})) : new Promise(resolve=>delayedGet=resolve);
+    const older = pollCredentials(true);
+    await credAction(first, action, document.createElement('button'), before.revision);
+    check(credData===after, action+' immediate');
+    window.fetch = async () => result(after);
+    delayedGet(result(before));
+    await older;
+    check(credData===after,action+' delayed inventory');
+    await new Promise(resolve=>setTimeout(resolve,20));
+  }
+  check(rows()===1 && !el('credList').textContent.includes(name),'deleted row stayed hidden');
   let finish;
   window.fetch = () => new Promise(resolve=>finish=resolve);
   const delayed = pollCredentials(true);

@@ -73,13 +73,14 @@ if expected_tc and any(b.get(k) != v or st.get(k) != v for k, v in PROFILE.items
 profile = st.get("usb_profile", "composite")
 if profile not in ("composite", "hid", "ccid"):
     raise SystemExit("Invalid USB profile")
-if expected_tc:
-    import subprocess
-    mode = st.get("usb_mode")
-    if mode not in ("gadget", "usbip", "virtualhere"):
-        raise SystemExit("USB transport inactive")
-    subprocess.run(["sudo", "-n", "/usr/local/bin/fidont-usb-gadget.sh", "verify-mode",
-                    mode, profile], timeout=5, check=True)
+# Recovery and rollback also require a live controller, even for older
+# installations whose installed gadget helper predates verify-mode.
+import subprocess
+mode = st.get("usb_mode")
+if mode not in ("gadget", "usbip", "virtualhere"):
+    raise SystemExit("USB transport inactive")
+checker = Path("scripts/fidont-usb-gadget.sh").resolve()
+subprocess.run(["sudo", "-n", str(checker), "verify-mode", mode, profile], timeout=5, check=True)
 if profile in ("composite", "hid"):
     if not (st.get("hid_connected") is True): raise SystemExit("HID not connected")
 if profile in ("composite", "ccid"):

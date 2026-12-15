@@ -739,6 +739,23 @@ fn release_store_rejects_device_state_and_discards_deleted_bytes() {
             .success()
     };
     assert!(valid(&path));
+    let profile = env.find(PACKED_PROFILE).unwrap().unwrap();
+    for (batch_key, cert_sig) in [
+        (BatchKeyAlg::P384, CertSigAlg::P256),
+        (BatchKeyAlg::P256, CertSigAlg::P521),
+    ] {
+        fidont_pi::attestation::write_profile(&mut env, PackedAttestationConfig { batch_key, cert_sig }).unwrap();
+        assert!(!valid(&path) && !export() && !clean.exists());
+    }
+    let other = fidont_pi::attestation::root_ca_cert_and_subject(CertSigAlg::P384).0;
+    for issuer in [b"invalid DER".as_slice(), &other] {
+        fidont_pi::attestation::bind_external(&mut env, &profile[..32], issuer).unwrap();
+        assert!(!valid(&path) && !export() && !clean.exists());
+    }
+    fidont_pi::attestation::bind_external(&mut env, &profile[..32], &pair.root_cert_der).unwrap();
+    assert!(valid(&path) && export() && valid(&clean));
+    fs::remove_file(&clean).unwrap();
+    fidont_pi::attestation::write_profile(&mut env, pair.config).unwrap();
     for key in [
         keys::ATTESTATION_CERTIFICATE_EXTRA_SHARDS.end - 1,
         keys::ENTERPRISE_ATTESTATION_PRIVATE_KEY,

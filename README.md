@@ -325,7 +325,10 @@ bin/build-touchly2.sh inputs/fidont-pi-bundle.tar.gz
 Each invocation retains its archive, extracted source and outputs under
 `runs/<unique-id>/{source.tar.gz,source,out}`. Cargo reuses `cache/`.
 The default build updates copies of the two `inputs/fidont-ctap23-{arm64,amd64}.qcow2`
-base images and requires sudo for loop mounts. Use `--binaries-only` to skip
+base images and requires sudo for loop mounts. Successful verification removes
+only the current run's raw disks and reconstruction directories. Use
+`--keep-intermediates` for diagnostics. Failed runs keep those files.
+Use `--binaries-only` to skip
 images or `--native-only` for ARM64 alone. Add `--deploy` before the archive
 only to install the ARM64 binaries and restart the local service. The legacy
 `build_v027.sh` and `build_touchly2.sh` launchers include that option.
@@ -420,22 +423,34 @@ interactive presence, composite USB and a loopback-only dashboard. Leave both
 ports 19086 free. On the Mac, substitute the actual run directory and SSH identity.
 
 ```bash
-ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:19086:127.0.0.1:19086 touchly2.local \\
+ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:19086:127.0.0.1:19086 touchly2.local \
   'bash -s -- "$HOME/fidont-builds/runs/RUN_ID"' < vm-builder/qualify-touchly2.sh
 ```
 
 Build the host verifier before starting the SSH session with
 `(cd pi-runner && cargo build --locked --bin verify-fndsa)`. Set
 `FIDONT_VERIFIER` to its absolute path when using a custom Cargo target.
-Wait for the ready message. In a second terminal use the printed source digest and session.
+Qualification verifies the archive, extracted sources, executables and output
+inventory before stopping the regular service. Wait for the ready message.
+In a second terminal use the printed source digest and session. Supply the
+same SSH destination and key used for the tunnel. The harness restarts only
+the temporary qualification unit to check persistence.
 
 ```bash
-python3 vm-builder/test_hardware.py touchly2 --isolated-source SOURCE_SHA256 --session PRINTED_SESSION
+python3 vm-builder/test_hardware.py touchly2 --isolated-source SOURCE_SHA256 --session PRINTED_SESSION --restart-host USER@touchly2.local --identity-file PATH_TO_SSH_KEY
 ```
 
 This mode creates disposable credentials, approves test prompts through the
-temporary API and exercises HID, CCID and dashboard operations. Use it only with
+temporary API and checks both direct and discoverable assertions over HID and
+CCID while active, disabled, re-enabled and deleted. It repeats the disabled
+and re-enabled checks after separate service restarts. Use it only with
 the qualification service. Create the printed `done` file on Touchly2 to finish
 early or wait for the 175-second timeout. Verify the original service is active
-and all three checksums match. If the machine loses power during the test, check
+and all three checksums match. Finish with the read-only host check below.
+
+```bash
+python3 vm-builder/test_hardware.py touchly2 --check-composite
+```
+
+If the machine loses power during the test, check
 the original service and hashes manually before resuming use.

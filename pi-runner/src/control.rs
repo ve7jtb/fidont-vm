@@ -3357,6 +3357,18 @@ function clearCredentials() {
   document.getElementById('credAlg').replaceChildren(new Option('All algorithms', ''));
 }
 
+function applyCredentialList(data) {
+  credData = data;
+  const select = document.getElementById('credAlg');
+  const previous = select.value;
+  select.replaceChildren(new Option('All algorithms', ''));
+  const algorithms = new Map(data.credentials.map(c => [String(c.alg), c.alg_name]));
+  for (const [id, name] of algorithms) select.add(new Option(name, id));
+  if (algorithms.has(previous)) select.value = previous;
+  document.getElementById('credNotice').textContent = data.access === 'read-only' ? 'Read-only access' : '';
+  renderCredentials();
+}
+
 async function pollCredentials(force = false) {
   if (credAccess === 'off' || (document.hidden && !force)) return;
   if (credRequest) {
@@ -3375,15 +3387,7 @@ async function pollCredentials(force = false) {
     const data = await r.json();
     if (epoch !== credEpoch) return;
     if (!r.ok || !Array.isArray(data.credentials)) throw new Error(data.error || 'Credential inventory unavailable');
-    credData = data;
-    const select = document.getElementById('credAlg');
-    const previous = select.value;
-    select.replaceChildren(new Option('All algorithms', ''));
-    const algorithms = new Map(data.credentials.map(c => [String(c.alg), c.alg_name]));
-    for (const [id, name] of algorithms) select.add(new Option(name, id));
-    if (algorithms.has(previous)) select.value = previous;
-    document.getElementById('credNotice').textContent = data.access === 'read-only' ? 'Read-only access' : '';
-    renderCredentials();
+    applyCredentialList(data);
   } catch (err) {
     if (epoch !== credEpoch) return;
     clearCredentials();
@@ -3548,6 +3552,7 @@ function renderCredentials() {
 async function credAction(c, action, btn, revision) {
   if (action === 'delete' && !confirm(`Permanently delete the credential for ${credLabel(c)}?\n\nThe relying party will no longer be able to sign in with it. This cannot be undone.`)) return;
   if (action === 'disable' && !confirm(`Disable the credential for ${credLabel(c)}?\n\nIt will be hidden from all hosts until you enable it again.`)) return;
+  const epoch = credEpoch;
   btn.disabled = true;
   const old = btn.textContent;
   btn.textContent = '...';
@@ -3556,7 +3561,13 @@ async function credAction(c, action, btn, revision) {
     let j = {};
     try { j = await r.json(); } catch (_) {}
     if (!r.ok) alert(j.error || `Request failed (HTTP ${r.status})`);
-    if (action === 'delete' && r.ok) credOpen.delete(c.id);
+    if (r.ok && epoch === credEpoch && credAccess === 'full') {
+      ++credEpoch;
+      credRequest?.abort();
+      if (action === 'delete') credOpen.delete(c.id);
+      if (Array.isArray(j.list?.credentials)) applyCredentialList(j.list);
+      else clearCredentials();
+    }
   } catch (e) {
     alert(`Request failed: ${e}`);
   } finally {

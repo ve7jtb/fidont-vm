@@ -27,6 +27,13 @@ for arch in arm64 amd64; do
  done
  loop=$(sudo losetup --read-only --show -fP "$work/disk.raw")
  sudo mount -o ro,noload "${loop}p2" "$work/mnt"
+ for dir in home root tmp run var/tmp var/backups var/log; do
+   test -z "$(sudo find "$work/mnt/$dir" -mindepth 1 -print -quit)"
+ done
+ sudo test ! -s "$work/mnt/etc/machine-id"
+ sudo test ! -e "$work/mnt/var/lib/systemd/random-seed"
+ private=$(sudo find "$work/mnt" -xdev \( -name 'ssh_host_*' -o -name 'scp_keys.bin' -o -name 'store.bin' \) -print)
+ test "$private" = "$work/mnt/var/lib/fidont/store.bin"
  state="$work/mnt/var/lib/fidont"
  sudo cmp "$work/mnt/usr/local/bin/fidont-pi" "out/fidont-pi-$arch"
  sudo cmp "$work/mnt/usr/local/bin/fidont-provision-store" "out/fidont-provision-store-linux-$arch"

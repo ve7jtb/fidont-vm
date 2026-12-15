@@ -191,6 +191,28 @@ fn verify_root(store: &OfflineStore, path: &Path) -> Result<(Vec<u8>, Vec<u8>), 
     Ok((Sha256::digest(cert).to_vec(), root.stdout))
 }
 
+// Reuse the same chain verification as explicit provisioning. Compare the
+// decoded DER as well, so trailing bytes cannot survive the release export.
+fn check_bound_root(image: &OfflineStore, der: &[u8]) -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("fidont-issuer-{:032x}.pem", rand::random::<u128>()));
+    let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let checked = (|| -> Result<(), String> {
+        let encoded = fidont_pi::metadata::base64_encode(der);
+        let body = encoded.as_bytes().chunks(64)
+            .map(|line| std::str::from_utf8(line).unwrap()).collect::<Vec<_>>().join("\n");
+        writeln!(file, "-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----")
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        let (_, decoded) = verify_root(image, &path)?;
+        if decoded != der {
+            return Err("Non-canonical issuer certificate".into());
+        }
+        Ok(())
+    })();
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    checked
+}
+
 fn bind_root(store: &mut OfflineStore, path: &Path) -> Result<(), String> {
     let (cert_hash, der) = verify_root(store, path)?;
     fidont_pi::attestation::bind_external(store, &cert_hash, &der)
@@ -273,7 +295,7 @@ fn rebuild_release_store(image: &OfflineStore) -> Result<OfflineStore, String> {
     }
     let batch = image.get_attestation(AttestationId::Batch).map_err(err)?
         .ok_or("Release store has no provisioned batch attestation")?;
-    attestation::checked_packed_leaf(&batch, &guid)?;
+    let leaf = attestation::checked_packed_leaf(&batch, &guid)?;
     clean.set_attestation(AttestationId::Batch, Some(&batch)).map_err(err)?;
     if let Some(ent) = image.get_attestation(AttestationId::Enterprise).map_err(err)? {
         attestation::checked_packed_leaf(&ent, &guid)?;
@@ -282,10 +304,19 @@ fn rebuild_release_store(image: &OfflineStore) -> Result<OfflineStore, String> {
     // Legacy images without a profile get their issuer bound by the builder.
     if image.find(attestation::PACKED_PROFILE).map_err(err)?.is_some() {
         match attestation::read_profile(image) {
-            BatchProfile::Generated(cfg) => attestation::write_profile(&mut clean, cfg).map_err(err)?,
-            BatchProfile::External(root) => attestation::bind_external(
-                &mut clean, &Sha256::digest(&batch.certificate), &root,
-            )?,
+            BatchProfile::Generated(cfg) => {
+                // Generated identities are deterministic. Compare the signed leaf
+                // (including SPKI, issuer, AAGUID and signature) in its entirety.
+                let expected = attestation::generate_packed_attestation(cfg, &guid)?;
+                if leaf.as_ref() != Some(&expected.leaf_cert_der) {
+                    return Err("Generated profile disagrees with signed leaf".into());
+                }
+                attestation::write_profile(&mut clean, cfg).map_err(err)?;
+            }
+            BatchProfile::External(root) => {
+                check_bound_root(image, &root)?;
+                attestation::bind_external(&mut clean, &Sha256::digest(&batch.certificate), &root)?;
+            }
             _ => return Err("Invalid release profile".into()),
         }
     }

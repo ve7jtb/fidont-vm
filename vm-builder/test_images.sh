@@ -30,6 +30,7 @@ for arch in arm64 amd64; do
  for dir in home root tmp run var/tmp var/backups var/log; do
    test -z "$(sudo find "$work/mnt/$dir" -mindepth 1 -print -quit)"
  done
+ test "$(sudo grep -E '^[[:space:]]*FIDONT_CREDENTIAL_MANAGEMENT[[:space:]]*=' "$work/mnt/etc/default/fidont-pi")" = FIDONT_CREDENTIAL_MANAGEMENT=full
  sudo test ! -s "$work/mnt/etc/machine-id"
  sudo test ! -e "$work/mnt/var/lib/systemd/random-seed"
  private=$(sudo find "$work/mnt" -xdev \( -name 'ssh_host_*' -o -name 'scp_keys.bin' -o -name 'store.bin' \) -print)

@@ -181,6 +181,20 @@ def stage_units(backup, plan):
         plan["unit"] = digest(staged)
 
 
+def guest_credential_defaults(root):
+    """Normalize only disposable release images, never live upgrade settings."""
+    path = root.resolve() / "etc/default/fidont-pi"
+    if path.resolve() != path or not path.is_file():
+        raise ValueError("unexpected guest configuration path")
+    lines = [line for line in path.read_text().splitlines()
+             if not re.match(r"^\s*FIDONT_CREDENTIAL_MANAGEMENT\s*=", line)]
+    lines.append("FIDONT_CREDENTIAL_MANAGEMENT=full")
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / "fidont-pi"
+        staged.write_text("\n".join(lines) + "\n")
+        replace(staged, path, stat.S_IMODE(path.stat().st_mode), digest(staged))
+
+
 def guest_units(root):
     path = root.resolve() / VH
     if path.parent.resolve() != path.parent or path.is_symlink():
@@ -294,6 +308,7 @@ if __name__ == "__main__":
         root = Path(directory).resolve()
         if root == Path("/") or not root.is_mount():
             raise SystemExit("expected mounted guest root")
+        guest_credential_defaults(root)
         guest_units(root)
         verify_guest_units(root)
         sys.exit(0)

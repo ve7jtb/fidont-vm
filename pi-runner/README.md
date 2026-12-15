@@ -81,7 +81,8 @@ Scriptable REST endpoints:
 
 Adapted from [Tim Cappalli’s PR #1](https://github.com/ve7jtb/fidont-vm/pull/1).
 Set FIDONT_CREDENTIAL_MANAGEMENT in /etc/default/fidont-pi and restart fidont-pi.
-The default is off. Use read-only for inspection or full for inspection and changes.
+New VM images default to full. Raspberry Pi installations default to off.
+Use read-only for inspection or full for inspection and changes.
 Enable only on an isolated test system. Everyone who can reach the dashboard can use
 the selected access level. This setting applies only to the stored credentials API.
 It does not change dashboard authentication, factory reset, PIN policies, or host access.

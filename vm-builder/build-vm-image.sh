@@ -282,7 +282,7 @@ cat > "$ROOTFS/etc/default/fidont-pi" <<EOF
 # Modes: virtualhere | usbip
 # Profiles: composite (CTAPHID + CCID) | ccid | hid
 FIDONT_USB_MODE=virtualhere
-FIDONT_CREDENTIAL_MANAGEMENT=off
+FIDONT_CREDENTIAL_MANAGEMENT=full
 FIDONT_USB_PROFILE=composite
 FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
 FIDONT_CCID_SECURITY=optional

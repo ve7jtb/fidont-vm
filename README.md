@@ -74,6 +74,7 @@ Pick the archive matching your host CPU (`arm64` for Apple Silicon / ARM64 hosts
 - **Console Login**: username `root`, password `fidont`
 - **mDNS Hostname**: `fidont-vm.local`
 - **Web Dashboard**: `http://<guest-ip>:8080/` *(or `http://127.0.0.1:18080/` in UTM / QEMU user-net)* — no password required
+- **Stored credentials** — New VM images default to `FIDONT_CREDENTIAL_MANAGEMENT=full`. Anyone who can reach the dashboard can view, disable, enable or delete stored credentials through **Resident Keys → Manage credentials**. Keep the VM on a trusted network. To restrict access, set the value to `read-only` or `off` in `/etc/default/fidont-pi` and restart `fidont-pi`.
 
 ---
 

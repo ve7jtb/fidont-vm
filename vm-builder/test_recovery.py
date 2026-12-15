@@ -227,6 +227,24 @@ install_virtualhere() { :; }
             for name in state.FILES:
                 self.assertEqual((self.root / name).read_bytes(), name.encode())
 
+    def test_vm_credential_defaults(self):
+        root = Path(__file__).resolve().parents[1]
+        setting = "FIDONT_CREDENTIAL_MANAGEMENT="
+        for script, expected in (("vm-builder/build-vm-image.sh", "full"),
+                                 ("pi-runner/install-pi5.sh", "off")):
+            lines = (root / script).read_text().splitlines()
+            self.assertEqual([s for s in lines if s.startswith(setting)], [setting + expected])
+        config = self.root / "etc/default/fidont-pi"
+        for previous in ("", setting + "off", setting + "read-only\n " + setting + "off"):
+            config.write_text("FIDONT_UP_MODE=interactive\n" + previous)
+            for _ in range(2):
+                state.guest_credential_defaults(self.root)
+                self.assertEqual(config.read_text(), "FIDONT_UP_MODE=interactive\n" + setting + "full\n")
+        config.unlink()
+        config.symlink_to(self.store)
+        with self.assertRaisesRegex(ValueError, "guest configuration"):
+            state.guest_credential_defaults(self.root)
+
     def test_unit_migration(self):
         unit = self.root / state.VH
         old = "[Unit]\nAfter=network-online.target fidont-usb-gadget.service\n[Service]\nExecStart=/custom\n"

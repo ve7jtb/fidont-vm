@@ -89,16 +89,23 @@ require_root() {
 
 ensure_configfs() {
   local profile="$1"
-  modprobe libcomposite 2>/dev/null || true
+  case "$profile" in hid|ccid|composite) ;; *) return 1 ;; esac
+  modprobe libcomposite 2>/dev/null || [[ -d /sys/kernel/config/usb_gadget ]] || return 1
   if profile_has_hid "$profile"; then
-    modprobe usb_f_hid 2>/dev/null || true
+    modprobe usb_f_hid 2>/dev/null || [[ -d /sys/module/usb_f_hid || -d "$GADGET_DIR/functions/hid.usb0" ]] || return 1
   fi
   if profile_has_ccid "$profile"; then
-    modprobe usb_f_fs 2>/dev/null || true
+    # FunctionFS can be absent from /proc/filesystems until the first
+    # functions/ffs.* instance is created. A loaded driver is sufficient.
+    modprobe usb_f_fs 2>/dev/null || [[ -d /sys/module/usb_f_fs ]] ||
+      grep -qw functionfs /proc/filesystems || return 1
+    if [[ -e "$FFS_DIR" && ! -d "$FFS_DIR" ]]; then return 1; fi
+    if mountpoint -q "$FFS_DIR" && ! grep -qs " $FFS_DIR functionfs " /proc/mounts; then return 1; fi
   fi
   if ! grep -qs " /sys/kernel/config configfs " /proc/mounts; then
-    mount -t configfs none /sys/kernel/config 2>/dev/null || true
+    mount -t configfs none /sys/kernel/config 2>/dev/null || return 1
   fi
+  [[ -d /sys/kernel/config/usb_gadget && -w /sys/kernel/config/usb_gadget ]]
 }
 
 find_hardware_udc() {
@@ -248,7 +255,8 @@ unbind_udc() {
   bound="$(cat "$GADGET_DIR/UDC")" || return 1
   if [[ -n "$bound" ]]; then
     detach_vhci_loopback || return 1
-    echo "" > "$GADGET_DIR/UDC"
+    echo "" > "$GADGET_DIR/UDC" || return 1
+    echo "FIDONT_UDC_DISCONNECTED"
   fi
 }
 
@@ -436,8 +444,9 @@ teardown_gadget() {
   detach_vhci_loopback
   stop_owned_usbipd
 
-  if [[ -f "$GADGET_DIR/UDC" ]]; then
-    echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true
+  if [[ -f "$GADGET_DIR/UDC" && -n "$(cat "$GADGET_DIR/UDC")" ]]; then
+    echo "" > "$GADGET_DIR/UDC" || return 1
+    echo "FIDONT_UDC_DISCONNECTED"
   fi
 
   if grep -qs " ${FFS_DIR} functionfs " /proc/mounts; then
@@ -564,19 +573,10 @@ bind_udc_now() {
   echo "FIDOn't USB bound: mode=${mode} profile=${profile} udc=${udc} vid:pid=${USB_VID}:${USB_PID}"
 }
 
-start_mode() {
+# Resolve prerequisites without unbinding or changing runtime files.
+# start_mode supplies local variables for these three results.
+resolve_transport() {
   local mode="$1"
-  local profile
-  profile="$(get_active_profile)"
-  case "$profile" in
-    composite|ccid|hid) ;;
-    *)
-      echo "Invalid FIDONT_USB_PROFILE '${profile}' (expected 'composite', 'ccid', or 'hid')" >&2
-      exit 2
-      ;;
-  esac
-  echo "$profile" > "$PROFILE_FILE"
-
   if [[ "$mode" == "gadget" ]]; then
     if [[ -f /proc/device-tree/model ]] && tr -d '\0' < /proc/device-tree/model 2>/dev/null | grep -qiE "Pi [123] Model B"; then
       echo "Error: Hardware USB gadget mode is not supported on $(tr -d '\0' < /proc/device-tree/model) (use 'virtualhere' or 'usbip' mode)." >&2
@@ -589,20 +589,18 @@ start_mode() {
     fi
   fi
 
-  ensure_configfs "$profile"
-  teardown_gadget
-
-  local udc=""
-  local need_usbip_loopback="false"
-  local need_usbip_export="false"
+  udc=""
+  need_usbip_loopback="false"
+  need_usbip_export="false"
 
   case "$mode" in
     gadget)
-      udc="$(find_hardware_udc)"
+      udc="$(find_hardware_udc)" || return 1
       ;;
     virtualhere)
-      if [[ -x "$VH_BIN" ]] || command -v vhusbd >/dev/null 2>&1 || command -v vhusbdarm64 >/dev/null 2>&1 || command -v vhusbdx86_64 >/dev/null 2>&1; then
-        vh_start >/dev/null 2>&1 || true
+      if [[ ! -x "$VH_BIN" ]] && ! vh_unit >/dev/null; then
+        echo "VirtualHere server is unavailable" >&2
+        return 1
       fi
       modprobe dummy_hcd 2>/dev/null || true
       udc="$(find_virtual_udc || true)"
@@ -636,6 +634,33 @@ start_mode() {
     exit 1
   fi
 
+  if [[ "$need_usbip_loopback" == true ]]; then
+    command -v usbip >/dev/null || return 1
+  fi
+  if [[ "$udc" == usbip-vudc* ]]; then
+    command -v usbipd >/dev/null || return 1
+  fi
+  return 0
+}
+
+start_mode() {
+  local mode="$1"
+  local profile="${2:-$(get_active_profile)}"
+  case "$profile" in
+    composite|ccid|hid) ;;
+    *)
+      echo "Invalid FIDONT_USB_PROFILE '${profile}' (expected 'composite', 'ccid', or 'hid')" >&2
+      exit 2
+      ;;
+  esac
+  local udc need_usbip_loopback need_usbip_export
+  resolve_transport "$mode" || return 1
+  ensure_configfs "$profile" || return 1
+  teardown_gadget
+  echo "$profile" > "$PROFILE_FILE"
+  if [[ "$mode" == virtualhere ]]; then
+    vh_start || return 1
+  fi
   create_gadget "$profile"
   echo "$mode" > "$STATE_FILE"
   echo "$udc" > "$TARGET_UDC_FILE"
@@ -670,8 +695,7 @@ set_profile() {
     gadget|virtualhere|usbip) ;;
     *) echo "Select an active USB transport first" >&2; return 1 ;;
   esac
-  echo "$new_profile" > "$PROFILE_FILE"
-  start_mode "$cur_mode"
+  start_mode "$cur_mode" "$new_profile"
 }
 
 power_cycle() {
@@ -697,7 +721,6 @@ power_cycle() {
   unbind_udc || return 1
   # The control plane must reset CTAP after a real disconnect even if
   # reattachment fails. Earlier failures leave the original session intact.
-  echo "FIDONT_UDC_DISCONNECTED"
   sleep 1.2
   echo "$udc" > "$GADGET_DIR/UDC" || return 1
   if [[ "$udc" == usbip-vudc* ]]; then
@@ -740,6 +763,11 @@ case "$CMD" in
   gadget|virtualhere|usbip)
     require_root "$@"
     start_mode "$CMD"
+    ;;
+  preflight-mode)
+    require_root "$@"
+    resolve_transport "$2" || exit 1
+    ensure_configfs "${3:-$(get_active_profile)}" || exit 1
     ;;
   unbind-udc)
     require_root "$@"

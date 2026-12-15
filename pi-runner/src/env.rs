@@ -29,6 +29,10 @@ pub const OPENSK_FIRMWARE_VERSION: u64 = 260;
 
 const PAGE_SIZE: usize = 0x1000;
 const NUM_PAGES: usize = 64; // 256 KiB persistent flash image (plenty for PQ certs + 150 RKs)
+// Reserve a page for state changes, counters and sealing. Wasefire counts
+// four-byte words. The estimate includes the record header and alignment.
+const STORE_RESERVE: usize = PAGE_SIZE;
+const ESTIMATED_RECORD_BYTES: usize = 768;
 const STORE_BYTES: usize = PAGE_SIZE * NUM_PAGES;
 
 // Reserved in the pinned Pi layout. Hash logical records, independent of
@@ -359,21 +363,36 @@ pub struct PiEnv {
     hid: SharedHid,
     control: Arc<ControlState>,
     credential_revision: u128,
+    pub(crate) pending_provision: Option<vendor::PendingProvision>,
     soft_reset: bool,
 }
 
 impl PiEnv {
-    pub fn credential_revision(&self) -> u128 {
-        self.credential_revision
-    }
-
     pub fn new(
         store_path: Option<PathBuf>,
         hid: SharedHid,
         control: Arc<ControlState>,
     ) -> std::io::Result<Self> {
         let lock = store_path.as_deref().map(crate::lock_store).transpose()?.map(Arc::new);
-        Self::load(store_path, hid, control, lock)
+        Self::load(store_path, hid, control, lock, true)
+    }
+
+    /// Normal daemon launches never initialize a missing image.
+    pub fn open_existing(path: PathBuf, hid: SharedHid, control: Arc<ControlState>) -> std::io::Result<Self> {
+        let lock = Arc::new(crate::lock_store(&path)?);
+        Self::load(Some(path), hid, control, Some(lock), false)
+    }
+
+    pub(crate) fn ccid_session(&self) -> u64 {
+        self.control.ccid_session.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn credential_revision(&self) -> u128 {
+        self.credential_revision
+    }
+
+    pub fn discard_upload(&mut self) {
+        self.pending_provision = None;
     }
 
     /// Reconstruct CTAP while retaining ownership across the handoff.
@@ -381,7 +400,7 @@ impl PiEnv {
         if let Some(path) = &self.store_path {
             self.check_disk(path)?;
         }
-        Self::load(self.store_path.clone(), self.hid.clone(), self.control.clone(), self.store_lock.clone())
+        Self::load(self.store_path.clone(), self.hid.clone(), self.control.clone(), self.store_lock.clone(), false)
     }
 
     fn check_disk(&self, path: &Path) -> std::io::Result<()> {
@@ -393,8 +412,8 @@ impl PiEnv {
     }
 
     fn load(store_path: Option<PathBuf>, hid: SharedHid, control: Arc<ControlState>,
-            store_lock: Option<Arc<fs::File>>) -> std::io::Result<Self> {
-        let (storage, digest) = load_buffer_storage(store_path.as_deref())?;
+            store_lock: Option<Arc<fs::File>>, initialize: bool) -> std::io::Result<Self> {
+        let (storage, digest) = load_buffer_storage(store_path.as_deref(), initialize)?;
         let store = Store::new(storage).map_err(|(err, _)| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -417,6 +436,7 @@ impl PiEnv {
             hid,
             control,
             credential_revision: rand::random(),
+            pending_provision: None,
             soft_reset: false,
         };
         if env.store_path.is_some() && digest.is_none() {
@@ -450,7 +470,7 @@ impl PiEnv {
         let profile = verified_issuer
             .map(crate::attestation::BatchProfile::External)
             .unwrap_or(state.profile);
-        Ok(crate::metadata::metadata_for_profile(&info, &profile))
+        Ok(crate::metadata::verified_metadata(&info, &profile, &state.mtc))
     }
 
     /// OpenSK may perform several inserts and deletes per logical update. Only
@@ -459,6 +479,7 @@ impl PiEnv {
         &mut self,
         edit: impl FnOnce(&mut StagedStore) -> CtapResult<T>,
     ) -> CtapResult<T> {
+        self.pending_provision = None;
         let mut staged = StagedStore(self.store.clone(), false);
         let value = edit(&mut staged)?;
         if self.store_path.is_some() {
@@ -591,6 +612,10 @@ impl PiEnv {
         Ok(())
     }
 
+    fn free_store_bytes(&self) -> CtapResult<usize> {
+        Ok(self.store.capacity()?.remaining() * 4)
+    }
+
     pub fn snapshot(&self) -> AuthenticatorSnapshot {
         let aaguid = match self.find(keys::AAGUID) {
             Ok(Some(b)) if b.len() == 16 => format_uuid(&b),
@@ -630,6 +655,9 @@ impl PiEnv {
             firmware_version: OPENSK_FIRMWARE_VERSION,
             resident_keys,
             max_resident_keys,
+            store_free_bytes: self.free_store_bytes().unwrap_or(0),
+            remaining_credentials: max_resident_keys.saturating_sub(resident_keys)
+                .min(self.credential_capacity().unwrap_or(0)),
             pin_set,
             pin_retries_remaining,
             max_pin_retries,
@@ -665,7 +693,7 @@ fn buffer_options() -> BufferOptions {
     }
 }
 
-fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<(BufferStorage, Option<[u8; 32]>)> {
+fn load_buffer_storage(path: Option<&Path>, initialize: bool) -> std::io::Result<(BufferStorage, Option<[u8; 32]>)> {
     use sha2::{Digest, Sha256};
     let mut digest = None;
     let bytes = match path.map(fs::read).transpose() {
@@ -683,7 +711,7 @@ fn load_buffer_storage(path: Option<&Path>) -> std::io::Result<(BufferStorage, O
             digest = Some(Sha256::digest(&data).into());
             data.into_boxed_slice()
         }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        Err(e) if !initialize || e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => vec![0xff; STORE_BYTES].into_boxed_slice(),
     };
     Ok((BufferStorage::new(bytes, buffer_options()), digest))
@@ -709,6 +737,38 @@ impl Persist for StagedStore {
 }
 
 impl Persist for PiEnv {
+    fn credential_order_floor(&self) -> CtapResult<u64> {
+        if let Some(bytes) = self.find(crate::credentials::ORDER_KEY)? {
+            return Ok(u64::from_le_bytes(bytes.try_into()
+                .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?));
+        }
+        // Imported images predate the counter. Include hidden registrations
+        // when seeding it, without changing any stored credential.
+        Ok(crate::credentials::list(self)?.iter()
+            .map(|c| c.creation_order).max().unwrap_or(0))
+    }
+
+    fn write_credential_bytes(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
+        if !keys::CREDENTIALS.contains(&key) {
+            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
+        }
+        let order = crate::credentials::decode(value)
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?.creation_order;
+        let high = self.credential_order_floor()?.max(order);
+        self.edit_image(|image| {
+            image.insert(key, value)?;
+            image.insert(crate::credentials::ORDER_KEY, &high.to_le_bytes())?;
+            if image.0.capacity()?.remaining() * 4 < STORE_RESERVE {
+                return Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL);
+            }
+            Ok(())
+        })
+    }
+
+    fn credential_capacity(&self) -> CtapResult<usize> {
+        Ok(self.free_store_bytes()?.saturating_sub(STORE_RESERVE) / ESTIMATED_RECORD_BYTES)
+    }
+
     fn reset(&mut self) -> CtapResult<()> {
         self.edit_image(|image| {
             image.reset()?;
@@ -724,6 +784,16 @@ impl Persist for PiEnv {
     }
 
     fn insert(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
+        if keys::CREDENTIALS.contains(&key) {
+            let old = self.store.find(key)?;
+            let cost = |len: usize| 4 + len.next_multiple_of(4);
+            let reclaimed = old.as_ref().map_or(0, |bytes| cost(bytes.len()));
+            if cost(value.len()) > reclaimed
+                && self.free_store_bytes()? < STORE_RESERVE + cost(value.len()) - reclaimed
+            {
+                return Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL);
+            }
+        }
         self.edit_image(|image| image.insert(key, value))
     }
 

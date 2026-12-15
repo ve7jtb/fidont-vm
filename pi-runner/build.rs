@@ -109,6 +109,25 @@ roots = json.loads(pathlib.Path("../metadata/fidont_mds3_metadata.json").read_te
 for index, root in enumerate(roots[:2]):
     (out / f"root{index}.der").write_bytes(base64.b64decode(root, validate=True))
 assert len(roots) == 2
+# Build the verification table from exactly the anchors we publish.
+import hashlib
+if hashlib.sha256((out / "root0.der").read_bytes()).hexdigest() != "5f468ea04120261ba2707989b83b8eaf40ce690a51f2a2ac13e28a988497c1f2":
+    raise ValueError("Unrecognized MTC root")
+meta = pathlib.Path("../metadata")
+with (out / "mtc.rs").open("w") as table:
+    print("const TRUST: &[(&[u8], u64, u64, u64, &[u8], &[(u64, [u8;32])])] = &[", file=table)
+    for name, pin in [("mtc_batch_trust_anchor", "3f0cb95ab9e4f61ca07e6a8036811300f65c34b8fc00f6a52857cbf59c1d6909"),
+                      ("enterprise_mtc_trust_anchor", "e1fbd9ee57d945885b9032b620d9b7e9100773a311d178942acc9f1eccdfd61b")]:
+        anchor = json.loads((meta / (name+".json")).read_text())
+        if hashlib.sha256(json.dumps(anchor, sort_keys=True).encode()).hexdigest() != pin:
+            raise ValueError("Unrecognized MTC inventory")
+        def decode(s):
+            return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+        tree, = anchor["subtrees"]
+        keys = [(k["serial"], list(hashlib.sha256(decode(k["coseKey"])).digest())) for k in anchor["batchKeys"]]
+        print("(&%s,%d,%d,%d,&%s,&%s)," % (list(decode(anchor["caId"])), tree["logNumber"],
+              tree["start"], tree["end"], list(decode(tree["rootHash"])), keys), file=table)
+    print("];", file=table)
 "#])
         .status()
         .expect("Python required for reference issuers");

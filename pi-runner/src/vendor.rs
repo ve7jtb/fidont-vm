@@ -140,12 +140,81 @@ impl From<VendorConfigureResponse> for Value {
     }
 }
 
-fn process_vendor_configure(
-    env: &mut PiEnv,
+// OpenSK configure.py sends one 6000-byte prefix and one continuation.
+// Keep the complete request in RAM so neither keys nor identity are published
+// until the second approval and validation have both succeeded.
+pub(crate) struct PendingProvision {
     params: VendorConfigureParameters,
     channel: Channel,
+    started: std::time::Instant,
+    session: u64,
+}
+
+fn needs_continuation(bytes: &[u8]) -> bool {
+    if bytes.len() != 6000 {
+        return false;
+    }
+    match bytes {
+        [0x30, 0x82, hi, lo, ..] => usize::from(u16::from_be_bytes([*hi, *lo])) + 4 > bytes.len(),
+        [0xa0..=0xbf, ..] => matches!(
+            sk_cbor::reader::read_nested(bytes, Some(16)),
+            Err(sk_cbor::reader::DecoderError::IncompleteCborData)
+        ),
+        _ => false,
+    }
+}
+
+fn process_vendor_configure(
+    env: &mut PiEnv,
+    mut params: VendorConfigureParameters,
+    channel: Channel,
 ) -> CtapResult<VendorConfigureResponse> {
+    let invalid = Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER;
+    let session = env.ccid_session();
+    let pending = env.pending_provision.take();
     opensk::ctap::check_user_presence(env, channel)?;
+    if channel == Channel::Ccid && session != env.ccid_session() {
+        return Err(invalid);
+    }
+    // Older clients send an empty append as a no-op.
+    if pending.is_none() && params.cert_append.as_deref() == Some(&[]) {
+        params.cert_append = None;
+    }
+    if let Some(tail) = params.cert_append.take() {
+        let first = pending.ok_or(invalid)?;
+        if tail.is_empty()
+            || first.channel != channel
+            || (channel == Channel::Ccid && first.session != session)
+            || first.started.elapsed().as_secs() >= 120
+            || params.attestation_id.unwrap_or(AttestationId::Batch)
+                != first.params.attestation_id.unwrap_or(AttestationId::Batch)
+            || params.aaguid.is_some()
+            || params.attestation_material.is_some()
+            || params.disabled_credential_algorithms.is_some()
+            || params.disabled_preview_sign_algorithms.is_some()
+        {
+            return Err(invalid);
+        }
+        params = first.params;
+        let material = params.attestation_material.as_mut().ok_or(invalid)?;
+        material.certificate.extend_from_slice(&tail);
+    } else if params
+        .attestation_material
+        .as_ref()
+        .is_some_and(|m| needs_continuation(&m.certificate))
+    {
+        env.pending_provision = Some(PendingProvision {
+            params,
+            channel,
+            started: std::time::Instant::now(),
+            session,
+        });
+        return Ok(VendorConfigureResponse {
+            cert_programmed: false,
+            pkey_programmed: false,
+            aaguid_programmed: false,
+        });
+    }
 
     env.edit_image(|image| {
         let attestation_id = params.attestation_id.unwrap_or(AttestationId::Batch);
@@ -159,7 +228,26 @@ fn process_vendor_configure(
             aaguid_programmed: has_existing_aaguid,
         };
 
+        let replacing = params.attestation_material.is_some();
+        let effective_guid = params.aaguid.unwrap_or(image.aaguid()?);
         if let Some(data) = params.attestation_material {
+            if attestation_id == AttestationId::Enterprise {
+                // Enterprise material may be a raw certificate or an MTC descriptor.
+                if data.certificate.first() == Some(&0x30) {
+                    crate::attestation::validate_packed_identity(
+                        &data.wrapped_private_key,
+                        &data.certificate,
+                        &effective_guid,
+                    )
+                    .map_err(|_| invalid)?;
+                } else if opensk::ctap::mtc::ProvisionedMtcAttestation::from_bytes(
+                    &data.certificate,
+                )
+                .is_none()
+                {
+                    return Err(invalid);
+                }
+            }
             if has_existing_attestation {
                 image.set_attestation(attestation_id, None)?;
             }
@@ -171,28 +259,37 @@ fn process_vendor_configure(
             response.pkey_programmed = true;
         }
 
-        if let Some(extra_cert_bytes) = params.cert_append {
-            let mut current = image
-                .read_attestation_certificate_for_id(attestation_id)?
-                .ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
-            current.extend_from_slice(&extra_cert_bytes);
-            image.write_attestation_certificate_for_id(attestation_id, Some(&current))?;
-            response.cert_programmed = true;
+        let changed_guid = image.aaguid()? != effective_guid;
+        if changed_guid {
+            // A retained MTC proof includes the AAGUID. It cannot be reused for
+            // a new identity. Check the other role before committing either.
+            for role in [AttestationId::Batch, AttestationId::Enterprise] {
+                if replacing && attestation_id == role {
+                    continue;
+                }
+                if let Some(att) = image.get_attestation(role)? {
+                    if opensk::ctap::mtc::ProvisionedMtcAttestation::from_bytes(
+                        &att.certificate,
+                    ).is_some() {
+                        return Err(invalid);
+                    }
+                    crate::attestation::checked_packed_leaf(&att, &effective_guid)
+                        .map_err(|_| invalid)?;
+                }
+            }
         }
-
-        if attestation_id == AttestationId::Batch {
-            let current = image.get_attestation(attestation_id)?;
-            if current.as_ref().map(|v| &v.certificate)
-                != existing_attestation.as_ref().map(|v| &v.certificate)
-            {
+        if changed_guid || (replacing && attestation_id == AttestationId::Batch) {
+            let current = image.get_attestation(AttestationId::Batch)?;
+            if let Some(batch) = current.as_ref() {
+                crate::attestation::checked_packed_leaf(batch, &effective_guid)
+                    .map_err(|_| invalid)?;
+            }
+            if changed_guid || current != existing_attestation {
                 crate::attestation::clear_profile(image)?;
             }
         }
-        if let Some(aaguid_bytes) = params.aaguid {
-            if image.aaguid()? != aaguid_bytes {
-                crate::attestation::clear_profile(image)?;
-            }
-            image.set_aaguid(&aaguid_bytes)?;
+        if let Some(guid) = params.aaguid {
+            image.set_aaguid(&guid)?;
             response.aaguid_programmed = true;
         }
 

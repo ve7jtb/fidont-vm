@@ -16,7 +16,7 @@
 # Usage:
 #   sudo ./build-vm-image.sh --arch arm64 --out-dir $HOME/fidont-builds/dist \
 #     --fidont-bin $HOME/fidont-builds/dist/fidont-pi-arm64 --vh-bin /usr/local/sbin/vhusbdarm64 \
-#     --gadget-sh /usr/local/bin/fidont-usb-gadget.sh --store-bin /var/lib/fidont/store.bin
+#     --gadget-sh /usr/local/bin/fidont-usb-gadget.sh --store-bin "$HOME/fidont-builds/inputs/release-store.bin"
 
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
@@ -29,7 +29,7 @@ OUT_DIR="$BUILD_ROOT/dist"
 FIDONT_BIN=""
 VH_BIN=""
 GADGET_SH="/usr/local/bin/fidont-usb-gadget.sh"
-STORE_BIN="/var/lib/fidont/store.bin"
+STORE_BIN=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -72,6 +72,13 @@ case "$ARCH" in
     exit 2
     ;;
 esac
+
+if [[ -z "$STORE_BIN" || ! -f "$STORE_BIN" || -L "$STORE_BIN" || "$STORE_BIN" -ef /var/lib/fidont/store.bin ]]; then
+  echo "Provide --store-bin with a dedicated, provisioned VM release store" >&2
+  exit 1
+fi
+HOST_HELPER="${FIDONT_HOST_HELPER:-$OUT_DIR/fidont-provision-store-linux-$(dpkg --print-architecture)}"
+"$HOST_HELPER" --validate-release-store "$STORE_BIN"
 
 for f in "$FIDONT_BIN" "$GADGET_SH" "$VH_BIN"; do
   if [[ ! -f "$f" ]]; then
@@ -264,9 +271,8 @@ if [[ -f "$VH_BIN" ]]; then
   install -m 0755 "$VH_BIN" "$ROOTFS/usr/local/sbin/vhusbd"
   ln -sf vhusbd "$ROOTFS/usr/local/sbin/${VH_ARCH_LINK}"
 fi
-if [[ -f "$STORE_BIN" ]]; then
-  install -m 0600 "$STORE_BIN" "$ROOTFS/var/lib/fidont/store.bin"
-fi
+install -m 0600 "$STORE_BIN" "$ROOTFS/var/lib/fidont/store.bin"
+echo seeded > "$ROOTFS/var/lib/fidont/store.initialize"
 
 cat > "$ROOTFS/usr/local/etc/virtualhere/config.ini" <<'EOF'
 ServerName=FIDOnt VM
@@ -279,6 +285,7 @@ cat > "$ROOTFS/etc/default/fidont-pi" <<EOF
 # Modes: virtualhere | usbip
 # Profiles: composite (CTAPHID + CCID) | ccid | hid
 FIDONT_USB_MODE=virtualhere
+FIDONT_CREDENTIAL_MANAGEMENT=off
 FIDONT_USB_PROFILE=composite
 FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
 FIDONT_CCID_SECURITY=optional
@@ -415,6 +422,9 @@ mcopy -s -i "$ESP_IMG" "$WORK_DIR/esp_tree/"* ::/
 echo "    [${ARCH}] Rootfs directory size: $(du -sh "$ROOTFS" | awk '{print $1}')"
 truncate -s 1024M "$ROOT_IMG"
 mke2fs -q -t ext4 -L fidont-root -d "$ROOTFS" "$ROOT_IMG"
+debugfs -R "cat /var/lib/fidont/store.bin" "$ROOT_IMG" > "$WORK_DIR/guest-store.bin"
+cmp "$WORK_DIR/guest-store.bin" "$ROOTFS/var/lib/fidont/store.bin"
+"$HOST_HELPER" --validate-release-store "$WORK_DIR/guest-store.bin"
 
 # 1168 MiB GPT disk:
 #   1 MiB..129 MiB    (262144 sectors @ 2048):    EFI System Partition (128 MiB FAT32)

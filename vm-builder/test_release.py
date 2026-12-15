@@ -1,4 +1,5 @@
 """Offline regression tests for package-all.py using disposable builder outputs."""
+import io
 import lzma
 import shutil
 import importlib.util
@@ -60,12 +61,52 @@ class ReleaseTests(unittest.TestCase):
         self.records = {p.name: file_record(p) for p in self.dist.iterdir()}
         self.builder = {
             **self.source, "helpers": self.helpers, "artifacts": self.records, "applications": {"arm64": self.app},
-            "source_archive_sha256": "c"*64,
+            "schema_version": 2, "source_archive_sha256": "c"*64,
             "base_images": {"arm64": {"verified": True, "base_image_sha256": "e"*64}},
         }
-        self.ova.write_bytes(b"converted")
+        self.make_ova()
+        self.disk_check = self.enterContext(patch.object(pkg, "verify_ova_disk"))
         self.receipts = {}
         self.bind(self.ova, self.vmdk)
+
+    def make_ova(self, arch="arm64", ref="file1", size=4):
+        disk = self.ova.stem + "-disk1.vmdk"
+        files = {self.ova.stem + ".ovf": f"""
+<o:Envelope xmlns:o="http://schemas.dmtf.org/ovf/envelope/1"
+ xmlns:r="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData"
+ xmlns:v="http://www.vmware.com/schema/ovf">
+ <o:References><o:File o:id="file1" o:size="{size}" o:href="{disk}"/></o:References>
+ <o:DiskSection><o:Disk o:fileRef="{ref}" o:diskId="d" o:capacity="1168"
+ o:capacityAllocationUnits="byte * 2^20"
+ o:format="http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"/></o:DiskSection>
+ <o:VirtualSystem><o:Name>FIDOnt CTAP 2.3 ({arch})</o:Name>
+ <o:OperatingSystemSection v:osType="otherGuest"/>
+ <o:VirtualHardwareSection><o:Item><r:ResourceType>17</r:ResourceType>
+ <r:HostResource>ovf:/disk/d</r:HostResource></o:Item></o:VirtualHardwareSection>
+ </o:VirtualSystem></o:Envelope>""".encode(), disk: b"disk"}
+        files[self.ova.stem + ".mf"] = "".join(
+            f"SHA256({name})= {pkg.hashlib.sha256(data).hexdigest()}\n"
+            for name, data in files.items()).encode()
+        with tarfile.open(self.ova, "w") as archive:
+            for name, data in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+
+    def test_ova_requires_matching_contents_even_with_new_receipt(self):
+        self.ova.write_bytes(b"converted")
+        for options in (None, dict(arch="amd64"), dict(ref="wrong"), dict(size=3)):
+            if options:
+                self.make_ova(**options)
+            self.bind(self.ova, self.vmdk)
+            with self.assertRaisesRegex(RuntimeError, "OVA"):
+                self.run_manifest(self.ova)
+        self.disk_check.assert_not_called()
+        self.make_ova()
+        self.bind(self.ova, self.vmdk)
+        self.disk_check.side_effect = pkg.subprocess.CalledProcessError(1, "qemu-img")
+        with self.assertRaisesRegex(RuntimeError, "OVA"):
+            self.run_manifest(self.ova)
 
     def helper(self, arch):
         return b"FIDONT_PROVISION_IDENTITY=" + json.dumps(self.helpers[arch]).encode() + b"\0"
@@ -111,9 +152,17 @@ class ReleaseTests(unittest.TestCase):
         for name in ("fidont-pi-arm64", "fidont-provision-store-linux-arm64"):
             shutil.copyfile(self.dist / name, out / name)
             records[name] = file_record(out / name)
-        manifest = {**self.source, "applications": {"arm64": self.app},
+        archive = self.dist / "source.tar.gz"
+        archive.write_bytes(b"source")
+        manifest = {**self.source, "schema_version": 2,
+                    "source_archive_sha256": file_record(archive)["sha256"], "applications": {"arm64": self.app},
                     "helpers": {"arm64": self.helpers["arm64"]}, "base_images": {}, "artifacts": records}
         path = out / "BUILD_PROVENANCE.json"
+        for changes in ({"schema_version": 1}, {"source_archive_sha256": None},
+                        {"source_archive_sha256": "d"*64}):
+            path.write_text(json.dumps(manifest | changes))
+            with self.assertRaises(RuntimeError):
+                verify_outputs(out, True, False, self.source)
         for group in ("applications", "helpers"):
             path.write_text(json.dumps(manifest | {group: {"arm64": {}}}))
             with self.assertRaisesRegex(RuntimeError, "compiled markers"):
@@ -132,7 +181,41 @@ class ReleaseTests(unittest.TestCase):
         gate = script.index("verify_outputs(Path(")
         self.assertLess(script.index("guest-units"), gate)
         self.assertLess(gate, script.index("if $deploy; then"))
-        self.assertLess(gate, script.index("sudo systemctl stop fidont-pi"))
+        self.assertLess(gate, script.index("deploy_candidate "))
+        installer = (ROOT / "pi-runner/install-pi5.sh").read_text()
+        self.assertLess(installer.index("verify_helper(helper.read_bytes()"), installer.index("deploy_candidate "))
+        self.assertLess(installer.index("deploy_candidate "), installer.index('install -m 0755 "$runner"'))
+
+    def test_base_verification_requires_frozen_inputs(self):
+        from release_provenance import verify_outputs
+        out = self.dist / "out"
+        out.mkdir()
+        for name in self.records:
+            shutil.copyfile(self.dist / name, out / name)
+        archive = self.dist / "source.tar.gz"
+        archive.write_bytes(b"source")
+        base = self.dist / "base"
+        base.mkdir()
+        image = base / self.disk.name
+        image.write_bytes(b"base")
+        digest = file_record(image)["sha256"]
+        manifest = self.builder | {"helpers": {"arm64": self.helpers["arm64"]},
+                                   "source_archive_sha256": file_record(archive)["sha256"]}
+        path = out / "BUILD_PROVENANCE.json"
+        for record in ({}, {"verified": True, "base_image_sha256": digest},
+                       {"verified": False, "base_image_sha256": digest}):
+            manifest["base_images"]["arm64"] = record
+            path.write_text(json.dumps(manifest))
+            with self.assertRaises(RuntimeError):
+                verify_outputs(out, True, True, self.source)
+        verify_outputs(out, True, True, self.source, True)
+        record["verified"] = True
+        path.write_text(json.dumps(manifest))
+        (base / "BASE_IMAGES.sha256").write_text(f"{digest}  {image.name}\n")
+        verify_outputs(out, True, True, self.source)
+        image.write_bytes(b"changed")
+        with self.assertRaises(RuntimeError):
+            verify_outputs(out, True, True, self.source)
 
     def test_ignored_source(self):
         import subprocess
@@ -176,6 +259,11 @@ class ReleaseTests(unittest.TestCase):
         digest = "a" * 64
         evidence = (f"batch {guid} {digest} {anchor['caId']} {key['serial']} "
                     f"{sub['start']} {sub['end']} {sub['rootHash']} {key['coseKey']}")
+        enterprise = live["mtcTrustAnchors"][1]
+        sub = enterprise["subtrees"][0]
+        serial = (sub["logNumber"] << 48) + sub["start"]
+        evidence += (f"\nenterprise {guid} {digest} {enterprise['caId']} {serial} "
+                     f"{sub['start']} {sub['end']} {sub['rootHash']} {key['coseKey']}")
         return {"statement": live, "store_sha256": digest}, evidence
 
     def test_metadata_set_transaction(self):
@@ -270,11 +358,15 @@ class ReleaseTests(unittest.TestCase):
         check(folder, envelope, evidence=evidence)
         with self.assertRaisesRegex(ValueError, "requires matching"):
             check(folder, live, write=True)
+        batch, enterprise = evidence.splitlines()
+        for incomplete in (batch, enterprise, batch + "\n" + batch):
+            with self.assertRaises(ValueError):
+                check(folder, envelope, evidence=incomplete)
         for field in (1, 2, 6, 7, 8):
-            bad = evidence.split()
+            bad = batch.split()
             bad[field] = "0" * len(bad[field])
             with self.assertRaises(ValueError):
-                check(folder, envelope, write=True, evidence=" ".join(bad))
+                check(folder, envelope, write=True, evidence=" ".join(bad) + "\n" + enterprise)
         live["aaguid"] = "11111111-1111-1111-1111-111111111111"
         live["authenticatorGetInfo"]["aaguid"] = "1" * 32
         with self.assertRaisesRegex(ValueError, "different store or AAGUID"):
@@ -338,6 +430,30 @@ class ReleaseTests(unittest.TestCase):
         self.records[self.compressed.name] = file_record(self.compressed)
         with self.assertRaisesRegex(RuntimeError, "SHA-256"):
             self.run_manifest(self.compressed)
+
+    def test_zip_needs_matching_machine_configuration(self):
+        for kind, disk, sub in (("utm", self.disk, "Data/"), ("vmwarevm", self.vmdk, "")):
+            path = self.dist / f"FIDOnt-CTAP23-arm64.{kind}.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                z.write(disk, path.stem + "/" + sub + disk.name)
+            self.bind(path, disk)
+            with self.assertRaisesRegex(RuntimeError, "layout"):
+                self.run_manifest(path)
+        with patch.object(pkg.subprocess, "run"), patch.object(pkg, "OVFTOOL", self.exe):
+            vm, _ = pkg.build_vmware_and_ova(self.dist, "arm64")
+        self.bind(vm, self.vmdk)
+        self.assertTrue(self.run_manifest(vm)["provenance_verified"])
+        for path, disk in [(pkg.build_utm_bundle(self.dist, "arm64"), self.disk), (vm, self.vmdk)]:
+            with zipfile.ZipFile(path) as z:
+                contents = [(n, z.read(n)) for n in z.namelist()]
+            with zipfile.ZipFile(path, "w") as z:
+                for n, data in contents:
+                    if n.endswith((".vmx", ".plist")):
+                        data = data.replace(disk.name.encode(), b"other.img")
+                    z.writestr(n, data)
+            self.bind(path, disk)
+            with self.assertRaisesRegex(RuntimeError, "configuration"):
+                self.run_manifest(path)
 
     def test_wrong_embedded_disk_even_with_matching_receipt(self):
         utm = self.dist / "FIDOnt-CTAP23-arm64.utm.zip"

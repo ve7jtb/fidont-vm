@@ -66,6 +66,16 @@ fn offline_migration_and_verified_external_root() {
     )
     .unwrap();
     env.install_packed(&generated).unwrap();
+    let before_change = fs::read(&migrated).unwrap();
+    let mut request = vec![0x40, 0xa1, 0x01, 0x50];
+    request.extend_from_slice(&[9; 16]);
+    let reply = fidont_pi::vendor::process_vendor_command(
+        &mut env, &request, opensk::ctap::Channel::Ccid,
+    ).unwrap();
+    assert_eq!(reply, [opensk::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER as u8]);
+    assert_eq!(env.aaguid().unwrap(), [0; 16]);
+    assert_eq!(read_profile(&env).name(), "generated");
+    assert_eq!(fs::read(&migrated).unwrap(), before_change);
     {
         use opensk::api::persist::AttestationId::Batch;
         let bad = dir.join("bad.bin");
@@ -130,6 +140,14 @@ fn offline_migration_and_verified_external_root() {
     assert!(!bind().status.success());
     assert_eq!(before, fs::read(&migrated).unwrap());
     pem(&generated.root_cert_der);
+    let saved = fs::read(&migrated).unwrap();
+    for args in [vec!["--out"], vec!["--out", "--store"], vec!["--out", ""],
+                 vec!["--classical-key-cbor"], vec!["--root-pem", "duplicate"]] {
+        let result = Command::new(tool).arg("--store").arg(&migrated)
+            .arg("--root-pem").arg(&root).args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert_eq!(fs::read(&migrated).unwrap(), saved);
+    }
     let output = bind();
     assert!(
         output.status.success(),
@@ -456,4 +474,249 @@ fn validation_never_creates_or_repairs_scp_identity() {
     assert!(validate());
     assert_eq!(fs::read(&file).unwrap(), bytes);
     fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn atomic_batch_upload_and_effective_guid() {
+    use opensk::ctap::{Channel, cbor_write};
+    use sk_cbor::Value;
+    let cfg = PackedAttestationConfig {
+        batch_key: BatchKeyAlg::P256,
+        cert_sig: CertSigAlg::P256,
+    };
+    let pair = generate_packed_attestation(cfg, &[9; 16]).unwrap();
+    let mut bundle = vec![];
+    cbor_write(
+        Value::map(vec![
+            (
+                Value::text_string("cKey".into()),
+                Value::byte_string(pair.ckey_bytes.clone()),
+            ),
+            (
+                Value::text_string("cX5c".into()),
+                Value::byte_string(pair.leaf_cert_der.clone()),
+            ),
+            (
+                Value::text_string("x5c".into()),
+                Value::byte_string(vec![0u8; 6400]),
+            ),
+        ]),
+        &mut bundle,
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("fidont-upload-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (name, cert, guid) in [
+        ("broken", &bundle[..6000], 9),
+        ("split", &bundle[..6000], 9),
+        ("whole", &bundle[..], 9),
+        ("unchanged", &pair.leaf_cert_der[..], 0),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, vec![0xff; 32 * 4096]).unwrap();
+        let mut env = PiEnv::new(
+            Some(path.clone()),
+            SharedHid::new(MemoryHidTransport::default()),
+            Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new())),
+        )
+        .unwrap();
+        let mut data = vec![0x40];
+        let n = Value::unsigned;
+        cbor_write(
+            Value::map(vec![
+                (n(1), Value::byte_string(vec![guid; 16])),
+                (
+                    n(2),
+                    Value::map(vec![
+                        (n(1), Value::byte_string(cert.to_vec())),
+                        (n(2), Value::byte_string(pair.ckey_bytes.clone())),
+                    ]),
+                ),
+                (n(4), n(1)),
+            ]),
+            &mut data,
+        )
+        .unwrap();
+        let original = fs::read(&path).unwrap();
+        let r = fidont_pi::vendor::process_vendor_command(&mut env, &data, Channel::Ccid).unwrap();
+
+        if name == "unchanged" {
+            assert_eq!(r[0], 2);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            continue;
+        }
+        assert_eq!(r[0], 0);
+        if cert.len() == 6000 {
+            assert_eq!(fs::read(&path).unwrap(), original);
+            let mut tail = vec![0x40];
+            let end = if name == "broken" {
+                vec![0]
+            } else {
+                bundle[6000..].to_vec()
+            };
+            cbor_write(
+                Value::map(vec![(n(3), Value::byte_string(end)), (n(4), n(1))]),
+                &mut tail,
+            )
+            .unwrap();
+            let mut append = || {
+                fidont_pi::vendor::process_vendor_command(&mut env, &tail, Channel::Ccid).unwrap()
+                    [0]
+            };
+            assert_eq!(append(), if name == "broken" { 2 } else { 0 });
+            assert_eq!(append(), 2);
+            if name == "broken" {
+                assert_eq!(fs::read(&path).unwrap(), original);
+                continue;
+            }
+        }
+        assert_eq!(env.aaguid().unwrap(), [9; 16]);
+        drop(env);
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+                .arg("--store")
+                .arg(&path)
+                .args(["--prepare-deployment", "--out"])
+                .arg(dir.join(format!("{name}.out")))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reject_batch_guid_change_with_existing_enterprise_certificate() {
+    use opensk::ctap::{Channel, cbor_write};
+    use sk_cbor::Value;
+    let mut env = PiEnv::new(
+        None,
+        SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new())),
+    )
+    .unwrap();
+    let n = Value::unsigned;
+    let bytes = Value::byte_string;
+    for (role, guid) in [(2, 1), (1, 2)] {
+        let pair = generate_packed_attestation(
+            PackedAttestationConfig {
+                batch_key: BatchKeyAlg::P256,
+                cert_sig: CertSigAlg::P256,
+            },
+            &[guid; 16],
+        )
+        .unwrap();
+        let mut data = vec![0x40];
+        cbor_write(
+            Value::map(vec![
+                (n(1), bytes(vec![guid; 16])),
+                (
+                    n(2),
+                    Value::map(vec![
+                        (n(1), bytes(pair.leaf_cert_der)),
+                        (n(2), bytes(pair.ckey_bytes)),
+                    ]),
+                ),
+                (n(4), n(role)),
+            ]),
+            &mut data,
+        )
+        .unwrap();
+        let r = fidont_pi::vendor::process_vendor_command(&mut env, &data, Channel::Ccid).unwrap();
+        assert_eq!(r[0], if role == 2 { 0 } else { 2 });
+    }
+    assert_eq!(env.aaguid().unwrap(), [1; 16]);
+}
+
+#[test]
+fn disabled_record_survives_upgrade_and_rollback() {
+    use fidont_pi::credentials::{self, CredentialAction};
+    use opensk::ctap::data_formats::{PublicKeyCredentialSource, PublicKeyCredentialType};
+    fn stored(id: u8, rp: &str) -> Vec<u8> {
+        let source = PublicKeyCredentialSource {
+            key_type: PublicKeyCredentialType::PublicKey,
+            credential_id: vec![id; 32],
+            wrapped_private_key: sk_cbor::cbor_array![
+                sk_cbor::cbor_int!(-49),
+                sk_cbor::cbor_bytes!(vec![7; 32])
+            ],
+            rp_id: rp.into(),
+            user_handle: vec![id],
+            user_display_name: Some("Alice".into()),
+            cred_protect_policy: None,
+            creation_order: u64::from(id),
+            user_name: Some("alice@example.com".into()),
+            user_icon: None,
+            cred_blob: None,
+            large_blob_key: Some(vec![0; 32]),
+            third_party_payment: false,
+        };
+        let mut out = Vec::new();
+        opensk::ctap::cbor_write(source.into(), &mut out).unwrap();
+        out
+    }
+
+    let dir = std::env::temp_dir().join(format!("fidont-rollback-{}", std::process::id()));
+    let state = dir.join("var/lib/fidont");
+    fs::create_dir_all(&state).unwrap();
+    let path = state.join("store.bin");
+    let open = || {
+        PiEnv::new(
+            Some(path.clone()),
+            SharedHid::new(MemoryHidTransport::default()),
+            Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new())),
+        )
+        .unwrap()
+    };
+    {
+        let mut env = open();
+        env.insert(1700, &stored(1, "a.example")).unwrap();
+        env.manage_credential(&[1; 32], CredentialAction::Disable)
+            .unwrap();
+    }
+    let original = fs::read(&path).unwrap();
+    let helper = env!("CARGO_BIN_EXE_fidont-provision-store");
+    let inspected = Command::new(helper).arg("--store").arg(&path).output().unwrap();
+    assert!(inspected.status.success());
+    assert!(String::from_utf8(inspected.stdout).unwrap()
+        .contains("active=0, disabled=1, total=1, release_eligible=false"));
+    let refused = Command::new(helper).arg("--validate-release-store").arg(&path).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("active or disabled"));
+    for action in ["migrate", "rollback"] {
+        assert!(
+            Command::new("python3")
+                .args([
+                    "-B",
+                    "-c",
+                    r#"
+import sys, subprocess
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import deploy_state as d
+root, tool, action = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+backup = root / "backup"
+if action == "migrate":
+    (root / "usr/local/bin").mkdir(parents=True)
+    subprocess.run([tool, "--initialize-scp", root/d.SCP], check=True)
+    d.prepare(root, backup, "old", "current", tool, tool, "scripts/fidont-usb-gadget.sh")
+d.apply(root, backup, action == "rollback")
+"#
+                ])
+                .arg(&dir)
+                .args([helper, action])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let env = open();
+        let list = credentials::list(&env).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].credential_id, [1; 32]);
+        assert!(!list[0].enabled);
+        assert_eq!(env.iter_credentials().unwrap().count(), 0);
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::remove_dir_all(dir).unwrap();
 }

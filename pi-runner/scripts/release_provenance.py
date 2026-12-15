@@ -148,7 +148,23 @@ def bundle_inventory(root):
             for p in sorted(root.rglob("*")) if p.is_file() and p != root / "BUILD_PROVENANCE.json"}
 
 
-def verify_outputs(out, native_only, images, source):
+def verify_builder_inputs(manifest, allow_unverified=False):
+    if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 2:
+        raise RuntimeError("Unsupported builder schema")
+    if not isinstance(manifest.get("source_archive_sha256"), str) or not re.fullmatch("[0-9a-f]{64}", manifest["source_archive_sha256"]):
+        raise RuntimeError("Missing builder source archive SHA-256")
+    bases = manifest.get("base_images")
+    if not isinstance(bases, dict) or not set(bases) <= set(TARGETS):
+        raise RuntimeError("Invalid base inventory")
+    for arch, base in bases.items():
+        if (not isinstance(base, dict) or type(base.get("verified")) is not bool
+                or (not base["verified"] and not allow_unverified)
+                or not isinstance(base.get("base_image_sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", base["base_image_sha256"])):
+            raise RuntimeError(f"Missing verified {arch} base image digest")
+
+
+def verify_outputs(out, native_only, images, source, allow_unverified=False):
     """Reopen the completed manifest and artifacts before touching the service."""
     manifest = json.loads((out / "BUILD_PROVENANCE.json").read_text())
     targets = {"arm64"} if native_only else set(TARGETS)
@@ -162,6 +178,23 @@ def verify_outputs(out, native_only, images, source):
             or set(manifest["base_images"]) != (targets if images else set())
             or set(manifest["artifacts"]) != expected):
         raise RuntimeError("Incomplete build outputs")
+    verify_builder_inputs(manifest, allow_unverified)
+    archive = file_record(out.parent / "source.tar.gz")
+    if not archive["size_bytes"] or archive["sha256"] != manifest["source_archive_sha256"]:
+        raise RuntimeError("Source archive fingerprint mismatch")
+    if images:
+        folder = out.parent / "base"
+        pins = folder / "BASE_IMAGES.sha256"
+        lines = pins.read_text().splitlines() if pins.is_file() else []
+        for arch, base in manifest["base_images"].items():
+            name = f"fidont-ctap23-{arch}.qcow2"
+            record = file_record(folder / name)
+            if not record["size_bytes"] or base["base_image_sha256"] != record["sha256"]:
+                raise RuntimeError(f"{arch} base image fingerprint mismatch")
+            if base["verified"] != pins.is_file() or (base["verified"] and not any(
+                    re.fullmatch(record["sha256"] + r" [ *](?:\./)?" + re.escape(name), line, re.I)
+                    for line in lines)):
+                raise RuntimeError(f"{arch} base image verification mismatch")
     identity = {k: source[k] for k in ("fidont_vm_version", "fidont_vm_commit", "opensk_commit",
                 "source_sha256", "vendor_sha256", "rust_toolchain", "cargo_lock_sha256", "source_dirty")}
     check_sources(manifest, identity)

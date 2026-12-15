@@ -103,6 +103,17 @@ class Recovery(unittest.TestCase):
         self.assertFalse(config.exists())
         self.assertEqual(self.binary.read_bytes(), b"new")
 
+    def test_upgrade_never_recreates_missing_identity(self):
+        for name in (state.STORE, state.SCP):
+            path = self.root / name
+            original = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "restore"):
+                state.prepare(self.root, self.root / "missing", "old", "new", None, None, None)
+            self.assertFalse(path.exists())
+            self.assertFalse((self.root / "missing").exists())
+            path.write_bytes(original)
+
     def test_first_boot(self):
         scp = self.root / state.SCP
         self.store.unlink()

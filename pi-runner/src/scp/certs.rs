@@ -12,7 +12,7 @@ use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem1024, MlKem768, Seed as Ke
 use p256::SecretKey as P256SecretKey;
 use p256::ecdsa::{
     Signature as EcdsaSig, SigningKey as EcdsaSigningKey, VerifyingKey as EcdsaVerifyingKey,
-    signature::{Signer as _, Verifier as _},
+    signature::Verifier as _,
 };
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use rand::rngs::OsRng;
@@ -116,6 +116,21 @@ impl ScpKeySeeds {
         OsRng.fill_bytes(&mut s.sd_mlkem1024);
         OsRng.fill_bytes(&mut s.sd_hybrid_kem_xor);
         s
+    }
+
+    pub fn load_existing(path: &Path) -> io::Result<Self> {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("Expected a regular SCP identity file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path.metadata()?.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Self::from_bytes(&fs::read(path)?)
+            .ok_or_else(|| io::Error::other("Invalid SCP identity, restore the original file"))
     }
 
     pub fn load_or_create(path: Option<&Path>) -> io::Result<Self> {

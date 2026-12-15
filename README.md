@@ -336,10 +336,12 @@ Core CTAP 2.3 authenticator crates (`opensk`, `sk-cbor`, `ml-dsa`, `fn-dsa`) are
    ```
 2. **Build `arm64` and `amd64` VM Disk Images** (on a Debian Trixie host with `mmdebstrap`, `qemu-utils`, and `qemu-user-static`):
    ```bash
-   sudo ./vm-builder/build-vm-image.sh --arch arm64 --out-dir ./dist
-   sudo ./vm-builder/build-vm-image.sh --arch amd64 --out-dir ./dist
+   # Use a fresh dedicated attestation store with no PIN or user credentials.
+   # Place the host-native fidont-provision-store-linux-<arch> in ./dist.
+   sudo ./vm-builder/build-vm-image.sh --arch arm64 --out-dir ./dist --store-bin ./release-store.bin
+   sudo ./vm-builder/build-vm-image.sh --arch amd64 --out-dir ./dist --store-bin ./release-store.bin
    ```
-3. **Package a release** using Python 3.11+ and VMware OVF Tool. Use the complete
+3. **Package a release** using Python 3.11+, VMware OVF Tool, `qemu-img` and `mcopy` (mtools). Use the complete
    Touchly2 run's `out/` directory as `dist/`, including the raw disks, binaries
    and `BUILD_PROVENANCE.json`. The standalone image builder in step 2 creates
    development disks without this provenance. To include offline archives,

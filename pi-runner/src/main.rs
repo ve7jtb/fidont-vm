@@ -23,6 +23,39 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Only installation and VM packaging issue this single-use authorization.
+// Create the image first so a crash before seed creation can be resumed.
+fn initialize_state(store: &std::path::Path, seeds: &std::path::Path) -> std::io::Result<()> {
+    use std::fs;
+    let marker = store.with_extension("initialize");
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    if !marker.symlink_metadata()?.is_file() || seeds != store.with_file_name("scp_keys.bin") {
+        return Err(std::io::Error::other("Unexpected initialization paths"));
+    }
+    match fs::read_to_string(&marker)?.trim() {
+        "fresh" if !seeds.try_exists()? && !store.try_exists()? => {
+            let _lock = fidont_pi::lock_store(store)?;
+            fidont_pi::publish_private(store, true, |out| {
+                use std::io::Write;
+                out.write_all(&vec![0xff; 64 * 4096])
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(std::io::Error::other)?;
+        }
+        "fresh" | "seeded" if store.symlink_metadata()?.is_file() => {}
+        _ => {
+            return Err(std::io::Error::other(
+                "Invalid first boot state, restore original files",
+            ));
+        }
+    }
+    ScpKeySeeds::load_or_create(Some(seeds))?;
+    fs::remove_file(marker)?;
+    fs::File::open(store.parent().unwrap())?.sync_all()
+}
+
 struct Args {
     hid_device: PathBuf,
     ccid_ffs_dir: Option<PathBuf>,
@@ -320,6 +353,44 @@ fn apply_pending_packed_attestation(
     outcome
 }
 
+// Linux can report POLLHUP on the old HID fd after configfs has already
+// rebound the controller. Several successive fds may hang up during
+// enumeration. Stop coalescing on the first host packet or at the deadline.
+#[derive(Default)]
+struct HidRebind {
+    pending_until: Option<Instant>,
+}
+
+impl HidRebind {
+    fn reset_completed(&mut self, now: Instant) {
+        self.pending_until = Some(now + Duration::from_secs(2));
+    }
+
+    fn received(&mut self) {
+        self.pending_until = None;
+    }
+
+    fn already_reset(&self, now: Instant) -> bool {
+        self.pending_until.is_some_and(|deadline| now < deadline)
+    }
+}
+
+#[test]
+fn delayed_hid_hangup_belongs_to_only_one_reset() {
+    let mut rebind = HidRebind::default();
+    let now = Instant::now();
+    let delayed = now + Duration::from_millis(202);
+    assert!(!rebind.already_reset(now));
+    rebind.reset_completed(now);
+    assert!(rebind.already_reset(delayed));
+    assert!(rebind.already_reset(now + Duration::from_millis(404)));
+    assert!(rebind.already_reset(now + Duration::from_millis(606)));
+    rebind.reset_completed(now);
+    rebind.received();
+    assert!(!rebind.already_reset(delayed));
+    rebind.reset_completed(now);
+    assert!(!rebind.already_reset(now + Duration::from_secs(3)));
+}
 /// Dashboard credential management. Wait briefly for CTAP, then fail rather
 /// than queue: a request waiting for touch can hold the lock for 30 s, and the
 /// HTTP server is single-threaded.
@@ -354,21 +425,67 @@ fn install_credential_management(
                 fidont_pi::credentials::CredentialError::Stale,
             ));
         }
-        // The pinned OpenSK command dispatcher clears pending assertion
-        // and enumeration cursors on GetInfo, preserving reset permission.
-        // Direct ctap.get_info() skips dispatch and would leave slot references.
-        if ctap.process_apdu_cbor(&[0x04]).first() != Some(&0) {
+        if ctap.has_channel_lock() {
             return Err(CredentialRequestError::Busy);
         }
+        // Plan, commit and retire cursors under one CTAP guard. A refused,
+        // failed or idempotent request must leave the host session untouched.
         let changed = ctap
             .env()
             .manage_credential(id, action)
             .map_err(CredentialRequestError::Refused)?;
-        if changed && let Some(ctrl) = ctrl.upgrade() {
+        if !changed {
+            return Ok(false);
+        }
+        ctap.state().invalidate_credential_cursors();
+        if let Some(ctrl) = ctrl.upgrade() {
             ctrl.publish_authenticator(&mut ctap, None);
         }
         Ok(changed)
     });
+}
+
+// A deferred installation is complete only after a different boot, a
+// published GetInfo and a working controller with the selected endpoints.
+fn finish_deferred_install(control: &ControlState) -> std::io::Result<bool> {
+    use std::{fs, path::Path};
+    let pending = Path::new("/var/lib/fidont/.install-pending");
+    let phase = fs::read_to_string(pending.join("phase"))?;
+    let Some(previous) = phase.trim().strip_prefix("reboot-") else {
+        return Ok(true);
+    };
+    if fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim() == previous {
+        return Ok(true);
+    }
+    let mode = fs::read_to_string("/run/fidont-usb-mode")?;
+    let profile = fs::read_to_string("/run/fidont-usb-profile")?;
+    if !matches!(mode.trim(), "gadget" | "usbip" | "virtualhere")
+        || (profile.trim() != "ccid" && !control.hid_connected.load(Ordering::Relaxed))
+        || (profile.trim() != "hid" && !control.ccid_connected.load(Ordering::Relaxed))
+        || control.committed_state().get_info.is_none()
+        || !std::process::Command::new("/usr/local/bin/fidont-usb-gadget.sh")
+            .args(["verify-mode", mode.trim(), profile.trim()])
+            .status()?
+            .success()
+    {
+        return Ok(false);
+    }
+    if fs::read_to_string(pending.join("phase"))? != phase {
+        return Ok(true);
+    }
+    fs::remove_file(pending.join("phase"))?;
+    fs::remove_dir(pending)?;
+    control.push_log("First boot verified".to_string());
+    Ok(true)
+}
+
+fn cold_boot_failed(control: &ControlState, err: std::io::Error) -> ! {
+    // Stop both transports before releasing the CTAP guard. systemd retries
+    // startup with strict existing-state checks instead of serving old RAM.
+    let reason = format!("Cold boot failed, suspending authenticator: {err}");
+    eprintln!("{reason}");
+    control.push_log(reason);
+    std::process::exit(1)
 }
 
 fn main() {
@@ -394,9 +511,10 @@ fn main() {
             .unwrap_or_else(|| std::path::Path::new("/var/lib/fidont"))
             .join("scp_keys.bin")
     });
-    let scp_seeds = ScpKeySeeds::load_or_create(Some(&scp_keys_path)).unwrap_or_else(|e| {
+    let scp_seeds = initialize_state(&args.store_path, &scp_keys_path)
+        .and_then(|_| ScpKeySeeds::load_existing(&scp_keys_path)).unwrap_or_else(|e| {
         eprintln!(
-            "Cannot initialize persistent SCP identity at {}: {e}",
+            "Cannot open persistent SCP identity at {}: {e}. Check the mount and restore the original state before restarting.",
             scp_keys_path.display()
         );
         std::process::exit(1)
@@ -424,8 +542,8 @@ fn main() {
         let env = if let Some(previous) = previous {
             previous.reopen()?
         } else {
-            PiEnv::new(
-                Some(store_path.clone()),
+            PiEnv::open_existing(
+                store_path.clone(),
                 hid_for_build.clone(),
                 ctrl_for_build.clone(),
             )?
@@ -437,9 +555,14 @@ fn main() {
         Ok(ctap)
     };
 
-    let ctap_shared = Arc::new(Mutex::new(
-        build_ctap(None).expect("failed to initialize persistent store"),
-    ));
+    let initial = build_ctap(None).unwrap_or_else(|err| {
+        eprintln!(
+            "Cannot open authenticator store {}: {err}. Check the mount and restore the original state before restarting.",
+            args.store_path.display()
+        );
+        std::process::exit(1)
+    });
+    let ctap_shared = Arc::new(Mutex::new(initial));
 
     // Immediate non-blocking persistence hook for POST /api/algorithms: if CTAP is idle,
     // writes to flash synchronously and propagates any storage error to the HTTP caller.
@@ -502,8 +625,24 @@ fn main() {
         )
     });
 
+    if args.store_path == std::path::Path::new("/var/lib/fidont/store.bin")
+        && std::path::Path::new("/var/lib/fidont/.install-pending/phase").is_file()
+        && _http_handle.is_some()
+    {
+        let monitor = control.clone();
+        thread::spawn(move || {
+            for _ in 0..60 {
+                if matches!(finish_deferred_install(&monitor), Ok(true)) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+            monitor.push_log("First boot health check pending. Rerun the installer.".to_string());
+        });
+    }
     let mut legacy = LegacyFrame::default();
     let mut had_connected = hid.is_connected();
+    let mut rebind = HidRebind::default();
     control.push_log(format!(
         "[fidont-pi] Ready (hid={}, ccid={}, store={}, up_mode={}, ccid_policy={})",
         args.hid_device.display(),
@@ -544,7 +683,7 @@ fn main() {
                 .persist()
                 .reset()
                 .map_err(|e| format!("{e:?}"))
-                .and_then(|_| build_ctap(Some(ctap.env())).map_err(|e| e.to_string()))
+                .map(|_| build_ctap(Some(ctap.env())).unwrap_or_else(|e| cold_boot_failed(&control, e)))
                 .and_then(|fresh| {
                     *ctap = fresh;
                     let store = ctap.env().persist();
@@ -565,13 +704,19 @@ fn main() {
             control.record_event(&format!("Credential & PIN reset result: {result:?}"));
         }
 
+        // Consume disconnects from activation and rollback together. A replacement
+        // HID node discovered here belongs to the same transition.
+        let transition = control.usb_transition.lock().unwrap();
         if control.cold_boot_requested.swap(false, Ordering::SeqCst) {
             control.push_log("[fidont-pi] Cold-booting OpenSK CTAP state (preserving flash store)");
             {
                 let mut ctap = ctap_shared.lock().unwrap();
                 match build_ctap(Some(ctap.env())) {
-                    Ok(fresh) => *ctap = fresh,
-                    Err(e) => control.push_log(format!("Cold boot failed: {e}")),
+                    Ok(fresh) => {
+                        *ctap = fresh;
+                        rebind.reset_completed(Instant::now());
+                    }
+                    Err(e) => cold_boot_failed(&control, e),
                 }
             }
             active_req_desc = None;
@@ -586,21 +731,23 @@ fn main() {
         }
 
         if !hid.is_connected() {
+            if had_connected && control.hid_connected.load(Ordering::Relaxed) {
+                ctap_shared.lock().unwrap().env().discard_upload();
+            }
             control.disconnect_legacy_hid();
             legacy = LegacyFrame::default();
             control.hid_connected.store(false, Ordering::Relaxed);
             match hid.reconnect() {
                 Ok(()) => {
-                    if had_connected {
+                    if !rebind.already_reset(Instant::now()) && had_connected {
                         control.push_log(format!(
                             "[fidont-pi] Reconnected to {} -> cold-booting OpenSK CTAP state",
                             args.hid_device.display()
                         ));
-                        control.cold_boot_requested.store(false, Ordering::SeqCst);
                         let mut ctap = ctap_shared.lock().unwrap();
                         match build_ctap(Some(ctap.env())) {
                             Ok(fresh) => *ctap = fresh,
-                            Err(e) => control.push_log(format!("Cold boot failed: {e}")),
+                            Err(e) => cold_boot_failed(&control, e),
                         }
                     } else {
                         control.push_log(format!(
@@ -613,6 +760,7 @@ fn main() {
                     control.hid_connected.store(true, Ordering::Relaxed);
                 }
                 Err(_) => {
+                    drop(transition);
                     // The CCID dispatcher owns its own U2F retries and touch decisions.
                     thread::sleep(Duration::from_millis(250));
                     continue;
@@ -623,6 +771,7 @@ fn main() {
             control.hid_connected.store(true, Ordering::Relaxed);
         }
 
+        drop(transition);
         {
             let mut ctap = ctap_shared.lock().unwrap();
             control
@@ -634,6 +783,7 @@ fn main() {
         match hid.recv(&mut packet, 100) {
             Ok(RecvStatus::Timeout) => {}
             Ok(RecvStatus::Received(UsbEndpoint::MainHid)) => {
+                rebind.received();
                 if let Some(desc) = describe_ctaphid_init_frame(&packet) {
                     active_req_desc = Some((desc, Instant::now()));
                 }
@@ -720,6 +870,7 @@ fn main() {
             }
             Err(_) => {
                 control.hid_connected.store(false, Ordering::Relaxed);
+                ctap_shared.lock().unwrap().env().discard_upload();
                 thread::sleep(Duration::from_millis(200));
             }
         }
@@ -1131,6 +1282,28 @@ fn legacy_presence_only_on_complete_message() {
     assert!(!f.complete(&p));
 }
 
+#[test]
+fn first_boot_is_one_shot() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("fidont-first-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let store = root.join("store.bin");
+    let marker = store.with_extension("initialize");
+    let scp = root.join("scp_keys.bin");
+    fs::write(&marker, "seeded").unwrap();
+    assert!(initialize_state(&store, &scp).is_err());
+    assert!(!scp.exists());
+    fs::write(&marker, "fresh").unwrap();
+    initialize_state(&store, &scp).unwrap();
+    assert!(store.exists() && !marker.exists());
+    assert!(ScpKeySeeds::load_existing(&scp).is_ok());
+    fs::rename(&scp, root.join("saved")).unwrap();
+    initialize_state(&store, &scp).unwrap();
+    assert!(ScpKeySeeds::load_existing(&scp).is_err());
+    assert!(!scp.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(test)]
 mod credential_management_tests {
     use super::*;
@@ -1250,6 +1423,15 @@ mod credential_management_tests {
             assert_eq!(send(&assertion), 0);
             let version = control.committed_state().credential_revision;
             let id = [1; 32];
+            assert!(!control.manage_credential(&id, CredentialAction::Enable, version).unwrap());
+            assert_eq!(send(&[8]), 0);
+            assert_eq!(send(&assertion), 0);
+            assert!(matches!(
+                control.manage_credential(&[9; 32], CredentialAction::Delete, version),
+                Err(CredentialRequestError::Refused(CredentialError::NotFound))
+            ));
+            assert_eq!(send(&[8]), 0);
+            assert_eq!(send(&assertion), 0);
             control
                 .manage_credential(&id, CredentialAction::Disable, version)
                 .unwrap();
@@ -1263,6 +1445,166 @@ mod credential_management_tests {
                 .unwrap();
             assert_eq!(send(&[8]), Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED as u8);
         }
+        drop(shared);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reenabled_account_keeps_original_priority() {
+        use opensk::ctap::data_formats::{extract_byte_string, extract_map};
+        use sk_cbor::{cbor_array, cbor_bytes, cbor_int, cbor_map, cbor_text};
+        fn build_rk_make_cred(user: u8, rp_id: &str, alg: i64) -> Vec<u8> {
+            let mut req = vec![0x01]; // authenticatorMakeCredential
+            opensk::ctap::cbor_write(
+        cbor_map! {
+            1 => cbor_bytes!(vec![0x33; 32]),
+            2 => cbor_map! { "id" => cbor_text!(rp_id) },
+            3 => cbor_map! { "id" => cbor_bytes!(vec![user]), "name" => cbor_text!("cancel") },
+            4 => cbor_array![ cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") } ],
+            7 => cbor_map! { "rk" => sk_cbor::cbor_true!() },
+        },
+        &mut req,
+    )
+    .unwrap();
+            req
+        }
+
+        let dir = std::env::temp_dir().join(format!("fidont-order-review-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (shared, control) = open(&dir.join("store.bin"));
+        let rp = "ordering.example";
+        let register = |user| {
+            let mut ctap = shared.lock().unwrap();
+            let result = ctap.process_apdu_cbor(&build_rk_make_cred(user, rp, -7));
+            assert_eq!(result[0], 0);
+            control.publish_authenticator(&mut ctap, None);
+            control
+                .committed_state()
+                .credentials
+                .unwrap()
+                .iter()
+                .find(|c| c.user_handle == [user])
+                .unwrap()
+                .credential_id
+                .clone()
+        };
+        let change = |id: &[u8], action| {
+            let rev = control.committed_state().credential_revision;
+            assert!(control.manage_credential(id, action, rev).unwrap());
+        };
+        let first = register(1);
+        change(&first, CredentialAction::Disable);
+        let second = register(2);
+        change(&first, CredentialAction::Enable);
+        let entries = control.committed_state().credentials.unwrap();
+        assert_eq!(entries[0].creation_order, 1);
+        assert_eq!(entries[1].creation_order, 2);
+        let mut req = vec![2];
+        opensk::ctap::cbor_write(
+            cbor_map! {1=>cbor_text!(rp),2=>cbor_bytes!(vec![2;32])},
+            &mut req,
+        )
+        .unwrap();
+        let res = shared.lock().unwrap().process_apdu_cbor(&req);
+        assert_eq!(res[0], 0);
+        let map = extract_map(opensk::ctap::cbor_read(&res[1..]).unwrap()).unwrap();
+        let desc =
+            extract_map(map.into_iter().find(|(k, _)| *k == cbor_int!(1)).unwrap().1).unwrap();
+        let chosen = extract_byte_string(
+            desc.into_iter()
+                .find(|(k, _)| *k == cbor_text!("id"))
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(chosen, second);
+        change(&second, CredentialAction::Delete);
+        drop(shared);
+        let (shared, _) = open(&dir.join("store.bin"));
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .env()
+                .credential_order_floor()
+                .unwrap(),
+            2
+        );
+        drop(shared);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn credential_change_preserves_large_blob_transfer() {
+        use sk_cbor::{cbor_bytes, cbor_map};
+        let dir = std::env::temp_dir().join(format!("fidont-blob-review-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (shared, ctrl) = open(&dir.join("store.bin"));
+        {
+            let mut ctap = shared.lock().unwrap();
+            ctap.env().insert(1700, &stored(1, "a.example")).unwrap();
+            ctrl.publish_authenticator(&mut ctap, None);
+        }
+        let mut first = vec![0x0c];
+        let mut second = vec![0x0c];
+        opensk::ctap::cbor_write(cbor_map! {2=>cbor_bytes!(vec![1;4]),3=>0,4=>20}, &mut first)
+            .unwrap();
+        opensk::ctap::cbor_write(cbor_map! {2=>cbor_bytes!(vec![2;4]),3=>4}, &mut second).unwrap();
+        let send = |data: &[u8]| shared.lock().unwrap().process_apdu_cbor(data)[0];
+        for edit in [false, true] {
+            assert_eq!(send(&first), 0);
+            if edit {
+                assert!(
+                    ctrl.manage_credential(
+                        &[1; 32],
+                        CredentialAction::Disable,
+                        ctrl.committed_state().credential_revision
+                    )
+                    .unwrap()
+                );
+            }
+            assert_eq!(send(&second), 0);
+        }
+        drop(shared);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn physical_capacity_limits_get_info_before_slots_run_out() {
+        let dir = std::env::temp_dir().join(format!("fidont-space-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.bin");
+        fs::write(&path, vec![255u8; 16 * 4096]).unwrap();
+        let (shared, ctrl) = open(&path);
+        let mut ctap = shared.lock().unwrap();
+        let initial = ctap.env().credential_capacity().unwrap();
+        assert!(initial > 0 && initial < 150);
+        ctap.env().insert(1700, &stored(1, "a.example")).unwrap();
+        ctap.env()
+            .manage_credential(&[1; 32], CredentialAction::Disable)
+            .unwrap();
+        // Fill unrelated storage while the active range remains empty.
+        for k in 1000..1100 {
+            if ctap.env().credential_capacity().unwrap() == 0 {
+                break;
+            }
+            ctap.env().insert(k, &[42; 768]).unwrap();
+        }
+        ctrl.publish_authenticator(&mut ctap, None);
+        let state = ctrl.committed_state();
+        assert_eq!(state.snapshot.resident_keys, 0);
+        assert_eq!(state.snapshot.remaining_credentials, 0);
+        assert_eq!(
+            state.get_info.unwrap().remaining_discoverable_credentials,
+            Some(0)
+        );
+        assert!(state.snapshot.store_free_bytes >= 4096);
+        assert!(
+            ctap.env()
+                .manage_credential(&[1; 32], CredentialAction::Enable)
+                .unwrap()
+        );
+        drop(ctap);
         drop(shared);
         fs::remove_dir_all(dir).unwrap();
     }

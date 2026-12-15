@@ -137,7 +137,15 @@ impl CtapSmartCardDispatcher {
         self.control.end_up_wait(PresenceOwner::CcidU2f);
     }
 
+    fn end_upload_session(&self) {
+        self.control.ccid_session.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.ctap.try_lock() {
+            guard.env().discard_upload();
+        }
+    }
+
     fn reset_card_state(&mut self) {
+        self.end_upload_session();
         self.cancel_pending_async();
         self.scp_sd.reset_session();
         self.assembler.reset();
@@ -185,6 +193,7 @@ impl CtapSmartCardDispatcher {
     ) -> (Vec<u8>, u16) {
         // 1. ISO 7816 SELECT by AID (00 A4 04 00)
         if ins_byte == ins::SELECT && p1 == 0x04 {
+            self.end_upload_session();
             self.cancel_pending_async();
             if data == aid::GP_ISD || data == aid::YUBICO_SD {
                 self.selected = SelectedApplet::SecurityDomain;
@@ -235,6 +244,7 @@ impl CtapSmartCardDispatcher {
             if self.selected == SelectedApplet::None {
                 return (Vec::new(), sw::CONDITIONS_NOT_SATISFIED);
             }
+            self.end_upload_session();
             return match self.scp_sd.handle_internal_authenticate(p1, p2, &data) {
                 Ok((suite, resp)) => {
                     self.fido_cmds_in_session = 0;
@@ -420,6 +430,7 @@ impl SmartCardCardHandler for CtapSmartCardDispatcher {
     }
 
     fn abort(&mut self) {
+        self.end_upload_session();
         self.cancel_pending_async();
     }
 
@@ -453,6 +464,7 @@ impl SmartCardCardHandler for CtapSmartCardDispatcher {
                     let (clear_cla, c_ins, c_p1, c_p2, plain_data) = match unwrapped {
                         Ok(t) => t,
                         Err(err_sw) => {
+                            self.end_upload_session();
                             self.scp_sd.reset_session();
                             self.control.set_active_scp("none");
                             self.control.push_log(format!(

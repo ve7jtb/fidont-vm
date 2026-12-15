@@ -12,6 +12,8 @@ import sys
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import xml.etree.ElementTree as ET
 import tomllib
 import uuid
 import zipfile
@@ -19,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pi-runner" / "scripts"))
 from release_provenance import (
-    management_files, source_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
+    verify_builder_inputs, management_files, source_files, source_digest, dirty_tree, inventory_digest, TARGETS, check_record, check_sources, extract_binary_build_identity,
     file_record, verify_binary, verify_identity, vendor_digest, locked_vendor_digest, verify_helper,
 )
 
@@ -395,8 +397,10 @@ def verify_builder(dist_dir, expected, names):
     inventory = prov.get("artifacts")
     if not isinstance(inventory, dict) or not inventory:
         raise RuntimeError("Missing or empty builder inventory")
-    if not re.fullmatch("[0-9a-f]{64}", prov.get("source_archive_sha256", "")):
-        raise RuntimeError("Missing builder source archive SHA-256")
+    verify_builder_inputs(prov)
+    archive = dist_dir / "source.tar.gz"
+    if archive.exists() and file_record(archive)["sha256"] != prov["source_archive_sha256"]:
+        raise RuntimeError("Source archive fingerprint mismatch")
     for name, record in inventory.items():
         if Path(name).name != name or not name:
             raise RuntimeError(f"Invalid builder artifact name: {name}")
@@ -412,7 +416,7 @@ def verify_builder(dist_dir, expected, names):
         images = vm_sources(arch)
         if names & images.keys() or images.keys() & inventory.keys() or set(images.values()) & inventory.keys():
             base = prov.get("base_images", {}).get(arch, {})
-            if base.get("verified") is not True or not re.fullmatch("[0-9a-f]{64}", base.get("base_image_sha256", "")):
+            if not base:
                 raise RuntimeError(f"Missing verified {arch} base image digest")
             required.update(images.values())
             required.update((f"fidont-ctap23-{arch}-stream.vmdk", f"FIDOnt-CTAP23-{arch}.qcow2.xz"))
@@ -430,6 +434,114 @@ def verify_builder(dist_dir, expected, names):
     return prov
 
 
+def verify_ova_disk(source, disk, capacity, arch):
+    for path in (source, disk):
+        info = json.loads(subprocess.check_output(
+            ["qemu-img", "info", "--output=json", "-f", "vmdk", str(path)]))
+        if info["virtual-size"] != capacity or "backing-filename" in info:
+            raise RuntimeError("Unexpected OVA disk capacity or backing image")
+        if path == disk and info["format-specific"]["data"]["create-type"] != "streamOptimized":
+            raise RuntimeError("Expected streamOptimized OVA disk")
+    subprocess.run(["qemu-img", "compare", "-q", "-f", "vmdk", "-F", "vmdk",
+                    str(source), str(disk)], check=True)
+    # build-vm-image.sh places a 128 MiB EFI partition at offset 1 MiB.
+    # OVF Tool can emit otherGuest for arm64. Check the bootloader itself.
+    esp = disk.with_suffix(".esp")
+    loader = disk.with_suffix(".efi")
+    boot, machine = {"arm64": ("BOOTAA64", 0xaa64), "amd64": ("BOOTX64", 0x8664)}[arch]
+    subprocess.run(["qemu-img", "dd", "-f", "vmdk", "-O", "raw", f"if={disk}",
+                    f"of={esp}", "bs=1048576", "skip=1", "count=129"], check=True)
+    subprocess.run(["mcopy", "-i", str(esp), f"::/EFI/BOOT/{boot}.EFI", str(loader)], check=True)
+    data = loader.read_bytes()
+    offset = int.from_bytes(data[60:64], "little")
+    if data[:2] != b"MZ" or data[offset:offset+6] != b"PE\0\0" + machine.to_bytes(2, "little"):
+        raise RuntimeError(f"Invalid {arch} EFI loader")
+
+
+def verify_ova(ova, source, arch):
+    ns = {"o": "http://schemas.dmtf.org/ovf/envelope/1",
+          "r": "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData"}
+    attr = "{" + ns["o"] + "}"
+    descriptor = ova.stem + ".ovf"
+    manifest = ova.stem + ".mf"
+    member = ova.stem + "-disk1.vmdk"
+    with tarfile.open(ova, "r:") as archive, tempfile.TemporaryDirectory() as tmp:
+        entries = archive.getmembers()
+        if (len(entries) != 3 or entries[0].name != descriptor
+                or {m.name for m in entries} != {descriptor, manifest, member}
+                or not all(m.isfile() for m in entries)
+                or entries[0].size > 1024**2 or archive.getmember(manifest).size > 4096):
+            raise RuntimeError("Unexpected OVA contents")
+        xml = archive.extractfile(descriptor).read()
+        root = ET.fromstring(xml)
+        file, = root.findall("o:References/o:File", ns)
+        disk, = root.findall("o:DiskSection/o:Disk", ns)
+        vm, = root.findall("o:VirtualSystem", ns)
+        guest, = vm.findall("o:OperatingSystemSection", ns)
+        host, = vm.findall("o:VirtualHardwareSection/o:Item[r:ResourceType='17']/r:HostResource", ns)
+        types = {"arm64": {"otherGuest", "arm-debian12-64Guest"}, "amd64": {"debian12_64Guest"}}
+        if (root.tag != attr + "Envelope" or vm.findtext("o:Name", namespaces=ns) != f"FIDOnt CTAP 2.3 ({arch})"
+                or guest.get("{http://www.vmware.com/schema/ovf}osType") not in types[arch]
+                or file.get(attr + "href") != member
+                or file.get(attr + "size") != str(archive.getmember(member).size)
+                or not file.get(attr + "id") or disk.get(attr + "fileRef") != file.get(attr + "id")
+                or not disk.get(attr + "diskId") or host.text != "ovf:/disk/" + disk.get(attr + "diskId")
+                or disk.get(attr + "format") != "http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"
+                or disk.get(attr + "capacityAllocationUnits") != "byte * 2^20"):
+            raise RuntimeError("OVA descriptor does not match release disk or architecture")
+        image = Path(tmp) / "disk.vmdk"
+        with image.open("wb") as output:
+            shutil.copyfileobj(archive.extractfile(member), output)
+        expected = [f"SHA256({descriptor})= {hashlib.sha256(xml).hexdigest()}",
+                    f"SHA256({member})= {sha256_file(image)}"]
+        if archive.extractfile(manifest).read().decode().splitlines() != expected:
+            raise RuntimeError("OVA manifest mismatch")
+        verify_ova_disk(source, image, int(disk.attrib[attr + "capacity"]) << 20, arch)
+
+
+def verify_vm_config(z, name, source):
+    import stat
+    arch = Path(source).stem.split("-")[-1]
+    folder = name.removesuffix(".zip") + "/"
+    utm = name.endswith(".utm.zip")
+    config = folder + ("config.plist" if utm else f"FIDOnt-CTAP23-{arch}.vmx")
+    required = {config, folder + ("Data/" if utm else "") + source}
+    optional = {folder, folder + "Data/", folder + "Data/efi_vars.fd"} if utm else {folder}
+    names = set(z.namelist())
+    if (len(names) != len(z.infolist()) or not required <= names or names - required - optional
+            or any(stat.S_ISLNK(m.external_attr >> 16) for m in z.infolist())
+            or z.getinfo(config).file_size > 1024**2):
+        raise RuntimeError(f"Invalid VM archive layout in {name}")
+    data = z.read(config)
+    if utm:
+        try:
+            cfg = plistlib.loads(data)
+            drive, = cfg["Drive"]
+            cpu, target = ("aarch64", "virt") if arch == "arm64" else ("x86_64", "q35")
+            if (cfg["Backend"] == "QEMU" and cfg["System"]["Architecture"] == cpu
+                    and cfg["System"]["Target"] == target and cfg["QEMU"]["UEFIBoot"] is True
+                    and drive["ImageName"] == source and drive["ImageType"] == "Disk"
+                    and drive["Interface"] == "VirtIO"):
+                return
+        except (KeyError, ValueError, TypeError, plistlib.InvalidFileException) as exc:
+            raise RuntimeError(f"Invalid UTM configuration in {name}") from exc
+    else:
+        fields = {}
+        for line in data.decode().splitlines():
+            key, sep, value = line.partition("=")
+            key = key.strip().lower()
+            if not sep or key in fields:
+                raise RuntimeError(f"Invalid VMX field in {name}")
+            fields[key] = value.strip().strip('"')
+        expected = {"guestos": "arm-debian12-64" if arch == "arm64" else "debian12-64",
+                    "firmware": "efi", "nvme0.present": "TRUE", "nvme0:0.present": "TRUE",
+                    "nvme0:0.filename": source}
+        if (all(fields.get(k) == v for k, v in expected.items())
+                and [k for k, v in fields.items() if v.lower().endswith(".vmdk")] == ["nvme0:0.filename"]):
+            return
+    raise RuntimeError(f"Guest configuration does not match {name}")
+
+
 def verify_vm(dist_dir, name, actual, builder, receipts):
     source = VM_SOURCES[name]
     record = builder["artifacts"][source]
@@ -443,6 +555,12 @@ def verify_vm(dist_dir, name, actual, builder, receipts):
         check_record(name, receipt, actual)
         if receipt.get("source_image") != {"name": source, **record}:
             raise RuntimeError(f"{name}: wrong source image in conversion receipt")
+    if name.endswith(".ova"):
+        check_record(source, record, file_record(dist_dir / source))
+        try:
+            verify_ova(dist_dir / name, dist_dir / source, Path(source).stem.split("-")[-1])
+        except (OSError, tarfile.TarError, ET.ParseError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"{name}: OVA verification failed: {exc}") from exc
     if name.endswith(".zip"):
         member = name.removesuffix(".zip") + ("/Data/" if name.endswith(".utm.zip") else "/") + source
         with zipfile.ZipFile(dist_dir / name) as z:
@@ -452,6 +570,7 @@ def verify_vm(dist_dir, name, actual, builder, receipts):
             with z.open(member) as stream:
                 check_record(member, record, {"size_bytes": z.getinfo(member).file_size,
                                              "sha256": hashlib.file_digest(stream, "sha256").hexdigest()})
+            verify_vm_config(z, name, source)
     return {"name": source, **record}
 
 

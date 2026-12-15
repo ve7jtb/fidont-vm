@@ -1191,3 +1191,84 @@ fn legacy_version_retries_while_hid_owns_ctap() {
     assert_eq!(hid.join().unwrap(), 0);
     assert_eq!(rig.xfr_apdu(&version), (b"U2F_V2".to_vec(), sw::SUCCESS));
 }
+
+#[test]
+fn power_cycle_discards_unfinished_provisioning() {
+    use fidont_pi::attestation::*;
+
+    use opensk::ctap::{Channel, cbor_write};
+    use sk_cbor::Value;
+    let cfg = PackedAttestationConfig {
+        batch_key: BatchKeyAlg::P256,
+        cert_sig: CertSigAlg::P256,
+    };
+    let pair = generate_packed_attestation(cfg, &[9; 16]).unwrap();
+    let mut bundle = vec![];
+    cbor_write(
+        Value::map(vec![
+            (
+                Value::text_string("cKey".into()),
+                Value::byte_string(pair.ckey_bytes.clone()),
+            ),
+            (
+                Value::text_string("cX5c".into()),
+                Value::byte_string(pair.leaf_cert_der.clone()),
+            ),
+            (
+                Value::text_string("x5c".into()),
+                Value::byte_string(vec![0u8; 6400]),
+            ),
+        ]),
+        &mut bundle,
+    )
+    .unwrap();
+
+    let mut rig = TestRig::new(UpMode::Auto);
+    rig.power_on();
+    let cert = &bundle[..6000];
+    let guid = 9;
+    let mut data = vec![0x40];
+    let n = Value::unsigned;
+    cbor_write(
+        Value::map(vec![
+            (n(1), Value::byte_string(vec![guid; 16])),
+            (
+                n(2),
+                Value::map(vec![
+                    (n(1), Value::byte_string(cert.to_vec())),
+                    (n(2), Value::byte_string(pair.ckey_bytes.clone())),
+                ]),
+            ),
+            (n(4), n(1)),
+        ]),
+        &mut data,
+    )
+    .unwrap();
+
+    let send = |d: &[u8]| {
+        fidont_pi::vendor::process_vendor_command(rig.ctap.lock().unwrap().env(), d, Channel::Ccid)
+            .unwrap()[0]
+    };
+    assert_eq!(send(&data), 0);
+    rig.power_off();
+    rig.power_on();
+    let mut tail = vec![0x40];
+    cbor_write(
+        Value::map(vec![
+            (n(3), Value::byte_string(bundle[6000..].to_vec())),
+            (n(4), n(1)),
+        ]),
+        &mut tail,
+    )
+    .unwrap();
+    let result = fidont_pi::vendor::process_vendor_command(
+        rig.ctap.lock().unwrap().env(),
+        &tail,
+        Channel::Ccid,
+    )
+    .unwrap()[0];
+    assert_eq!(
+        result, 2,
+        "should reject continuation from preceding card session"
+    );
+}

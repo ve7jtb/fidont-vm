@@ -105,7 +105,7 @@ sed -n '/^set_profile() {/,/^}/p' "$script" > "$tmp/profile-fn"
 source "$tmp/profile-fn"
 PROFILE_FILE="$tmp/profile"
 STATE_FILE="$tmp/missing-mode"
-start_mode() { echo "$1" > "$tmp/mode"; }
+start_mode() { echo "$1" > "$tmp/mode"; echo "$2" > "$PROFILE_FILE"; }
 echo dwc2 > "$GADGET_DIR/UDC"
 set_profile hid
 [[ "$(cat "$tmp/mode")" == gadget ]]
@@ -155,7 +155,7 @@ echo "USB delayed enumeration, transport and service ownership checks passed"
   [[ ! -e "$LOOPBACK_RECORD.pending" ]]
 )
 (
-  sed -n '/^start_mode() {/,/^}/p' "$script" > "$tmp/start"
+  sed -n '/^resolve_transport() {/,/^}/p; /^start_mode() {/,/^}/p' "$script" > "$tmp/start"
   source "$tmp/start"
   get_active_profile() { echo hid; }
   ensure_configfs() { :; }
@@ -166,6 +166,13 @@ echo "USB delayed enumeration, transport and service ownership checks passed"
   create_gadget() { :; }
   bind_udc_now() { :; }
   profile_has_ccid() { return 1; }
+  VH_BIN=/usr/bin/true
+  usbip() { :; }
+  usbipd() { :; }
+  find_hardware_udc() { return 1; }
+  teardown_gadget() { touch "$tmp/disconnected"; }
+  if (start_mode gadget ccid) 2>/dev/null; then exit 1; fi
+  [[ ! -e "$tmp/disconnected" ]]
   start_mode virtualhere
   [[ "$(cat "$NEED_LOOPBACK_FILE")" == true && "$(cat "$NEED_EXPORT_FILE")" == false ]]
 )
@@ -195,3 +202,36 @@ echo "USB/IP stale pending and VirtualHere fallback checks passed"
   [[ "$(cat "$GADGET_DIR/UDC")" == usbip-vudc.0 ]]
 )
 echo "Power-cycle recovery and readiness checks passed"
+
+(
+  source "$(dirname "$0")/../pi-runner/scripts/deploy.sh"
+  for transport in gadget usbip virtualhere; do require_active_usb "$transport"; done
+  for transport in stopped stop unknown ""; do
+    if require_active_usb "$transport" 2>/dev/null; then exit 1; fi
+  done
+)
+
+(
+  source "$(dirname "$0")/../pi-runner/scripts/deploy.sh"
+  systemctl() { return 1; }
+  sudo() { exit 99; }
+  if deploy_candidate /usr/bin/true /usr/bin/true 2>/dev/null; then exit 1; fi
+)
+
+(
+  # Reproduce a cold start with the driver available and no FFS instances.
+  sed -n '/^ensure_configfs() {/,/^}/p' "$script" |
+    sed "s|/sys/kernel/config/usb_gadget|$tmp/config|g; s|/sys/module/usb_f_fs|$tmp/no-driver|g" > "$tmp/preflight"
+  source "$tmp/preflight"
+  mkdir "$tmp/config"
+  FFS_DIR="$tmp/ffs"
+  profile_has_ccid() { return 0; }
+  profile_has_hid() { return 1; }
+  grep() { [[ "$*" == *configfs* ]]; }
+  mountpoint() { return 1; }
+  modprobe() { return 0; }
+  ensure_configfs ccid
+  modprobe() { [[ "$1" != usb_f_fs ]]; }
+  if ensure_configfs ccid; then exit 1; fi
+)
+echo "Cold FunctionFS startup and missing-driver checks passed"

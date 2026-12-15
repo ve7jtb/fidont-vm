@@ -55,8 +55,10 @@ def verify_mtc(evidence, anchors, aaguid, store_sha256):
         if role == "batch" and not any(k["serial"] == serial and decode(k["coseKey"]) == decode(public)
                                        for k in anchor["batchKeys"]):
             raise ValueError("MTC batch public key mismatch")
-    if "batch" not in seen:
-        raise ValueError("Missing VM batch evidence")
+        if not decode(public):
+            raise ValueError(f"Missing {role} public key")
+    if seen != {"batch", "enterprise"}:
+        raise ValueError("VM requires batch and enterprise MTC evidence")
 
 
 # Keep in sync with metadata::ALL_CRED_ALGS. Validate the independent COSE

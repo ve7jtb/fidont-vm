@@ -87,13 +87,24 @@ the selected access level. This setting applies only to the stored credentials A
 It does not change dashboard authentication, factory reset, PIN policies, or host access.
 
 Select Manage credentials beside Resident Keys. Filter by site, account, algorithm,
-protection policy or state. Capacity counts active slots. Disabled records still use
-storage. Disabling is a FIDOnt testing feature. Deletion is permanent.
+protection policy or state. Vacant slots count unused active slots. Disabled
+records still use flash. GetInfo and the dashboard estimate how many new records
+fit from free storage at 768 bytes per record, reserving 4 KiB for other updates
+and limiting the result to vacant slots. Actual record sizes vary. Re-enabling
+moves an existing record back without changing its creation order. Disabling
+is a FIDOnt testing feature. Deletion is permanent.
 
 For scripted changes use the revision from the most recent list response. HTTP 409
 can indicate a stale list. Read the list again and review the target before retrying.
 HTTP 403 indicates a disabled operation. An unreadable inventory returns HTTP 503.
-Changes terminate any outstanding assertion or credential enumeration sequence.
+Only committed changes terminate outstanding assertion and credential enumeration
+sequences. Large blob transfers continue. The dashboard serializes inventory
+requests and refreshes two seconds after each completes.
+
+Use `fidont-provision-store --store PATH` to inspect active, disabled and total
+counts. Use `--validate-release-store PATH` for a dedicated VM seed. This check
+requires batch attestation and rejects user credentials and PINs. Use a freshly
+provisioned seed. These checks do not certify erasure of old flash pages.
 
 ## Switching USB Modes Anytime
 
@@ -250,3 +261,19 @@ helpers to include the version and OpenSK commit in their identity markers.
 
 For composite USB, `ccid_connected` indicates successful controller binding
 and endpoint setup. Check `ccid_host_enabled` separately for host enablement.
+
+### Upgrades and offline provisioning
+
+On an existing systemd installation, `install-pi5.sh` keeps the installed
+configuration and units and uses the Touchly2 deployment journal. Both upgrade
+paths require a running service, both state files and an active USB mode.
+A fresh install creates a one-use store.initialize marker. VM images use seeded
+initialization and require a provisioned store. Normal starts refuse missing state.
+Restore the original files from backup if either disappears. After a deferred reboot the runner checks GetInfo and USB readiness before clearing the pending marker. If it remains, rerun the same installer. If you stopped USB in the dashboard, select
+the desired transport before upgrading. A fresh install can still require a
+reboot to enable the gadget controller.
+
+Pass a filename after every path option. Omitting `--out` entirely selects
+in-place editing for issuer and classical updates. Migrations require a new
+output file. A vendor AAGUID change must agree with the staged batch certificate.
+Live metadata only includes MTC anchors for independently verified roles.

@@ -73,7 +73,15 @@ def check_config(root):
                                   if not line.lstrip().startswith(("#", ";"))))
 
 
+def require_upgrade_state(root):
+    for name in (STORE, SCP):
+        path = root / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing or invalid {name}. Check mounts and restore the original state before upgrading")
+
+
 def preflight():
+    require_upgrade_state(Path("/"))
     check_config(Path("/"))
     for prop in ("ExecStart", "Environment"):
         check_paths(subprocess.check_output(
@@ -185,7 +193,9 @@ def guest_units(root):
 
 
 def prepare(root, backup, previous, candidate, tool, runner, gadget):
+    require_upgrade_state(root)
     plan = snapshot(root, backup, previous, candidate)
+    require_upgrade_state(backup)
     stage_units(backup, plan)
     staged = backup / "executables"
     staged.mkdir(mode=0o700)
@@ -200,19 +210,11 @@ def prepare(root, backup, previous, candidate, tool, runner, gadget):
     if plan["files"][SCP]["sha256"]:
         subprocess.run([helper, "--validate-scp", backup / SCP], check=True)
     source = backup / STORE
-    if not plan["files"][STORE]["sha256"]:
-        source = backup / "blank.bin"
-        source.write_bytes(bytes([255]) * (64 * 4096))
     subprocess.run([helper, "--store", source, "--prepare-deployment",
                     "--out", backup / "candidate.bin"], check=True)
     plan["migration"] = digest(backup / "candidate.bin")
     if not plan["migration"]:
         raise ValueError("missing initialized store")
-    if not plan["files"][SCP]["sha256"]:
-        subprocess.run([helper, "--initialize-scp", backup / "candidate.scp"], check=True)
-        plan["initial_scp"] = digest(backup / "candidate.scp")
-        if not plan["initial_scp"]:
-            raise ValueError("missing staged identity")
     with (backup / "plan.json").open("x") as f:
         json.dump(plan, f, indent=2)
         f.flush()

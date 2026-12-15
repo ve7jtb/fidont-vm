@@ -2,7 +2,7 @@
 //! and VirtualHere (:7575) + USB/IP (:3240) + Gadget transport controls.
 
 use crate::attestation::{BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
-use crate::metadata::{cred_alg_meta, metadata_for_profile};
+use crate::metadata::{cred_alg_meta, verified_metadata, MtcTrust};
 use crate::credentials::{Access, CredentialAction, CredentialError, ManagedCredential};
 use crate::touchly::TouchlyManager;
 use opensk::ctap::response::AuthenticatorGetInfoResponse;
@@ -107,6 +107,8 @@ pub struct AuthenticatorSnapshot {
     pub firmware_version: u64,
     pub resident_keys: usize,
     pub max_resident_keys: usize,
+    pub store_free_bytes: usize,
+    pub remaining_credentials: usize,
     pub pin_set: bool,
     pub pin_retries_remaining: u8,
     pub max_pin_retries: u8,
@@ -124,6 +126,8 @@ impl Default for AuthenticatorSnapshot {
             firmware_version: crate::env::OPENSK_FIRMWARE_VERSION,
             resident_keys: 0,
             max_resident_keys: 150,
+            store_free_bytes: 0,
+            remaining_credentials: 0,
             pin_set: false,
             pin_retries_remaining: 8,
             max_pin_retries: 8,
@@ -183,6 +187,7 @@ pub struct CommittedAuthenticatorState {
     pub get_info: Option<AuthenticatorGetInfoResponse>,
     pub packed_attestation: PackedAttestationConfig,
     pub profile: crate::attestation::BatchProfile,
+    pub(crate) mtc: MtcTrust,
     pub disabled_cred_algs: Vec<i64>,
     pub disabled_ps_algs: Vec<i64>,
     pub credential_revision: u128,
@@ -196,6 +201,7 @@ impl Default for CommittedAuthenticatorState {
             get_info: None,
             packed_attestation: PackedAttestationConfig::default(),
             profile: Default::default(),
+            mtc: Default::default(),
             disabled_cred_algs: Vec::new(),
             disabled_ps_algs: Vec::new(),
             credential_revision: 0,
@@ -296,8 +302,10 @@ pub struct ControlState {
     pub ccid_connected: AtomicBool,
     pub ccid_host_enabled: AtomicBool,
     credential_access: Access,
+    pub ccid_session: AtomicU64,
     pub ccid_release_requested: AtomicBool,
     pub ccid_fds_open: AtomicBool,
+    pub usb_transition: Mutex<()>,
     pub cold_boot_requested: AtomicBool,
     pub factory_reset: Mutex<&'static str>,
     committed: Mutex<CommittedAuthenticatorState>,
@@ -336,8 +344,10 @@ impl ControlState {
             ccid_connected: AtomicBool::new(false),
             ccid_host_enabled: AtomicBool::new(false),
             credential_access: Access::Off,
+            ccid_session: AtomicU64::new(0),
             ccid_release_requested: AtomicBool::new(false),
             ccid_fds_open: AtomicBool::new(false),
+            usb_transition: Mutex::new(()),
             cold_boot_requested: AtomicBool::new(false),
             factory_reset: Mutex::new("idle"),
             committed: Mutex::new(CommittedAuthenticatorState::default()),
@@ -389,6 +399,8 @@ impl ControlState {
         let (disabled_cred_algs, disabled_ps_algs) = ctap.env().read_persisted_algorithms();
         let snapshot = ctap.env().snapshot();
         let profile = crate::attestation::read_profile(ctap.env());
+        let mut mtc = self.committed.lock().unwrap().mtc.clone();
+        mtc.refresh(ctap.env());
         let credential_revision = ctap.env().credential_revision();
         let credentials = if self.credential_access == Access::Off {
             None
@@ -415,6 +427,7 @@ impl ControlState {
                 _ => applied.unwrap_or(state.packed_attestation),
             },
             profile,
+            mtc,
             disabled_cred_algs,
             disabled_ps_algs,
             credential_revision,
@@ -1077,13 +1090,17 @@ impl ControlState {
     }
 
     fn run_gadget_subcmd(&self, subcmd: &str) -> Result<String, String> {
+        self.run_gadget_args(&[subcmd])
+    }
+
+    fn run_gadget_args(&self, args: &[&str]) -> Result<String, String> {
         let output = Command::new(&self.gadget_script)
-            .arg(subcmd)
+            .args(args)
             .output()
             .map_err(|e| format!("Failed to run {}: {e}", self.gadget_script.display()))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if subcmd == "power-cycle" && (output.status.success()
-            || stdout.lines().any(|line| line == "FIDONT_UDC_DISCONNECTED"))
+        if (args == ["power-cycle"] && output.status.success())
+            || stdout.lines().any(|line| line == "FIDONT_UDC_DISCONNECTED")
         {
             self.cold_boot_requested.store(true, Ordering::SeqCst);
         }
@@ -1098,6 +1115,7 @@ impl ControlState {
     }
 
     pub fn trigger_usb_power_cycle(&self) -> Result<String, String> {
+        let _transition = self.usb_transition.lock().unwrap();
         self.record_event("Triggering USB gadget power-cycle & cold boot...");
         match self.run_gadget_subcmd("power-cycle") {
             Ok(msg) => {
@@ -1143,6 +1161,7 @@ impl ControlState {
     }
 
     pub fn switch_usb_mode(&self, mode: &str) -> Result<String, String> {
+        let _transition = self.usb_transition.lock().unwrap();
         if !matches!(mode, "gadget" | "virtualhere" | "usbip" | "stop") {
             return Err("mode must be 'virtualhere', 'usbip', 'gadget', or 'stop'".to_string());
         }
@@ -1151,13 +1170,22 @@ impl ControlState {
             "stopped" => "stop",
             m => m,
         };
+        if mode != "stop" && previous != mode {
+            self.run_gadget_args(&["preflight-mode", mode])?;
+        }
         let result = usb_transaction(
             std::path::Path::new("/etc/default/fidont-pi"),
             "FIDONT_USB_MODE",
             previous,
             mode,
             |target| {
-                self.cold_boot_requested.store(true, Ordering::SeqCst);
+                // Also avoid a second disconnect when rollback finds a healthy transport.
+                if self.run_gadget_args(&["verify-mode", target]).is_ok() {
+                    return Ok(());
+                }
+                if previous == mode && mode != "stop" {
+                    self.run_gadget_args(&["preflight-mode", mode])?;
+                }
                 {
                     let _guard = self.pause_ccid_for_gadget_reconfig()?;
                     self.run_gadget_subcmd(target)?;
@@ -1214,6 +1242,7 @@ impl ControlState {
     }
 
     pub fn switch_usb_profile(&self, profile: &str) -> Result<String, String> {
+        let _transition = self.usb_transition.lock().unwrap();
         if !matches!(profile, "composite" | "ccid" | "hid") {
             return Err("profile must be 'composite', 'ccid', or 'hid'".to_string());
         }
@@ -1224,24 +1253,24 @@ impl ControlState {
         }
         let previous = fs::read_to_string("/run/fidont-usb-profile")
             .map_err(|e| format!("Cannot read current USB profile: {e}"))?;
+        if previous.trim() != profile {
+            self.run_gadget_args(&["preflight-mode", &mode, profile])?;
+        }
         let result = profile_transaction(
             std::path::Path::new("/etc/default/fidont-pi"),
             previous.trim(),
             profile,
             |target| {
-                self.cold_boot_requested.store(true, Ordering::SeqCst);
-                let output = {
+                // Also avoid a second disconnect when rollback finds a healthy transport.
+                if self.run_gadget_args(&["verify-mode", &mode, target]).is_ok() {
+                    return Ok(());
+                }
+                if previous.trim() == profile {
+                    self.run_gadget_args(&["preflight-mode", &mode, profile])?;
+                }
+                {
                     let _guard = self.pause_ccid_for_gadget_reconfig()?;
-                    Command::new(&self.gadget_script)
-                        .args(["set-profile", target, &mode])
-                        .output()
-                        .map_err(|e| e.to_string())?
-                };
-                if !output.status.success() {
-                    return Err(format!(
-                        "set-profile {target} failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    ));
+                    self.run_gadget_args(&["set-profile", target, &mode])?;
                 }
                 // FunctionFS descriptors can only be supplied once the guard drops.
                 for _ in 0..40 {
@@ -1411,9 +1440,10 @@ impl ControlState {
     /// A GET never acquires CTAP or writes back to the committed state.
     pub fn mds3_metadata_json(&self) -> Option<String> {
         let state = self.committed_state();
-        Some(metadata_for_profile(
+        Some(verified_metadata(
             state.get_info.as_ref()?,
             &state.profile,
+            &state.mtc,
         ))
     }
 
@@ -1458,7 +1488,7 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
             self.credential_access.label(),
@@ -1500,6 +1530,8 @@ impl ControlState {
             snap.firmware_version,
             snap.resident_keys,
             snap.max_resident_keys,
+            snap.store_free_bytes,
+            snap.remaining_credentials,
             snap.pin_set,
             snap.pin_retries_remaining,
             snap.max_pin_retries,
@@ -2625,6 +2657,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
           <option value="">All states</option><option value="active">Active</option><option value="disabled">Disabled</option>
         </select>
       </div>
+      <div id="credSpace" style="font-size:.8rem;color:#94a3b8"></div>
       <div id="credNotice" role="status" style="margin-top:8px;font-size:.78rem;color:#fbbf24"></div>
       <div id="credList" class="cred-list"><div class="cred-empty">Loading...</div></div>
       <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8;line-height:1.4">
@@ -2765,9 +2798,15 @@ async function pollStatus() {
     const r = await fetch('/api/status');
     const s = await r.json();
     const access = s.credential_management || 'off';
+    const snapshot = s.authenticator;
+    credSpace = snapshot ? snapshot.remaining_credentials + ' estimated new · ' +
+      (snapshot.store_free_bytes / 1024).toFixed(1) + ' KiB free' : '';
+    document.getElementById('credSpace').textContent = credSpace;
     if (access !== credAccess) {
       credAccess = access;
       credEpoch++;
+      credRequest?.abort();
+      credRefreshQueued = false;
       clearCredentials();
       document.getElementById('credLink').hidden = document.getElementById('credCard').hidden = access === 'off';
       if (access !== 'off') pollCredentials(true);
@@ -3228,7 +3267,9 @@ async function applyPackedAttestation() {
 }
 
 let credData = null;
+let credSpace = '';
 let credAccess = 'off', credEpoch = 0;
+let credRequest = null, credTimer = null, credRefreshQueued = false;
 const credOpen = new Set();
 
 function clearCredentials() {
@@ -3242,10 +3283,18 @@ function clearCredentials() {
 
 async function pollCredentials(force = false) {
   if (credAccess === 'off' || (document.hidden && !force)) return;
-  const epoch = ++credEpoch;
+  if (credRequest) {
+    credRefreshQueued ||= force;
+    return;
+  }
+  clearTimeout(credTimer);
+  const epoch = credEpoch;
+  const request = new AbortController();
+  credRequest = request;
+  const timeout = setTimeout(() => request.abort(), 15000);
   try {
     const suffix = !force && credData ? '?revision=' + credData.revision : '';
-    const r = await fetch('/api/credentials' + suffix, {cache: 'no-store'});
+    const r = await fetch('/api/credentials' + suffix, {cache: 'no-store', signal: request.signal});
     if (r.status === 204) return;
     const data = await r.json();
     if (epoch !== credEpoch) return;
@@ -3263,6 +3312,14 @@ async function pollCredentials(force = false) {
     if (epoch !== credEpoch) return;
     clearCredentials();
     document.getElementById('credNotice').textContent = err.message;
+  } finally {
+    clearTimeout(timeout);
+    credRequest = null;
+    const refresh = credRefreshQueued;
+    credRefreshQueued = false;
+    if (credAccess !== 'off') {
+      credTimer = setTimeout(() => pollCredentials(refresh), refresh ? 0 : 2000);
+    }
   }
 }
 
@@ -3293,7 +3350,7 @@ function renderCredentials() {
   const pill = document.getElementById('credCount');
   const revision = credData.revision;
   pill.textContent = [credData.enabled + ' active', credData.disabled + ' disabled',
-    Math.max(0, credData.capacity - credData.enabled) + ' available'].join(' · ');
+    Math.max(0, credData.capacity - credData.enabled) + ' vacant slots'].join(' · ');
   pill.className = 'pill ' + (credData.total > 0 ? 'on' : 'off');
   const q = document.getElementById('credFilter').value.trim().toLowerCase();
   const alg = document.getElementById('credAlg').value;
@@ -3440,7 +3497,9 @@ pollLogs();
 pollCredentials();
 setInterval(pollStatus, 600);
 setInterval(pollLogs, 400);
-setInterval(pollCredentials, 2000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pollCredentials(true);
+});
 </script>
 </body>
 </html>
@@ -3483,7 +3542,12 @@ mod build_info_tests {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
             let state = ControlState::new(UpMode::Interactive, 0, false, file.clone());
             assert_eq!(state.trigger_usb_power_cycle().is_ok(), success);
-            assert_eq!(state.cold_boot_requested.load(Ordering::SeqCst), reboot);
+            assert_eq!(state.cold_boot_requested.swap(false, Ordering::SeqCst), reboot);
+            for args in [&["set-profile", "hid"][..], &["gadget"], &["unbind-udc"]] {
+                assert_eq!(state.run_gadget_args(args).is_ok(), success);
+                assert_eq!(state.cold_boot_requested.swap(false, Ordering::SeqCst),
+                           script.contains("FIDONT_UDC_DISCONNECTED"));
+            }
         }
         fs::remove_file(file).unwrap();
     }

@@ -72,9 +72,13 @@ echo "    Web UI:     http://<pi-ip>:${HTTP_ADDR##*:}/"
 
 # 1. Install prebuilt aarch64 fidont-pi binary if available; otherwise install rustup and build natively
 PREBUILT="${SCRIPT_DIR}/bin/fidont-pi"
-if [[ -x "$PREBUILT" ]] && uname -m | grep -qiE "^(aarch64|arm64)$" && head -c 20 "$PREBUILT" | grep -q $'\x7fELF\x02\x01\x01'; then
-  echo "==> Using prebuilt aarch64 fidont-pi binary"
-  install -m 0755 "$PREBUILT" /usr/local/bin/fidont-pi
+PROVISION_PREBUILT="$SCRIPT_DIR/bin/fidont-provision-store-linux-arm64"
+[[ "$(uname -m)" =~ ^(aarch64|arm64)$ ]] || { echo "ARM64 required" >&2; exit 1; }
+if [[ -e "$PREBUILT" || -e "$PROVISION_PREBUILT" ]]; then
+  test -x "$PREBUILT"
+  test -x "$PROVISION_PREBUILT"
+  runner="$PREBUILT"
+  helper="$PROVISION_PREBUILT"
 else
   CARGO_BIN="${BUILD_HOME}/.cargo/bin/cargo"
   TOOLCHAIN_CHANNEL="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' "${RUNNER_DIR}/rust-toolchain.toml" 2>/dev/null | head -n1)"
@@ -90,19 +94,128 @@ else
     CARGO_OFFLINE_FLAG="--offline"
   fi
   echo "==> Building fidont-pi natively (release mode, --locked ${CARGO_OFFLINE_FLAG})..."
-  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${RUNNER_DIR}\" && cargo build --release --locked ${CARGO_OFFLINE_FLAG} --bin fidont-pi"
-  install -m 0755 "${RUNNER_DIR}/target/release/fidont-pi" /usr/local/bin/fidont-pi
+  su - "$BUILD_USER" -c "export PATH=\"${BUILD_HOME}/.cargo/bin:\$PATH\"; cd \"${RUNNER_DIR}\" && cargo build --release --locked ${CARGO_OFFLINE_FLAG} --bin fidont-pi --bin fidont-provision-store"
+  runner="$RUNNER_DIR/target/release/fidont-pi"
+  helper="$RUNNER_DIR/target/release/fidont-provision-store"
 fi
 
-# 2. Install prebuilt static fidont-provision-store CLI if available
-PROVISION_PREBUILT="${SCRIPT_DIR}/bin/fidont-provision-store-linux-arm64"
-if [[ -x "$PROVISION_PREBUILT" ]] && uname -m | grep -qiE "^(aarch64|arm64)$"; then
-  install -m 0755 "$PROVISION_PREBUILT" /usr/local/bin/fidont-provision-store
+cd "$RUNNER_DIR"
+export PYTHONDONTWRITEBYTECODE=1
+# Resolve the invoking user's checkout when this installer runs via sudo.
+if [[ -e ../.git ]]; then
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$(cd .. && pwd -P)"
 fi
+source scripts/deploy.sh
+GADGET_SH="$PWD/scripts/fidont-usb-gadget.sh"
+# Check both executables before replacing any installed files.
+identity=$(python3 - "$runner" "$helper" <<'PYTHON'
+import json, subprocess, sys, tomllib
+from pathlib import Path
+sys.path.insert(0, "scripts")
+from release_provenance import (verify_binary, verify_helper, source_digest, vendor_tree,
+                                file_record, check_record, check_sources)
+runner, helper = map(Path, sys.argv[1:])
+root = Path.cwd().parent
+cargo = tomllib.loads(Path("Cargo.toml").read_text())
+manifest = root / "BUILD_PROVENANCE.json"
+prov = json.loads(manifest.read_text()) if manifest.exists() else None
+commit = (prov["fidont_vm_commit"] if prov else
+          subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
+expected = dict(fidont_vm_commit=commit, fidont_vm_version=cargo["package"]["version"],
+                opensk_commit=cargo["dependencies"]["opensk"]["rev"],
+                rust_toolchain=tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"],
+                source_sha256=source_digest(root), cargo_lock_sha256=file_record(Path("Cargo.lock"))["sha256"],
+                vendor_sha256=vendor_tree(Path.cwd()) if Path("vendor").is_dir() else "unvendored")
+check_sources(prov if prov else expected, expected)
+if runner.parent.name == "bin":
+    if not prov or prov.get("prebuilt_binaries_verified") is not True:
+        raise SystemExit("Verified release bundle required")
+    for path in (runner, helper):
+        key = path.relative_to(root).as_posix()
+        check_record(key, prov["artifacts"][key], file_record(path))
+verify_binary(runner, expected, "arm64")
+verify_helper(helper.read_bytes(), expected, "arm64")
+print(expected["fidont_vm_version"], commit, expected["opensk_commit"], expected["rust_toolchain"])
+PYTHON
+)
+read -r EXPECTED_VERSION EXPECTED_FIDONT_COMMIT EXPECTED_OPENSK_COMMIT EXPECTED_RUST_TOOLCHAIN <<< "$identity"
+exec 9>/run/fidont-install.lock
+flock -n 9 || { echo "Another installation is running" >&2; exit 1; }
+# Optional VirtualHere USB Server installation & config (only exports FIDOn't 18d1:0239)
+install_virtualhere() (
+  [[ "$INSTALL_VH" == "true" ]] || exit 0
+  echo "==> Installing VirtualHere USB Server (vhusbdarm64)..."
+  mkdir -p /usr/local/sbin /usr/local/etc/virtualhere
+  if [[ ! -x /usr/local/sbin/vhusbdarm64 ]]; then
+    download=$(mktemp)
+    trap 'rm -f "$download"' EXIT
+    curl -fsSL https://www.virtualhere.com/sites/default/files/usbserver/vhusbdarm64 -o "$download"
+    install -m 0755 "$download" /usr/local/sbin/vhusbdarm64
+  fi
+  if [[ ! -e /usr/local/etc/virtualhere/fidont-config.ini ]]; then
+    cat > /usr/local/etc/virtualhere/fidont-config.ini <<EOF
+ServerName=FIDOnt Pi 5
+AllowedDevices=18d1/0239
+EOF
+  fi
+  [[ -e /etc/systemd/system/virtualhere-fidont.service ]] || install -m 0644 "${RUNNER_DIR}/systemd/virtualhere-fidont.service" /etc/systemd/system/virtualhere-fidont.service
+  systemctl daemon-reload
+  systemctl enable --now virtualhere-fidont.service
+)
+
+pending=/var/lib/fidont/.install-pending
+init=/var/lib/fidont/store.initialize
+phase() {
+  printf '%s\n' "$1" > "$pending/next"
+  mv "$pending/next" "$pending/phase"
+}
+finish_install() {
+  [[ ! -e "$init" && -s /var/lib/fidont/store.bin && -s /var/lib/fidont/scp_keys.bin ]] || return 1
+  rm -f "$pending/phase" "$pending/next"
+  rmdir "$pending"
+}
+if [[ ! -d "$pending" ]] && systemctl cat fidont-pi.service >/dev/null 2>&1; then
+  echo "Upgrading existing installation with current settings and service units"
+  deploy_candidate "$runner" "$helper"
+  install_virtualhere
+  exit 0
+fi
+
+if [[ -d "$pending" ]]; then
+  [[ ! -L "$pending" && "$(stat -c %u "$pending")" == 0 ]] || exit 1
+  if systemctl is-active --quiet fidont-pi.service; then
+    verify_service_health "$EXPECTED_VERSION" "$(resolve_http_base)" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN"
+    finish_install
+    exit 0
+  fi
+  echo "Resuming interrupted installation"
+  if [[ -e "$pending/phase" && "$(cat "$pending/phase")" == "reboot-$(cat /proc/sys/kernel/random/boot_id)" ]]; then
+    NEEDS_REBOOT=true
+  fi
+  if [[ ! -f "$init" && ( -e /var/lib/fidont/store.bin || -e /var/lib/fidont/scp_keys.bin || -e "$pending/phase" ) ]]; then
+    python3 -I scripts/deploy_state.py preflight /
+  fi
+elif [[ -e /var/lib/fidont/store.bin || -e /var/lib/fidont/scp_keys.bin || -e /usr/local/bin/fidont-pi || -e /etc/systemd/system/fidont-pi.service ]]; then
+  echo "Existing installation without service unit. Restore the unit before upgrading." >&2
+  exit 1
+fi
+if [[ "$USB_MODE" == virtualhere && "$INSTALL_VH" != true && ! -x /usr/local/sbin/vhusbdarm64 ]] &&
+   ! command -v vhusbd >/dev/null && ! command -v vhusbdarm64 >/dev/null; then
+  echo "VirtualHere requires --with-virtualhere or an installed server. Alternatively use --mode gadget." >&2
+  exit 1
+fi
+install -d -m 0700 /var/lib/fidont
+[[ -d "$pending" ]] || mkdir -m 0700 "$pending"
+if [[ ! -e "$pending/phase" && ! -e /var/lib/fidont/store.bin && ! -e /var/lib/fidont/scp_keys.bin ]]; then
+  echo fresh > "$init"
+fi
+if [[ "${NEEDS_REBOOT:-false}" != true ]]; then phase installing; fi
+install_virtualhere
+install -m 0755 "$runner" /usr/local/bin/fidont-pi
+install -m 0755 "$helper" /usr/local/bin/fidont-provision-store
 
 # 3. Install gadget script, config, and persistent state directory
 install -m 0755 "${RUNNER_DIR}/scripts/fidont-usb-gadget.sh" /usr/local/bin/fidont-usb-gadget.sh
-install -d -m 0700 /var/lib/fidont
 for secret_file in /var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /var/lib/fidont/packed_attestation.json; do
   if [[ -f "$secret_file" ]]; then
     chmod 0600 "$secret_file"
@@ -116,6 +229,7 @@ cat > "$DEFAULT_CFG_TMP" <<EOF
 #   sudo systemctl restart fidont-usb-gadget fidont-pi
 FIDONT_USB_MODE=${USB_MODE}
 FIDONT_USB_PROFILE=composite
+FIDONT_CREDENTIAL_MANAGEMENT=off
 FIDONT_CCID_FFS_DIR=/dev/ffs-ccid
 FIDONT_CCID_SECURITY=optional
 FIDONT_UP_MODE=${UP_MODE}
@@ -164,6 +278,7 @@ if [[ "$GADGET_CAPABLE" == "true" && -f "$BOOT_CFG" ]]; then
     echo "==> Appending '[all] dtoverlay=dwc2,dr_mode=peripheral' to ${BOOT_CFG}"
     printf '\n[all]\n# Enable Pi 5 USB-C gadget/peripheral mode for FIDOnt\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "$BOOT_CFG"
     NEEDS_REBOOT="true"
+    phase "reboot-$(cat /proc/sys/kernel/random/boot_id)"
   fi
 fi
 
@@ -176,31 +291,17 @@ fi
 install -m 0644 "${RUNNER_DIR}/systemd/fidont-usb-gadget.service" /etc/systemd/system/fidont-usb-gadget.service
 install -m 0644 "${RUNNER_DIR}/systemd/fidont-pi.service" /etc/systemd/system/fidont-pi.service
 
-# 6. Optional VirtualHere USB Server installation & config (only exports FIDOn't 18d1:0239)
-if [[ "$INSTALL_VH" == "true" ]]; then
-  echo "==> Installing VirtualHere USB Server (vhusbdarm64)..."
-  mkdir -p /usr/local/sbin /usr/local/etc/virtualhere
-  if [[ ! -x /usr/local/sbin/vhusbdarm64 ]]; then
-    curl -fsSL https://www.virtualhere.com/sites/default/files/usbserver/vhusbdarm64 -o /usr/local/sbin/vhusbdarm64
-    chmod 0755 /usr/local/sbin/vhusbdarm64
-  fi
-  cat > /usr/local/etc/virtualhere/fidont-config.ini <<EOF
-ServerName=FIDOnt Pi 5
-AllowedDevices=18d1/0239
-EOF
-  install -m 0644 "${RUNNER_DIR}/systemd/virtualhere-fidont.service" /etc/systemd/system/virtualhere-fidont.service
-  systemctl daemon-reload
-  systemctl enable --now virtualhere-fidont.service || true
-fi
 
 systemctl daemon-reload
 systemctl enable fidont-usb-gadget.service fidont-pi.service
 if [[ "${NEEDS_REBOOT:-false}" == "true" ]]; then
   echo "==> Reboot required to activate dtoverlay=dwc2; skipping immediate service restart."
 else
+  phase starting
   systemctl restart fidont-usb-gadget.service
   systemctl restart fidont-pi.service
-  systemctl is-active --quiet fidont-pi.service
+  verify_service_health "$EXPECTED_VERSION" "$(resolve_http_base)" "$EXPECTED_FIDONT_COMMIT" "$EXPECTED_OPENSK_COMMIT" "$EXPECTED_RUST_TOOLCHAIN"
+  finish_install
 fi
 
 echo ""

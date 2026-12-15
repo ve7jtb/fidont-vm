@@ -9,7 +9,7 @@ use crate::attestation::{PackedAttestationConfig, root_ca_cert_and_subject};
 use opensk::ctap::data_formats::{AuthenticatorTransport, PublicKeyCredentialType};
 use opensk::ctap::response::AuthenticatorGetInfoResponse;
 
-const BASE_MDS3_JSON: &str = include_str!("../../metadata/fidont_mds3_metadata.json");
+
 
 /// All 16 supported credential COSE algorithms with their FIDO MDS3 `authenticationAlgorithms` name.
 pub const ALL_CRED_ALGS: &[(i64, &str)] = &[
@@ -139,56 +139,66 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Extracts the first base64 entry of `"attestationRootCertificates"` (the ML-DSA-87 MTC Root CA)
-/// and the verbatim `"mtcTrustAnchors": [...]` JSON block from the embedded base MDS3 statement.
-fn extract_base_mtc_parts() -> (Option<String>, Option<String>) {
-    let mtc_root = BASE_MDS3_JSON
-        .find("\"attestationRootCertificates\"")
-        .and_then(|pos| {
-            let rest = &BASE_MDS3_JSON[pos..];
-            let open = rest.find('[')?;
-            let after = &rest[open + 1..];
-            let q1 = after.find('"')?;
-            let body = &after[q1 + 1..];
-            let q2 = body.find('"')?;
-            Some(body[..q2].to_string())
-        });
+include!(concat!(env!("OUT_DIR"), "/mtc.rs"));
 
-    let mtc_anchors = BASE_MDS3_JSON.find("\"mtcTrustAnchors\"").and_then(|pos| {
-        let rest = &BASE_MDS3_JSON[pos..];
-        let open = rest.find('[')?;
-        let bytes = rest.as_bytes();
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut escape = false;
-        for i in open..bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MtcTrust([Option<([u8; 32], bool)>; 2]);
+
+impl MtcTrust {
+    pub(crate) fn refresh(&mut self, store: &impl opensk::api::persist::Persist) {
+        use opensk::api::persist::AttestationId::{Batch, Enterprise};
+        use sha2::{Digest, Sha256};
+        let Ok(guid) = store.aaguid() else {
+            *self = Self::default();
+            return;
+        };
+        for (index, role) in [Batch, Enterprise].into_iter().enumerate() {
+            let slot = &mut self.0[index];
+            let Ok(Some(att)) = store.get_attestation(role) else {
+                *slot = None;
                 continue;
-            }
-            match b {
-                b'"' => in_str = true,
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(rest[open..=i].to_string());
-                    }
-                }
-                _ => {}
+            };
+            let hash: [u8; 32] = Sha256::new().chain_update(guid)
+                .chain_update(Sha256::digest(&att.certificate))
+                .chain_update(Sha256::digest(&att.wrapped_private_key)).finalize().into();
+            if slot.is_none_or(|(old, _)| old != hash) {
+                *slot = Some((hash, matches_anchor(&att, &guid, index).is_some()));
             }
         }
-        None
-    });
+    }
 
-    (mtc_root, mtc_anchors)
+    fn anchors(&self) -> Option<String> {
+        let entries = [include_str!("../../metadata/mtc_batch_trust_anchor.json"),
+                       include_str!("../../metadata/enterprise_mtc_trust_anchor.json")];
+        let valid: Vec<_> = entries.into_iter().zip(self.0)
+            .filter_map(|(entry, status)| status?.1.then_some(entry.trim())).collect();
+        (!valid.is_empty()).then(|| format!("[{}]", valid.join(",")))
+    }
+}
+
+fn matches_anchor(att: &opensk::api::persist::Attestation, guid: &[u8; 16], index: usize) -> Option<()> {
+    use crate::env::PiEnv;
+    use opensk::api::private_key::PrivateKey;
+    use opensk::ctap::mtc::{MtcProof, ProvisionedMtcAttestation, compute_mtc_root_hash};
+    use sha2::{Digest, Sha256};
+    let cert = ProvisionedMtcAttestation::from_bytes(&att.certificate)?.cert;
+    let proof = MtcProof::from_tls_bytes(&cert.mtc_proof)?;
+    let (ca, log, start, end, root, keys) = TRUST[index];
+    if cert.ca_id.as_slice() != ca || cert.serial >> 48 != log
+        || !(start..end).contains(&(cert.serial & ((1 << 48) - 1)))
+        || (proof.start, proof.end) != (start, end) {
+        return None;
+    }
+    let key = PrivateKey::<PiEnv>::from_attestation_bytes(&att.wrapped_private_key)?;
+    let mut public = Vec::new();
+    opensk::ctap::cbor_write(sk_cbor::Value::from(key.get_pub_key().ok()?), &mut public).ok()?;
+    if index == 0 && !keys.iter().any(|(serial, hash)| {
+        *serial == cert.serial && hash[..] == Sha256::digest(&public)[..]
+    }) {
+        return None;
+    }
+    let computed = compute_mtc_root_hash::<opensk::env::Sha<PiEnv>>(&cert, &public, guid)?;
+    (computed[..] == root[..]).then_some(())
 }
 
 fn format_aaguid_uuid(aaguid: &[u8; 16]) -> (String, String) {
@@ -448,6 +458,14 @@ pub fn metadata_for_profile(
     info: &AuthenticatorGetInfoResponse,
     profile: &crate::attestation::BatchProfile,
 ) -> String {
+    verified_metadata(info, profile, &MtcTrust::default())
+}
+
+pub(crate) fn verified_metadata(
+    info: &AuthenticatorGetInfoResponse,
+    profile: &crate::attestation::BatchProfile,
+    trust: &MtcTrust,
+) -> String {
     use crate::attestation::BatchProfile;
     let (aaguid_uuid, _) = format_aaguid_uuid(&info.aaguid);
     let fw_version = info.firmware_version.unwrap_or(0);
@@ -479,8 +497,8 @@ pub fn metadata_for_profile(
 
     // Attestation Root Certificates: include MTC Root CA + mtcTrustAnchors only when MTC is provisioned,
     // plus the active non-PQ Packed Root CA when packed attestation is supported.
-    let (mtc_root_opt, mtc_anchors_opt) = if supports_mtc {
-        extract_base_mtc_parts()
+    let (mtc_root_opt, mtc_anchors_opt) = if supports_mtc && let Some(anchors) = trust.anchors() {
+        (Some(base64_encode(include_bytes!(concat!(env!("OUT_DIR"), "/root0.der")))), Some(anchors))
     } else {
         (None, None)
     };
@@ -862,6 +880,20 @@ mod tests {
     }
 
     #[test]
+    fn mtc_roles_are_independent() {
+        let mut trust = MtcTrust::default();
+        assert!(trust.anchors().is_none());
+        for index in 0..2 {
+            trust.0[index] = Some(([0; 32], true));
+            let anchors = trust.anchors().unwrap();
+            assert_eq!(anchors.contains("g5k_AQE"), index == 0);
+            assert_eq!(anchors.contains("g5k_AQI"), index == 1);
+            trust.0[index] = Some(([0; 32], false));
+            assert!(trust.anchors().is_none());
+        }
+    }
+
+    #[test]
     fn test_mds3_get_info_parity_mtc_provisioned() {
         let mut ctap = Ctap::new(TestEnv::default());
         let mut mtc_cbor = Vec::new();
@@ -906,7 +938,10 @@ mod tests {
         let json = generate_mds3_metadata_json(&info, cfg);
         assert!(json.contains("\"attestationFormats\": [ \"mtc\", \"packed\" ]"));
         assert!(json.contains("\"mtc-debug\""));
-        assert!(json.contains("\"mtcTrustAnchors\""));
+        let mut trust = MtcTrust::default();
+        trust.refresh(ctap.env().persist());
+        assert!(trust.anchors().is_none());
+        assert!(!json.contains("\"mtcTrustAnchors\""));
     }
 
     #[test]

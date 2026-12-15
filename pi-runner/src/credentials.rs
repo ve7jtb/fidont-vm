@@ -43,6 +43,10 @@ impl Access {
     }
 }
 
+/// Resettable Pi high-water mark, committed alongside each new registration.
+pub(crate) const ORDER_KEY: usize = 599;
+const _: () = assert!(ORDER_KEY > keys::RESET_COMPLETION && ORDER_KEY < DISABLED_CREDENTIALS.start);
+
 /// Store keys that hold disabled credentials. Unused by OpenSK and the Pi layout.
 pub const DISABLED_CREDENTIALS: Range<usize> = 600..900;
 
@@ -182,7 +186,7 @@ fn cred_protect_label(policy: Option<u8>) -> &'static str {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<PublicKeyCredentialSource> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<PublicKeyCredentialSource> {
     let value = opensk::ctap::cbor_read(bytes).ok()?;
     PublicKeyCredentialSource::try_from(value).ok()
 }

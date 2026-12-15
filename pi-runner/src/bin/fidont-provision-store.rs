@@ -203,8 +203,7 @@ fn vm_mtc(store: &OfflineStore) -> Result<(), String> {
     let digest = &store.source_sha256;
     for (role, id) in [("batch", AttestationId::Batch), ("enterprise", AttestationId::Enterprise)] {
         let Some(att) = store.get_attestation(id).map_err(|e| format!("{e:?}"))? else {
-            if role == "enterprise" { continue; }
-            return Err("missing batch attestation".into());
+            return Err(format!("missing {role} attestation"));
         };
         let mtc = ProvisionedMtcAttestation::from_bytes(&att.certificate)
             .ok_or_else(|| format!("missing {role} MTC descriptor"))?;
@@ -241,7 +240,44 @@ const IDENTITY: &str = concat!(
     "\"}\0"
 );
 
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2)
+}
+
+fn validate_release_store(image: &OfflineStore) -> Result<(), String> {
+    if !(16..=64).contains(&image.store.storage().num_pages()) {
+        return Err("Expected a Pi VM store".into());
+    }
+    let entries = fidont_pi::credentials::list(image)
+        .map_err(|e| format!("Unreadable credential inventory: {e:?}"))?;
+    if !entries.is_empty() {
+        return Err("Release store contains active or disabled credentials".into());
+    }
+    if image.pin_hash().map_err(|e| format!("Cannot verify PIN state: {e:?}"))?.is_some() {
+        return Err("Release store contains a user PIN".into());
+    }
+    if image.get_attestation(AttestationId::Batch).map_err(|e| format!("{e:?}"))?.is_none() {
+        return Err("Release store has no provisioned batch attestation".into());
+    }
+    Ok(())
+}
+
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let path_ok = |value: &String| !value.is_empty() && !value.starts_with("--");
+    let valid = match args.first().map(String::as_str) {
+        Some("--build-info") => args.len() == 1,
+        Some("--metadata") if args.len() == 4 => {
+            path_ok(&args[1]) && args[2] == "--root-pem" && path_ok(&args[3])
+        }
+        Some("--validate-release-store" | "--metadata" | "--vm-metadata" | "--vm-mtc" | "--validate-scp" | "--initialize-scp") =>
+            args.len() == 2 && path_ok(&args[1]),
+        _ => true,
+    };
+    if !valid {
+        usage_error("Invalid arguments or missing path");
+    }
     if std::env::args().nth(1).as_deref() == Some("--build-info") {
         println!(
             "{}",
@@ -249,6 +285,15 @@ fn main() {
                 .trim_start_matches("FIDONT_PROVISION_IDENTITY=")
                 .trim_end_matches('\0')
         );
+        return;
+    }
+    if args.first().is_some_and(|a| a == "--validate-release-store") {
+        let path = Path::new(&args[1]);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            usage_error("Release store must be a regular file");
+        }
+        OfflineStore::open(path).and_then(|image| validate_release_store(&image))
+            .unwrap_or_else(|e| usage_error(&e));
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--vm-mtc") {
@@ -265,6 +310,9 @@ fn main() {
         let path = std::env::args_os().nth(2).expect("--metadata STORE");
         let image = OfflineStore::open(Path::new(&path)).expect("cannot read VM store");
         assert!(image.store.storage().num_pages() >= 16, "VM store required");
+        if bound {
+            validate_release_store(&image).unwrap_or_else(|e| usage_error(&e));
+        }
         let issuer = std::env::args_os().nth(3).map(|flag| {
             assert!(!bound, "VM evidence requires the persisted issuer");
             assert_eq!(flag, "--root-pem");
@@ -305,19 +353,25 @@ fn main() {
     let mut ckey_cbor_path: Option<PathBuf> = None;
     let mut cx5c_der_path: Option<PathBuf> = None;
 
-    let mut it = std::env::args().skip(1);
+    let mut it = args.iter();
+    let mut seen = std::collections::HashSet::new();
     while let Some(arg) = it.next() {
+        if !seen.insert(arg) {
+            usage_error(&format!("Duplicate option {arg}"));
+        }
+        let mut path = || Some(PathBuf::from(it.next().filter(|v| path_ok(v))
+            .unwrap_or_else(|| usage_error(&format!("Missing path after {arg}")))));
         match arg.as_str() {
             "--migrate-store" => migrate = true,
             "--prepare-deployment" => {
                 prepare = true;
                 migrate = true;
             }
-            "--root-pem" => issuer = Some(PathBuf::from(it.next().expect("missing root file"))),
-            "--store" => store_in = it.next().map(PathBuf::from),
-            "--out" => store_out = it.next().map(PathBuf::from),
-            "--classical-key-cbor" => ckey_cbor_path = it.next().map(PathBuf::from),
-            "--classical-cert-der" => cx5c_der_path = it.next().map(PathBuf::from),
+            "--root-pem" => issuer = path(),
+            "--store" => store_in = path(),
+            "--out" => store_out = path(),
+            "--classical-key-cbor" => ckey_cbor_path = path(),
+            "--classical-cert-der" => cx5c_der_path = path(),
             _ => {
                 eprintln!(
                     "Usage: fidont-provision-store --store <store.bin> [--out <out.bin>] [--root-pem <root.pem>] [--migrate-store | --prepare-deployment] [--classical-key-cbor <ckey.cbor> --classical-cert-der <cert.der>]"
@@ -333,6 +387,13 @@ fn main() {
     });
 
     let editing_store = migrate || issuer.is_some() || ckey_cbor_path.is_some();
+    if ckey_cbor_path.is_some() != cx5c_der_path.is_some()
+        || (migrate && store_out.is_none())
+        || (prepare && seen.iter().any(|arg| arg.as_str() == "--migrate-store"))
+        || (!editing_store && store_out.is_some())
+    {
+        usage_error("Invalid option combination. Supply paired classical inputs and an output for migration");
+    }
     let _lock = editing_store.then(|| fidont_pi::lock_store(&store_path)
         .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) }));
     let mut store = OfflineStore::open(&store_path).unwrap_or_else(|e| {
@@ -342,19 +403,24 @@ fn main() {
 
     let pages = store.store.storage().num_pages();
     let aaguid = store.aaguid().unwrap_or([0; 16]);
-    let rks = store
-        .iter_credentials()
-        .map(|it| it.filter_map(Result::ok).count())
-        .unwrap_or(0);
+    let records = fidont_pi::credentials::list(&store)
+        .unwrap_or_else(|e| usage_error(&format!("Cannot inspect credential inventory: {e:?}")));
+    let rks = records.iter().filter(|c| c.enabled).count();
+    let disabled = records.len() - rks;
+    let eligible = validate_release_store(&store).is_ok();
     let batch = store.get_attestation(AttestationId::Batch).ok().flatten();
     let ent = store.get_attestation(AttestationId::Enterprise).ok().flatten();
 
     println!(
-        "[before] pages={} ({} KiB), aaguid={:02x?}, rks={}, batch={}, enterprise={}B",
+        "[before] pages={} ({} KiB), aaguid={:02x?}, rks={}, active={}, disabled={}, total={}, release_eligible={}, batch={}, enterprise={}B",
         pages,
         (pages * PAGE_SIZE) / 1024,
         aaguid,
         rks,
+        rks,
+        disabled,
+        records.len(),
+        eligible,
         batch
             .as_ref()
             .map(|b| describe_batch(&b.certificate))
@@ -362,11 +428,6 @@ fn main() {
         ent.as_ref().map(|e| e.certificate.len()).unwrap_or(0),
     );
 
-    assert_eq!(
-        ckey_cbor_path.is_some(),
-        cx5c_der_path.is_some(),
-        "supply both classical inputs"
-    );
     let editing = issuer.is_some() || ckey_cbor_path.is_some();
     if let (Some(ckey_p), Some(cx5c_p)) = (ckey_cbor_path, cx5c_der_path) {
         let ckey_bytes = fs::read(&ckey_p).expect("Failed to read --classical-key-cbor");

@@ -27,6 +27,7 @@ const FUNCTIONFS_HAS_HS_DESC: u32 = 2;
 const FUNCTIONFS_HAS_SS_DESC: u32 = 4;
 
 // Linux `enum usb_functionfs_event_type` (`<linux/usb/functionfs.h>`)
+const FFS_EVENT_BIND: u8 = 0;
 const FFS_EVENT_UNBIND: u8 = 1;
 const FFS_EVENT_ENABLE: u8 = 2;
 const FFS_EVENT_DISABLE: u8 = 3;
@@ -302,7 +303,7 @@ where
                 }
                 // Handle FunctionFS ep0 events (ENABLE/DISABLE/SETUP) without ever closing ep0
                 // on transient USB bus resets or host re-enumeration.
-                match process_ep0_events(&mut eps._ep0, &mut eps.ep_int, &mut abort_setup) {
+                match process_ep0_events(&control, &mut eps._ep0, &mut eps.ep_int, &mut abort_setup) {
                     Ep0Transition::Enabled => {
                         reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);
                         ep_enabled = true;
@@ -358,7 +359,7 @@ where
                     }
                     Ok(n) => {
                         ep_enabled = true;
-                        control.ccid_host_enabled.store(true, Ordering::Relaxed);
+                        record_bus_event(&control, FFS_EVENT_ENABLE);
                         accum.extend_from_slice(&rx_buf[..n]);
                         // Check if full CCID frame (10 + dwLength) has arrived
                         while accum.len() >= 10 {
@@ -400,6 +401,7 @@ where
                                             Ok(r) => break r,
                                             Err(RecvTimeoutError::Timeout) => {
                                                 match process_ep0_events(
+                                                    &control,
                                                     &mut eps._ep0,
                                                     &mut eps.ep_int,
                                                     &mut abort_setup,
@@ -524,7 +526,25 @@ fn interrupts_transfer(frame: &[u8], slot: u8, seq: u8, setup: Option<(u8, u8)>)
             || (frame[0] == PC_TO_RDR_ABORT && frame[6] == seq && setup == Some((slot, seq))))
 }
 
+// A disabled interface can remain bound during host re-enumeration.
+fn record_bus_event(control: &ControlState, event: u8) {
+    match event {
+        FFS_EVENT_BIND | FFS_EVENT_ENABLE => {
+            control.ccid_connected.store(true, Ordering::Relaxed);
+            control.ccid_host_enabled.store(event == FFS_EVENT_ENABLE, Ordering::Relaxed);
+        }
+        FFS_EVENT_UNBIND | FFS_EVENT_DISABLE => {
+            control.ccid_host_enabled.store(false, Ordering::Relaxed);
+            if event == FFS_EVENT_UNBIND {
+                control.ccid_connected.store(false, Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn process_ep0_events(
+    control: &ControlState,
     ep0: &mut File,
     ep_int: &mut File,
     abort_setup: &mut Option<(u8, u8)>,
@@ -537,6 +557,7 @@ fn process_ep0_events(
         }
         for chunk in ev_buf[..n].chunks_exact(FFS_EVENT_SIZE) {
             let ev_type = chunk[8];
+            record_bus_event(control, ev_type);
             match ev_type {
                 FFS_EVENT_ENABLE => {
                     *abort_setup = None;
@@ -612,6 +633,21 @@ fn write_bulk_in(ep_in: &mut File, mut data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_disable_preserves_binding_until_unbind() {
+        let state = ControlState::new(crate::control::UpMode::Interactive, 0, false, PathBuf::new());
+        for (event, bound, enabled) in [
+            (FFS_EVENT_BIND, true, false), (FFS_EVENT_ENABLE, true, true),
+            (FFS_EVENT_DISABLE, true, false), (FFS_EVENT_UNBIND, false, false),
+            (FFS_EVENT_DISABLE, false, false), (FFS_EVENT_BIND, true, false),
+            (FFS_EVENT_ENABLE, true, true),
+        ] {
+            record_bus_event(&state, event);
+            assert_eq!(state.ccid_connected.load(Ordering::Relaxed), bound);
+            assert_eq!(state.ccid_host_enabled.load(Ordering::Relaxed), enabled);
+        }
+    }
 
     #[test]
     fn failed_bind_cannot_initialize_endpoints() {

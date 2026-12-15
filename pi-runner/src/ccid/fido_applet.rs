@@ -298,7 +298,10 @@ impl CtapSmartCardDispatcher {
                 let control = self.control.clone();
                 let (tx, response) = mpsc::channel();
                 thread::spawn(move || {
-                    let _ = tx.send(Self::run_cbor(&ctap, &control, id, &data));
+                    let result = Self::run_cbor(&ctap, &control, id, &data);
+                    // Completion permits an immediate drop and reopen of the store.
+                    drop(ctap);
+                    let _ = tx.send(result);
                 });
                 return self.poll_request(
                     PendingRequest {

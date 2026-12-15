@@ -7,6 +7,7 @@ pub mod attestation;
 pub mod attestation_rsa4096_root;
 pub mod ccid;
 pub mod control;
+pub mod credentials;
 pub mod env;
 pub mod gpio;
 pub mod hid;

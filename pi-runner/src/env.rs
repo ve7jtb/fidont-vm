@@ -38,6 +38,12 @@ const STORE_BYTES: usize = PAGE_SIZE * NUM_PAGES;
 // Reserved in the pinned Pi layout. Hash logical records, independent of
 // compaction order. This detects damage, not intentional modification.
 pub const IMAGE_RECORD: usize = 38;
+
+// Resettable FIDOnt preferences, outside OpenSK credential and provisioning records.
+pub(crate) const PQ_FORMAT: usize = 597;
+pub(crate) const ENTERPRISE_FORMAT: usize = 598;
+const _: () = assert!(keys::RESET_COMPLETION < PQ_FORMAT && ENTERPRISE_FORMAT < crate::credentials::ORDER_KEY);
+
 fn image_record(store: &Store<BufferStorage>) -> std::io::Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let mut header = b"FIDONT01".to_vec();
@@ -94,6 +100,13 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
         return Err(image_error(
             "malformed disabled previewSign list; restore a valid store backup",
         ));
+    }
+    for key in [PQ_FORMAT, ENTERPRISE_FORMAT] {
+        if let Some(value) = store.find(key).map_err(image_error)?
+            && !matches!(value.as_slice(), b"none" | b"mtc" | b"packed")
+        {
+            return Err(image_error("invalid attestation default"));
+        }
     }
     match store.find(IMAGE_RECORD).map_err(image_error)? {
         Some(record) if record == image_record(store)? => Ok(()),
@@ -616,6 +629,16 @@ impl PiEnv {
         Ok(self.store.capacity()?.remaining() * 4)
     }
 
+    fn format_policy(&self, enterprise: bool) -> opensk::ctap::preview_sign::SelectedAttestationFormat {
+        use opensk::ctap::preview_sign::SelectedAttestationFormat::*;
+        let key = if enterprise { ENTERPRISE_FORMAT } else { PQ_FORMAT };
+        match self.find(key).ok().flatten().as_deref() {
+            Some(b"mtc") => Mtc,
+            Some(b"none") => NoneFormat,
+            _ => Packed,
+        }
+    }
+
     pub fn snapshot(&self) -> AuthenticatorSnapshot {
         let aaguid = match self.find(keys::AAGUID) {
             Ok(Some(b)) if b.len() == 16 => format_uuid(&b),
@@ -665,6 +688,8 @@ impl PiEnv {
             batch_cert_bytes,
             enterprise_cert_bytes,
             enterprise_enabled,
+            pq_default: self.format_policy(false),
+            enterprise_default: self.format_policy(true),
             signature_counter,
         }
     }
@@ -862,6 +887,13 @@ impl HidConnection for PiEnv {
 impl key_store::Helper for PiEnv {}
 
 impl Env for PiEnv {
+    fn attestation_default(
+        &self,
+        enterprise: bool,
+    ) -> Option<opensk::ctap::preview_sign::SelectedAttestationFormat> {
+        Some(self.format_policy(enterprise))
+    }
+
     type Rng = SystemRng;
     type UserPresence = PiUserPresence;
     type Persist = Self;

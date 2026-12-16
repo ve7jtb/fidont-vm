@@ -603,6 +603,7 @@ fn main() {
         });
     }
 
+    control.bind_attestation(&ctap_shared);
     install_credential_management(&ctap_shared, &control);
 
     let _http_handle = if let Some(addr) = args.http_addr.clone() {
@@ -1493,6 +1494,127 @@ mod credential_management_tests {
 
     fn resident_keys(control: &ControlState) -> usize {
         control.committed_state().snapshot.resident_keys
+    }
+
+    #[test]
+    fn dashboard_attestation_policy_survives_restart_and_respects_client_selection() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use sk_cbor::{cbor_array, cbor_bytes, cbor_int, cbor_map, cbor_text, Value};
+
+        let dir = std::env::temp_dir().join(format!("fidont-pq-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.bin");
+        let (shared, control) = open(&path);
+        control.bind_attestation(&shared);
+        let existing = stored(1, "preserve.invalid");
+        {
+            let mut ctap = shared.lock().unwrap();
+            ctap.env().insert(1700, &existing).unwrap();
+            control.publish_authenticator(&mut ctap, None);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = fidont_pi::control::serve_dashboard(listener, control.clone()).unwrap();
+        let post = |action: &str, code: u16| {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            write!(socket, "POST /api/attestation/{action} HTTP/1.1\r\nHost: localhost\r\nX-Fidont-Attestation: update\r\nContent-Length: 0\r\n\r\n").unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {code} ")), "{response}");
+        };
+        let check = |enterprise: bool, alg: i64, pref: Option<&str>, expected: &str| {
+            let mut map = cbor_map! {
+                1 => cbor_bytes!(vec![0x33;32]),
+                2 => cbor_map!{"id"=>"pq.invalid"},
+                3 => cbor_map!{"id"=>cbor_bytes!(vec![1])},
+                4 => cbor_array![cbor_map!{"alg"=>cbor_int!(alg),"type"=>"public-key"}],
+            }.extract_map().unwrap();
+            if enterprise {
+                map.push((cbor_int!(10), cbor_int!(2)));
+            }
+            if let Some(fmt) = pref {
+                map.push((cbor_int!(11), cbor_array![cbor_text!(fmt)]));
+            }
+            let mut req = vec![1];
+            sk_cbor::write(Value::map(map), &mut req).unwrap();
+            let response = shared.lock().unwrap().process_apdu_cbor(&req);
+            assert_eq!(response[0], 0, "COSE {alg}");
+            let fields = opensk::ctap::cbor_read(&response[1..]).unwrap().extract_map().unwrap();
+            assert!(fields.contains(&(cbor_int!(1), cbor_text!(expected))), "COSE {alg}");
+            assert_eq!(fields.iter().any(|(k, v)| *k == cbor_int!(4) && v.clone().extract_bool() == Some(true)),
+                       enterprise && expected != "none");
+            if expected == "none" {
+                assert!(fields.contains(&(cbor_int!(3), Value::map(vec![]))));
+            }
+        };
+        assert!(control.status_json().contains(r#""pq_default":"packed""#));
+        check(false, -48, None, "packed");
+        let before = control.committed_state().credential_revision;
+        post("pq-default?format=auto", 400);
+        post("pq-default?format=mtc", 409);
+        post("pq-default?format=none", 200);
+        assert_eq!(control.committed_state().credential_revision, before);
+        for alg in [-48, -49, -50, -56, -57, -59, -60] {
+            check(false, alg, None, "none");
+        }
+        check(false, -7, None, "packed");
+        check(false, -48, Some("packed"), "packed");
+        post("enterprise?enabled=true", 409);
+        {
+            use opensk::api::persist::{Persist, AttestationId, Attestation};
+            use fidont_pi::attestation::{BatchKeyAlg, CertSigAlg};
+            let mut ctap = shared.lock().unwrap();
+            let env = ctap.env();
+            let cfg = PackedAttestationConfig { batch_key: BatchKeyAlg::P256, cert_sig: CertSigAlg::P256 };
+            let pair = generate_packed_attestation(cfg, &env.aaguid().unwrap()).unwrap();
+            env.set_attestation(AttestationId::Enterprise, Some(&Attestation {
+                wrapped_private_key: pair.ckey_bytes,
+                certificate: pair.leaf_cert_der,
+            })).unwrap();
+            control.publish_authenticator(&mut ctap, None);
+        }
+        let verify_ep = |enabled: bool| {
+            let response = shared.lock().unwrap().process_apdu_cbor(&[4]);
+            assert_eq!(response[0], 0);
+            let fields = opensk::ctap::cbor_read(&response[1..]).unwrap().extract_map().unwrap();
+            let options = fields.into_iter().find(|(k, _)| *k == cbor_int!(4)).unwrap().1.extract_map().unwrap();
+            assert!(options.contains(&(cbor_text!("ep"), Value::bool_value(enabled))));
+            assert_eq!(control.committed_state().snapshot.enterprise_enabled, enabled);
+            assert!(control.mds3_metadata_json().unwrap().contains(&format!(r#""ep": {enabled}"#)));
+        };
+        verify_ep(false);
+        post("enterprise-default?format=none", 409);
+        // Exercise contention and a failed file commit before enabling.
+        {
+            let _guard = shared.lock().unwrap();
+            post("enterprise?enabled=true", 409);
+        }
+        let saved = dir.join("previous.bin");
+        fs::rename(&path, &saved).unwrap();
+        post("enterprise?enabled=true", 500);
+        fs::rename(saved, &path).unwrap();
+        verify_ep(false);
+        post("enterprise?enabled=true", 200);
+        verify_ep(true);
+        check(true, -48, None, "packed");
+        post("enterprise-default?format=mtc", 409);
+        post("enterprise-default?format=none", 200);
+        check(true, -7, None, "none");
+        check(true, -48, Some("packed"), "packed");
+        check(false, -7, None, "packed");
+        post("enterprise?enabled=false", 200);
+        verify_ep(false);
+        check(false, -48, None, "none");
+        control.shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        drop((shared, control));
+        let (reopened, restored) = open(&path);
+        assert_eq!(reopened.lock().unwrap().env().find(1700).unwrap(), Some(existing));
+        assert!(!restored.committed_state().snapshot.enterprise_enabled);
+        assert!(restored.status_json().contains(r#""enterprise_default":"none""#));
+        assert!(restored.status_json().contains(r#""pq_default":"none""#));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

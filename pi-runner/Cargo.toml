@@ -30,9 +30,9 @@ fndsa-float-emulated = ["opensk/fndsa-float-emulated"]
 fndsa-self-check = ["opensk/fndsa-self-check"]
 
 [dependencies]
-fn-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "e8a500a1314b5fe5c9451fe11eafd7fb062de95c", default-features = false }
+fn-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "d2c18d957b1c2578702f8369122301914f5e848a", default-features = false }
 der = { version = "0.8", features = ["alloc"] }
-opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "e8a500a1314b5fe5c9451fe11eafd7fb062de95c", default-features = false, features = [
+opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "d2c18d957b1c2578702f8369122301914f5e848a", default-features = false, features = [
   "std",
   "brainpool",
   "ctap1",
@@ -40,8 +40,8 @@ opensk = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "e8a500a1314b5fe5
   "debug_ctap",
   "suppress_crypto_bytes",
 ] }
-sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "e8a500a1314b5fe5c9451fe11eafd7fb062de95c" }
-ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "e8a500a1314b5fe5c9451fe11eafd7fb062de95c", default-features = false, features = ["alloc"] }
+sk-cbor = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "d2c18d957b1c2578702f8369122301914f5e848a" }
+ml-dsa = { git = "https://github.com/ve7jtb/OpenSK.git", rev = "d2c18d957b1c2578702f8369122301914f5e848a", default-features = false, features = ["alloc"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 aes = "0.8.4"
 cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }

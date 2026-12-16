@@ -58,7 +58,7 @@ def verify(md, rows, runner, bus):
         require(raw[:1] == b'\x00', f'{alg} {pref} exchange failed')
         obj = cbor.decode(raw[1:])
         auth, fmt, statement = obj[2], obj[1], obj[3]
-        require(fmt == (('mtc' if alg in PQ else 'packed') if pref == 'default' else pref), 'format fallback')
+        require(fmt == ('packed' if pref == 'default' else pref), 'format fallback')
         require(auth[:32] == RP and auth[32] & 65 == 65, 'RP or flags')
         end = 55 + int.from_bytes(auth[53:55], 'big')
         require(55 < end < len(auth) and cbor.decode(auth[end:])[3] == alg, 'credential key')

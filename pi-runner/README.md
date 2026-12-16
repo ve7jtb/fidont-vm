@@ -153,6 +153,28 @@ The host-only PC/SC reader tool is opt-in. Build it on a host with PC/SC
 development libraries using `cargo build --locked --features pcsc-client --bin fidont-ccid-client`.
 The Pi authenticator and simulated CCID tests do not require these libraries.
 
+### Dashboard attestation defaults
+
+In **Attestation and MDS3 metadata**, choose **Packed** (initial default),
+**None** or **MTC** independently for ordinary PQ credentials and eligible
+enterprise requests. Each selector saves immediately. MTC needs a verified
+anchor for the corresponding role. Changing a default does not reprovision
+keys, replace certificates or change the advertised format inventory.
+
+MakeCredential uses these defaults when key 0x0B is absent or an empty list.
+A nonempty preference list retains OpenSK's normal negotiation. Ordinary
+classical requests are unchanged. The enterprise default takes precedence
+for an eligible enterprise request, including PQ credentials. None returns
+an empty statement without the enterprise attestation flag.
+
+The enterprise switch requires provisioned enterprise material. Enabling
+can identify the device to eligible requesting parties. Disabling preserves
+the enterprise key, certificate and selected default. GetInfo and dashboard
+metadata report the current option as ep=true or ep=false on a provisioned
+device. Unprovisioned devices omit ep. A busy authenticator rejects changes
+until the active operation finishes. The settings survive restarts. CTAP
+reset clears the format preferences (records 597 and 598) and enable flag.
+
 ### Provisioning, store migration and recovery
 
 The dashboard reports self-attestation for an empty batch, and unknown for

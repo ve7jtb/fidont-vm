@@ -117,6 +117,8 @@ pub struct AuthenticatorSnapshot {
     pub batch_cert_bytes: usize,
     pub enterprise_cert_bytes: usize,
     pub enterprise_enabled: bool,
+    pub pq_default: AttestationFormat,
+    pub enterprise_default: AttestationFormat,
     pub signature_counter: u32,
 }
 
@@ -136,6 +138,8 @@ impl Default for AuthenticatorSnapshot {
             batch_cert_bytes: 0,
             enterprise_cert_bytes: 0,
             enterprise_enabled: false,
+            pq_default: AttestationFormat::Packed,
+            enterprise_default: AttestationFormat::Packed,
             signature_counter: 1,
         }
     }
@@ -289,7 +293,27 @@ struct AttestationQueue {
     applying: Option<PackedAttestationConfig>,
 }
 
+use opensk::ctap::preview_sign::SelectedAttestationFormat as AttestationFormat;
+
+fn parse_format(name: &str) -> Option<AttestationFormat> {
+    match name {
+        "packed" => Some(AttestationFormat::Packed),
+        "none" => Some(AttestationFormat::NoneFormat),
+        "mtc" => Some(AttestationFormat::Mtc),
+        _ => None,
+    }
+}
+
+fn format_name(value: AttestationFormat) -> &'static str {
+    match value {
+        AttestationFormat::Packed => "packed",
+        AttestationFormat::NoneFormat => "none",
+        AttestationFormat::Mtc => "mtc",
+    }
+}
+
 pub struct ControlState {
+    attestation_owner: Mutex<std::sync::Weak<Mutex<opensk::Ctap<crate::env::PiEnv>>>>,
     up_mode: AtomicU8,
     ccid_policy: AtomicU8,
     saved_ccid_policy: AtomicU8,
@@ -333,6 +357,7 @@ impl ControlState {
     pub fn new(up_mode: UpMode, auto_delay_ms: u64, debug_enabled: bool, gadget_script: PathBuf) -> Self {
         let touchly_mgr = Arc::new(TouchlyManager::new(None, gadget_script.clone()));
         Self {
+            attestation_owner: Mutex::default(),
             up_mode: AtomicU8::new(up_mode as u8),
             ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
             saved_ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
@@ -1336,7 +1361,51 @@ impl ControlState {
         }
     }
 
-    /// Returns the currently applied (provisioned & persisted) packed attestation configuration.
+    pub fn bind_attestation(&self, ctap: &Arc<Mutex<opensk::Ctap<crate::env::PiEnv>>>) {
+        *self.attestation_owner.lock().unwrap() = Arc::downgrade(ctap);
+    }
+
+    fn configure_attestation(&self, path: &str, target: &str) -> Result<(), (u16, &'static str)> {
+        use opensk::api::persist::{keys, Persist};
+        let owner = self.attestation_owner.lock().unwrap().upgrade()
+            .ok_or((503, "Authenticator unavailable"))?;
+        let mut ctap = owner.try_lock().map_err(|_| (409, "Authenticator busy"))?;
+        if ctap.has_channel_lock() {
+            return Err((409, "Authenticator busy"));
+        }
+        let state = self.committed_state();
+        let env = ctap.env();
+        let result = if path == "/api/attestation/enterprise" {
+            match query_param(target, "enabled") {
+                Some("true") if state.snapshot.enterprise_cert_bytes == 0 =>
+                    return Err((409, "Provision enterprise attestation first")),
+                Some("true") => env.enable_enterprise_attestation(),
+                Some("false") => env.remove(keys::ENTERPRISE_ATTESTATION),
+                _ => return Err((400, "Choose true or false")),
+            }
+        } else {
+            let enterprise = path == "/api/attestation/enterprise-default";
+            if enterprise && (!state.snapshot.enterprise_enabled || state.snapshot.enterprise_cert_bytes == 0) {
+                return Err((409, "Enable enterprise attestation first"));
+            }
+            let value = query_param(target, "format").and_then(parse_format)
+                .ok_or((400, "Choose packed, none or mtc"))?;
+            if value == AttestationFormat::Mtc && !state.mtc.validated(usize::from(enterprise)) {
+                return Err((409, "MTC requires a verified anchor for this role"));
+            }
+            let key = if enterprise { crate::env::ENTERPRISE_FORMAT } else { crate::env::PQ_FORMAT };
+            if value == AttestationFormat::Packed {
+                env.remove(key)
+            } else {
+                env.insert(key, format_name(value).as_bytes())
+            }
+        };
+        result.map_err(|_| (500, "Could not persist attestation settings"))?;
+        self.publish_authenticator(&mut ctap, None);
+        Ok(())
+    }
+
+    /// Returns the currently applied packed attestation configuration.
     pub fn packed_attestation(&self) -> PackedAttestationConfig {
         self.committed.lock().unwrap().packed_attestation
     }
@@ -1515,9 +1584,10 @@ impl ControlState {
         let vhci_loopback = daemons.lines().any(|s| s == "loopback");
         let state = self.committed_state();
         let packed_att_json = Self::profile_json(&state);
-        let trust_json = format!(r#"{{"profile":"{}","leaf_sha256":"{}","batch_mtc":{},"enterprise_mtc":{},"types":[{}]}}"#,
+        let trust_json = format!(r#"{{"profile":"{}","leaf_sha256":"{}","batch_mtc":{},"enterprise_mtc":{},"pq_default":"{}","enterprise_default":"{}","types":[{}]}}"#,
             state.profile.name(), state.mtc.leaf_sha256(), state.mtc.validated(0),
-            state.mtc.validated(1), state.mtc.types(&state.profile));
+            state.mtc.validated(1), format_name(state.snapshot.pq_default),
+            format_name(state.snapshot.enterprise_default), state.mtc.types(&state.profile));
         let snap = state.snapshot;
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
@@ -2343,6 +2413,27 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
+        ("POST", "/api/attestation/pq-default" | "/api/attestation/enterprise-default"
+            | "/api/attestation/enterprise") => {
+            let intent = req.lines().skip(1).take_while(|line| !line.is_empty())
+                .any(|line| line.eq_ignore_ascii_case("X-Fidont-Attestation: update"));
+            if !intent {
+                ("403 Forbidden", "application/json", r#"{"error":"Missing dashboard intent"}"#.into())
+            } else {
+                match control.configure_attestation(path, target) {
+                    Ok(()) => ("200 OK", "application/json", control.status_json()),
+                    Err((code, msg)) => {
+                        let status = match code {
+                            400 => "400 Bad Request",
+                            409 => "409 Conflict",
+                            503 => "503 Service Unavailable",
+                            _ => "500 Internal Server Error",
+                        };
+                        (status, "application/json", format!(r#"{{"error":"{msg}"}}"#))
+                    }
+                }
+            }
+        }
         ("GET", "/api/attestation") => (
             "200 OK",
             "application/json",
@@ -2948,6 +3039,28 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
     <div class="card">
       <h2>Attestation and MDS3 metadata</h2>
+      <div class="row">
+        <label for="pqDefault">Default PQ attestation</label>
+        <select id="pqDefault" disabled onchange="saveAttestation(this)" style="padding:6px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
+          <option value="packed">Packed</option>
+          <option value="none">None</option>
+          <option value="mtc" id="pqMtc">MTC</option>
+        </select>
+        <span id="pqSave" role="status"></span>
+      </div>
+      <p style="font-size:0.8rem;color:#94a3b8">Applies to ML-DSA, FN-DSA and composite credentials when MakeCredential supplies no format preference. Explicit preferences and enterprise attestation keep their usual behavior. Changes save immediately.</p>
+      <p id="pqWarning" hidden></p>
+      <div class="row">
+        <label><input type="checkbox" id="enterpriseEnabled" disabled onchange="saveAttestation(this)"> Enterprise attestation</label>
+        <label for="enterpriseDefault">Default format</label>
+        <select id="enterpriseDefault" disabled onchange="saveAttestation(this)" style="padding:6px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
+          <option value="packed">Packed</option>
+          <option value="none">None</option>
+          <option value="mtc" id="enterpriseMtc">MTC</option>
+        </select>
+        <span id="enterpriseSave" role="status"></span>
+      </div>
+      <p style="font-size:0.8rem;color:#94a3b8" id="enterpriseNote"></p>
       <div class="kv" style="margin-bottom:8px">
         <div class="k">Issuer binding</div><div class="v" id="issuerBinding">—</div>
         <div class="k">Batch certificate SHA-256</div><code id="leafHash" style="overflow-wrap:anywhere">—</code>
@@ -3317,6 +3430,7 @@ async function pollStatus() {
     document.getElementById('stFnDsa').textContent = `${s.fndsa_backend} · keygen v${s.fndsa_keygen_version} · ${s.fndsa_validation}`;
     document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
     const trust = s.attestation_trust || {};
+    renderAttestation(trust, a);
     const anchorLabel = valid => valid ? 'Verified' : 'Missing or unverified';
     document.getElementById('issuerBinding').textContent = ({generated:'Project test issuer',external:'External issuer',self:'Self-attestation'})[trust.profile] || 'Unknown — check provisioning';
     document.getElementById('leafHash').textContent = trust.leaf_sha256 || 'Unavailable';
@@ -3675,6 +3789,50 @@ async function applyPackedAttestation() {
 }
 
 let credData = null;
+let savingAttestation = false;
+function renderAttestation(trust, a) {
+  if (savingAttestation) return;
+  const el = id => document.getElementById(id);
+  const pq = el('pqDefault'), enabled = el('enterpriseEnabled'), enterprise = el('enterpriseDefault');
+  pq.disabled = !trust.pq_default;
+  pq.value = trust.pq_default || 'packed';
+  el('pqMtc').disabled = !trust.batch_mtc;
+  el('pqWarning').hidden = !!trust.batch_mtc;
+  el('pqWarning').textContent = 'MTC requires a verified batch MTC anchor.';
+  enabled.checked = !!a.enterprise_enabled;
+  enabled.disabled = !trust.enterprise_default || (!enabled.checked && !a.enterprise_cert_bytes);
+  enterprise.value = trust.enterprise_default || 'packed';
+  enterprise.disabled = !enabled.checked || !a.enterprise_cert_bytes || !trust.enterprise_default;
+  el('enterpriseMtc').disabled = !trust.enterprise_mtc;
+  el('enterpriseNote').textContent = !a.enterprise_cert_bytes ? 'No enterprise attestation material provisioned.' :
+    !enabled.checked ? 'Disabled. Enabling permits identifying attestation for eligible enterprise requests.' :
+    'Applies to eligible enterprise requests without a format preference, including classical and PQ credentials. None omits the enterprise attestation statement.' +
+    (trust.enterprise_mtc ? '' : ' MTC requires a verified enterprise anchor.');
+}
+async function saveAttestation(input) {
+  if (savingAttestation) return;
+  const pq = input.id === 'pqDefault';
+  const toggle = input.id === 'enterpriseEnabled';
+  const action = toggle ? 'enterprise?enabled=' + input.checked :
+    (pq ? 'pq-default' : 'enterprise-default') + '?format=' + encodeURIComponent(input.value);
+  const status = document.getElementById(pq ? 'pqSave' : 'enterpriseSave');
+  savingAttestation = true;
+  for (const id of ['pqDefault','enterpriseEnabled','enterpriseDefault']) document.getElementById(id).disabled = true;
+  status.textContent = 'Saving…';
+  try {
+    const res = await fetch('/api/attestation/' + action, {method:'POST',headers:{'X-Fidont-Attestation':'update'}});
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error || 'Save failed');
+    savingAttestation = false;
+    renderAttestation(data.attestation_trust, data.authenticator);
+    status.textContent = 'Saved';
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    savingAttestation = false;
+    pollStatus();
+  }
+}
 let credSpace = '';
 let credAccess = 'off', credEpoch = 0;
 let credRequest = null, credTimer = null, credRefreshQueued = false;

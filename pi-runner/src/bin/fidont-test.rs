@@ -368,7 +368,14 @@ fn transport_selection() {
 
 #[path = "qualification/lifecycle.rs"]
 mod lifecycle;
+#[path = "qualification/attestation.rs"]
+mod attestation;
 fn main() {
+    if let [mode, bus] = std::env::args().skip(1).collect::<Vec<_>>().as_slice()
+        && mode == "attestation"
+    {
+        return attestation::run(bus);
+    }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if let [mode, action] = args.as_slice()
         && mode == "lifecycle"

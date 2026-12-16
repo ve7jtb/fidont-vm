@@ -23,6 +23,11 @@ const el = id => document.getElementById(id);
 const rows = () => document.querySelectorAll('.cred-row').length;
 const result = data => ({status:200,ok:true,json:async()=>data});
 async function run() {
+  renderTrust({attestation_trust:{profile:'generated',leaf_sha256:'abcd',batch_mtc:true,enterprise_mtc:true,types:['basic_full']}});
+  check(el('leafHash').textContent==='abcd' && el('batchTrust').textContent==='Verified','batch diagnostics');
+  check(el('enterpriseTrust').textContent.includes('disabled'),'disabled enterprise');
+  renderTrust({});
+  check(el('attTypes').textContent==='Unverified' && el('issuerBinding').textContent.includes('Unknown'),'missing trust profile');
   const name = 'Łukasz 東京 <b>literal</b>';
   const rp = 'long.'.repeat(32) + 'example';
   const first = {id:'01',rp_id:rp,user_name:name,enabled:true,alg:-7,alg_name:'ES256'};
@@ -133,6 +138,9 @@ with tempfile.TemporaryDirectory() as tmp:
         + "<script>"
         + source[source.index("const testEl="):source.index("let lastSeq = 0;")]
         + functions
+        + "\nfunction renderTrust(s) {const a={enterprise_enabled:false};\n"
+        + source[source.index("    const trust = s.attestation_trust"):source.index("    if (s.packed_attestation?.batch_key)")]
+        + "}\n"
         + "\nfunction setAccess(s) {\n"
         + access
         + "}\n"

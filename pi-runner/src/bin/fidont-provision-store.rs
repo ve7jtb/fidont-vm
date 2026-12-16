@@ -341,9 +341,79 @@ fn export_release_store(image: &OfflineStore, output: &Path) -> Result<(), Strin
     clean.save(output, true)
 }
 
+// Repair only a byte-for-byte match to the signed legacy test leaf.
+fn repair_batch(source: &Path, dest: &Path, seed: Option<&Path>) -> Result<(), String> {
+    use fidont_pi::attestation::{self, BatchKeyAlg, CertSigAlg, PackedAttestationConfig};
+    let _guard = fidont_pi::lock_store(source).map_err(|e| e.to_string())?;
+    let mut image = OfflineStore::open(source)?;
+    if image.store.storage().num_pages() < 16 { return Err("Pi store required".into()); }
+    let err = |e| format!("Batch repair: {e:?}");
+    let guid = image.aaguid().map_err(err)?;
+    let original = image.get_attestation(AttestationId::Batch).map_err(err)?.ok_or("no batch")?;
+    let cfg = PackedAttestationConfig {batch_key: BatchKeyAlg::P521, cert_sig: CertSigAlg::MlDsa87};
+    let expected = attestation::generate_packed_attestation(cfg, &guid)?;
+    if original.certificate != expected.leaf_cert_der ||
+        attestation::checked_packed_leaf(&original, &guid)?.is_none() {
+        return Err("not the legacy P-521 / ML-DSA-87 test identity".into());
+    }
+    if let Some(path) = seed {
+        use opensk::ctap::mtc::ProvisionedMtcAttestation;
+        let factory = OfflineStore::open(path)?;
+        validate_release_store(&factory)?;
+        let mut batch = factory.get_attestation(AttestationId::Batch).map_err(err)?.ok_or("missing batch")?;
+        if guid != factory.aaguid().map_err(err)? || !fidont_pi::metadata::valid_batch_mtc(&batch, &guid) {
+            return Err("untrusted MTC seed".into());
+        }
+        let mut mtc = ProvisionedMtcAttestation::from_bytes(&batch.certificate).ok_or("invalid MTC")?;
+        mtc.classical_key = Some(original.wrapped_private_key);
+        mtc.classical_x5c = Some(original.certificate);
+        batch.certificate = mtc.to_bytes().map_err(err)?;
+        image.set_attestation(AttestationId::Batch, None).map_err(err)?;
+        image.set_attestation(AttestationId::Batch, Some(&batch)).map_err(err)?;
+        let actual = image.get_attestation(AttestationId::Batch).map_err(err)?.ok_or("missing restored batch")?;
+        if actual.certificate != batch.certificate || !fidont_pi::metadata::valid_batch_mtc(&actual, &guid) {
+            return Err("MTC readback mismatch".into());
+        }
+    }
+    attestation::write_profile(&mut image, cfg).map_err(err)?;
+    fidont_pi::env::seal_image(&mut image.store).map_err(|e| e.to_string())?;
+    let before = OfflineStore::open(source)?;
+    if before.source_sha256 != image.source_sha256 { return Err("source changed".into()); }
+    for store in [&before, &image] {
+        for key in store.iter().map_err(err)? {
+            let k = key.map_err(err)?;
+            use opensk::api::persist::keys;
+            if seed.is_some() && (matches!(k, keys::ATTESTATION_CERTIFICATE | keys::ATTESTATION_PRIVATE_KEY | keys::ATTESTATION_ID)
+                || keys::ATTESTATION_CERTIFICATE_EXTRA_SHARDS.contains(&k)) { continue; }
+            if !matches!(k, attestation::PACKED_PROFILE | attestation::PROFILE_TAIL | fidont_pi::env::IMAGE_RECORD)
+                && before.find(k).map_err(err)? != image.find(k).map_err(err)? {
+                return Err(format!("unexpected change to record {k}"));
+            }
+        }
+    }
+    if !matches!(attestation::read_profile(&image), attestation::BatchProfile::Generated(c) if c == cfg) {
+        return Err("profile failed readback".into());
+    }
+    image.save(dest, true)
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let path_ok = |value: &String| !value.is_empty() && !value.starts_with("--");
+    if args.first().is_some_and(|a| a == "--repair-packed") {
+        if args.len() != 3 || !args[1..].iter().all(path_ok) {
+            usage_error("--repair-packed INPUT NEW_OUTPUT");
+        }
+        repair_batch(Path::new(&args[1]), Path::new(&args[2]), None).unwrap_or_else(|e| usage_error(&e));
+        return;
+    }
+    if args.first().is_some_and(|a| a == "--restore-dual") {
+        if args.len() != 4 || !args[1..].iter().all(path_ok) {
+            usage_error("--restore-dual INPUT FACTORY NEW_OUTPUT");
+        }
+        repair_batch(Path::new(&args[1]), Path::new(&args[3]), Some(Path::new(&args[2]))).unwrap_or_else(|e| usage_error(&e));
+        return;
+    }
     let valid = match args.first().map(String::as_str) {
         Some("--export-release-store") => args.len() == 3 && path_ok(&args[1]) && path_ok(&args[2]),
         Some("--build-info") => args.len() == 1,

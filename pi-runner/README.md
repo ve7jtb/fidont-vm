@@ -278,3 +278,26 @@ Pass a filename after every path option. Omitting `--out` entirely selects
 in-place editing for issuer and classical updates. Migrations require a new
 output file. A vendor AAGUID change must agree with the staged batch certificate.
 Live metadata only includes MTC anchors for independently verified roles.
+
+## Recovering legacy test attestation
+
+The offline helper recognizes the exact signed FIDOnt P-521 test certificate
+issued by the project's ML-DSA-87 packed root. It checks the AAGUID and public
+key before restoring the issuer binding. Unknown or mismatched identities
+are refused. Use a quiesced backup in a private directory. Both commands
+require a fresh output path and leave the input untouched.
+
+```sh
+fidont-provision-store --repair-packed legacy.bin packed.bin
+fidont-provision-store --restore-dual packed.bin verified-factory.bin dual.bin
+fidont-provision-store --metadata dual.bin
+```
+
+Use the reviewed FIDOnt test factory seed with matching AAGUID and pinned
+batch MTC proof. The second step keeps the old classical key and leaf as
+the packed fallback, imports the seed's batch MTC material and rebinds
+the profile. It checks all records outside the batch, profile and image
+seal against the input before publishing a new file. More certificate
+data reduces the available credential capacity. These shared test
+identities are suitable only for test devices. Never ship a device store
+as a factory seed.

@@ -1515,6 +1515,9 @@ impl ControlState {
         let vhci_loopback = daemons.lines().any(|s| s == "loopback");
         let state = self.committed_state();
         let packed_att_json = Self::profile_json(&state);
+        let trust_json = format!(r#"{{"profile":"{}","leaf_sha256":"{}","batch_mtc":{},"enterprise_mtc":{},"types":[{}]}}"#,
+            state.profile.name(), state.mtc.leaf_sha256(), state.mtc.validated(0),
+            state.mtc.validated(1), state.mtc.types(&state.profile));
         let snap = state.snapshot;
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
@@ -1523,7 +1526,7 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"attestation_trust\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
             self.credential_access.label(),
@@ -1560,7 +1563,7 @@ impl ControlState {
             last_event,
             touchly_json,
             algs_json,
-            packed_att_json,
+            packed_att_json, trust_json,
             json_escape(&snap.aaguid),
             snap.firmware_version,
             snap.resident_keys,
@@ -2944,7 +2947,14 @@ const INDEX_HTML: &str = r#"<!doctype html>
     </div>
 
     <div class="card">
-      <h2>Non-PQ Packed Attestation &amp; MDS3 Metadata</h2>
+      <h2>Attestation and MDS3 metadata</h2>
+      <div class="kv" style="margin-bottom:8px">
+        <div class="k">Issuer binding</div><div class="v" id="issuerBinding">—</div>
+        <div class="k">Batch certificate SHA-256</div><code id="leafHash" style="overflow-wrap:anywhere">—</code>
+        <div class="k">Batch MTC anchor</div><div class="v" id="batchTrust">—</div>
+        <div class="k">Enterprise MTC anchor</div><div class="v" id="enterpriseTrust">—</div>
+        <div class="k">Attestation types</div><div class="v" id="attTypes">—</div>
+      </div>
       <div class="kv" style="margin-bottom:8px">
         <div class="k">Active Packed</div><div class="v" id="stPackedAtt">-</div>
       </div>
@@ -3306,6 +3316,13 @@ async function pollStatus() {
     const psOn = psList.filter(x => x.enabled).length;
     document.getElementById('stFnDsa').textContent = `${s.fndsa_backend} · keygen v${s.fndsa_keygen_version} · ${s.fndsa_validation}`;
     document.getElementById('stFw').textContent = `v${a.firmware_version} (CTAP 2.3 · ${credOn}/${credList.length} cred · ${psOn}/${psList.length} ps7)`;
+    const trust = s.attestation_trust || {};
+    const anchorLabel = valid => valid ? 'Verified' : 'Missing or unverified';
+    document.getElementById('issuerBinding').textContent = ({generated:'Project test issuer',external:'External issuer',self:'Self-attestation'})[trust.profile] || 'Unknown — check provisioning';
+    document.getElementById('leafHash').textContent = trust.leaf_sha256 || 'Unavailable';
+    document.getElementById('batchTrust').textContent = anchorLabel(trust.batch_mtc);
+    document.getElementById('enterpriseTrust').textContent = anchorLabel(trust.enterprise_mtc) + (a.enterprise_enabled ? ' (enabled)' : ' (disabled)');
+    document.getElementById('attTypes').textContent = trust.types?.join(', ') || 'Unverified';
     if (s.packed_attestation?.batch_key) {
       const pa = s.packed_attestation;
       document.getElementById('stPackedAtt').textContent = `${pa.batch_key_label} / ${pa.cert_sig_label}`;

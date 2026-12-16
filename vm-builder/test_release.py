@@ -419,7 +419,7 @@ sudo(){ test "$1" = rm; rmdir "$5"; }
         first = folder / "fidont_mds3_metadata.json"
         original = first.read_bytes()
         for formats, types in [(["packed"], ["basic_full", "basic_surrogate"]),
-                               (["mtc", "packed"], ["basic_surrogate"])]:
+                               (["mtc", "packed"], ["basic_surrogate"]), (["mtc", "packed"], ["basic_full", "basic_surrogate"])]:
             live = json.loads(original)
             live["attestationFormats"] = live["authenticatorGetInfo"]["attestationFormats"] = formats
             live["attestationTypes"] = types

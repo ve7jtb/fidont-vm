@@ -156,3 +156,38 @@ The replay command verifies the dashboard download and injects 24 defects into t
 The inventory in pi-runner/src/bin/qualification/cases.txt defines the order and expected outcomes. Both runners send CTAP commands through Linux dummy_hcd using hidraw for HID and usbfs for CCID. The direct path needs no PC/SC middleware. In a guest with pcscd and fidont-ccid-client installed, the fixture also checks GetInfo through PC/SC after the direct exchanges. Keep the PC/SC service from claiming the interface during the direct phase. The optional check is reported separately. No physical USB device is needed. Loopback HTTP supplies the dashboard state, dynamic metadata and the UI-only disable and enable operations. All CTAP commands use simulated USB.
 
 Each runner starts with its own temporary store and SCP keys. The fixture checks the original guest store, keys and configuration by digest on exit. Integrity checks the factory GetInfo profile on both transports. The native expectations are pinned to this profile and must be reviewed when the factory metadata changes. Regression creates temporary non-discoverable credentials and verifies assertions on the opposite transport, including rejection of a corrupted signature for ES256 and both FN-DSA variants. Cleanup discards the temporary state. Each runner also creates a discoverable ES256 credential. A shared Node fixture drives restarts and reset. Rust and ECMAScript implement PIN changes, authenticated enumeration, user update and deletion separately over the USB adapter. Each runner verifies discovery and allow-list responses across both transports and restarts. The reference then runs seven original Mocha tests over HID. They cover GetInfo P-1 through P-3, key agreement P-1 for each PIN protocol, MakeCredential request P-1 and GetAssertion request P-1. A registered case only counts if Mocha reports it as passed. Each lifecycle checks live metadata against both transports at eleven checkpoints, including a persisted algorithm change. Deletion is verified before reset. The multi-account matrix exercises ES256 and both FN-DSA variants, stale updates, conflicts, disabled records, access changes and CCID policy. Each restart preserves the temporary store until its runner finishes. An interrupted fixture requires a new overlay.
+
+## Attestation matrix
+
+Use a fresh private qualification directory on Touchly2 with the tools and Node
+trees described above. The build must have retained its QCOW2 files. Run the
+following from that directory for each architecture, with Q pointing to this
+checkout's vm-builder/qualification directory and INPUT containing the reviewed
+reference.cjs, suite.json and reference-build.json.
+
+```sh
+for arch in arm64 amd64; do
+    bash "$Q/qualify-attestation.sh" "$RUN" "$INPUT" "$arch" || exit 1
+done
+```
+
+Each guest boots offline with a read-only test disk. It runs both headless
+implementations over simulated USB with a fresh RAM store for each runner and
+transport. Each run requests all 16 credential algorithms with no preference,
+explicit mtc, none and packed. A captured transcript is not a verification
+result. It contains test credential IDs. Keep it private and delete it after
+host verification. Use Python with fido2 and a cryptography build that supports
+ML-DSA-87. Copy each .evidence directory to the verification host and run
+
+```sh
+for arch in arm64 amd64; do
+    python3 -B "$Q/attestation.py" "$arch.evidence" > "$arch.csv" || exit 1
+    python3 -B "$Q/replay_attestation.py" "$arch.evidence/"*.ndjson || exit 1
+done
+```
+
+The verifier checks selection, uniqueness, credential keys, RP hash, presence,
+AAGUID, signatures, issuer pins, MTC key references against the reviewed
+inventory, empty none statements and all 256 results per architecture.
+The reader follows FIDOnt's existing 7-bit HID continuation wrap for large
+certificates. This does not establish compatibility with other HID clients.

@@ -72,6 +72,19 @@ fn endpoint(hid: bool) -> File {
         f
     }
 }
+fn next_sequence(seq: u8) -> u8 {
+    (seq + 1) & 0x7f
+}
+
+#[test]
+fn large_attestation_sequence_wraps() {
+    let mut seq = 0;
+    for index in 0..1110 {
+        assert_eq!(seq as usize, index % 128);
+        seq = next_sequence(seq);
+    }
+}
+
 fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
     assert!(data.len() <= 7609);
     let mut packet = [0u8; 65];
@@ -116,13 +129,14 @@ fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
     };
     assert_eq!(first[4], cmd, "HID command");
     let length = u16::from_be_bytes([first[5], first[6]]) as usize;
-    assert!(length <= 7609);
+    // The two-byte response length is authoritative. The FIDOnt sender
+    // wraps continuation numbers at 128, including for large PQ certificates.
     let mut result = first[7..].to_vec();
     let mut seq = 0;
     while result.len() < length {
         let r = frame();
         assert_eq!(r[4], seq);
-        seq += 1;
+        seq = next_sequence(seq);
         result.extend_from_slice(&r[5..]);
     }
     result.truncate(length);

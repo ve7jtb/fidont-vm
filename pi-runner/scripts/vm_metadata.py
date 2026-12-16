@@ -22,7 +22,7 @@ def validate_trust(statement, anchors, name):
     # These five VM profiles pin both MTC and packed issuers. Do not
     # publish those anchors for a different or incomplete format set.
     if (statement.get("attestationFormats") != ["mtc", "packed"]
-            or statement.get("attestationTypes") != ["basic_full", "basic_surrogate"]):
+            or statement.get("attestationTypes") != ["basic_full"]):
         raise ValueError(f"{name}: inconsistent VM attestation formats or types")
     roots = statement.get("attestationRootCertificates")
     if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots) or [

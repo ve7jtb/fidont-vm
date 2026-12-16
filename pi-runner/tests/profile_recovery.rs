@@ -925,3 +925,37 @@ fn publication_survives_interrupted_writer() {
     assert!(publish_private(&dir, false, |_| Ok(())).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn legacy_repair_preserves_credentials_and_requires_exact_issuer() {
+    let dir = std::env::temp_dir().join(format!("fidont-legacy-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("legacy.bin");
+    let dest = dir.join("verified.bin");
+    let open = |path: PathBuf| PiEnv::new(Some(path), SharedHid::new(MemoryHidTransport::default()),
+        Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()))).unwrap();
+    let repair = || Command::new(env!("CARGO_BIN_EXE_fidont-provision-store"))
+        .arg("--repair-packed").arg(&path).arg(&dest).output().unwrap().status.success();
+    for cert_sig in [CertSigAlg::P256, CertSigAlg::MlDsa87] {
+        let mut env = open(path.clone());
+        let pair = generate_packed_attestation(PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P521, cert_sig,
+        }, &[0;16]).unwrap();
+        env.install_packed(&pair).unwrap();
+        env.remove(PACKED_PROFILE).unwrap();
+        env.insert(1700, &stored(7, "test.invalid")).unwrap();
+        drop(env);
+        let original = fs::read(&path).unwrap();
+        assert_eq!(repair(), cert_sig == CertSigAlg::MlDsa87);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(dest.exists(), cert_sig == CertSigAlg::MlDsa87);
+    }
+    let restored = open(dest.clone());
+    assert_eq!(restored.find(1700).unwrap().unwrap(), stored(7, "test.invalid"));
+    assert_eq!(read_profile(&restored).name(), "generated");
+    drop(restored);
+    let original = fs::read(&dest).unwrap();
+    assert!(!repair());
+    assert_eq!(fs::read(&dest).unwrap(), original);
+    fs::remove_dir_all(dir).unwrap();
+}

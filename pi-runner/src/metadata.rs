@@ -142,7 +142,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 include!(concat!(env!("OUT_DIR"), "/mtc.rs"));
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MtcTrust([Option<([u8; 32], bool)>; 2]);
+pub(crate) struct MtcTrust([Option<([u8; 32], bool)>; 2], bool, Option<String>);
 
 impl MtcTrust {
     pub(crate) fn refresh(&mut self, store: &impl opensk::api::persist::Persist) {
@@ -155,6 +155,7 @@ impl MtcTrust {
         for (index, role) in [Batch, Enterprise].into_iter().enumerate() {
             let slot = &mut self.0[index];
             let Ok(Some(att)) = store.get_attestation(role) else {
+                if index == 0 { self.1 = false; self.2 = None; }
                 *slot = None;
                 continue;
             };
@@ -162,8 +163,32 @@ impl MtcTrust {
                 .chain_update(Sha256::digest(&att.certificate))
                 .chain_update(Sha256::digest(&att.wrapped_private_key)).finalize().into();
             if slot.is_none_or(|(old, _)| old != hash) {
+                if index == 0 {
+                    self.1 = opensk::ctap::mtc::ProvisionedMtcAttestation::from_bytes(&att.certificate)
+                        .is_some_and(|bundle| bundle.x5c.is_none());
+                    self.2 = crate::attestation::checked_packed_leaf(&att, &guid).ok().flatten()
+                        .map(|der| format!("{:x}", Sha256::digest(der)));
+                }
                 *slot = Some((hash, matches_anchor(&att, &guid, index).is_some()));
             }
+        }
+    }
+
+    pub(crate) fn leaf_sha256(&self) -> &str {
+        self.2.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn validated(&self, role: usize) -> bool {
+        self.0[role].is_some_and(|(_, valid)| valid)
+    }
+
+    pub(crate) fn types(&self, profile: &crate::attestation::BatchProfile) -> &'static str {
+        use crate::attestation::BatchProfile::*;
+        match profile {
+            Surrogate => r#""basic_surrogate""#,
+            Unknown if !self.validated(0) => "",
+            _ if self.validated(0) && self.1 => r#""basic_full", "basic_surrogate""#,
+            _ => r#""basic_full""#,
         }
     }
 
@@ -174,6 +199,11 @@ impl MtcTrust {
             .filter_map(|(entry, status)| status?.1.then_some(entry.trim())).collect();
         (!valid.is_empty()).then(|| format!("[{}]", valid.join(",")))
     }
+}
+
+/// Check the batch proof and signer against the pinned inventory before importing it.
+pub fn valid_batch_mtc(att: &opensk::api::persist::Attestation, guid: &[u8;16]) -> bool {
+    matches_anchor(att, guid, 0).is_some()
 }
 
 fn matches_anchor(att: &opensk::api::persist::Attestation, guid: &[u8; 16], index: usize) -> Option<()> {
@@ -581,11 +611,7 @@ pub(crate) fn verified_metadata(
         BatchProfile::External(_) => "External batch".into(),
         BatchProfile::Unknown => "Batch issuer unavailable".into(),
     };
-    let types = if matches!(profile, BatchProfile::Surrogate) {
-        r#""basic_surrogate""#
-    } else {
-        r#""basic_full", "basic_surrogate""#
-    };
+    let types = trust.types(profile);
     let desc = format!(
         "Fidont Post-Quantum Authenticator ({label}, {} algorithms enabled)",
         auth_alg_names.len()
@@ -877,6 +903,21 @@ mod tests {
         assert!(json.contains("\"authenticatorConfigCommands\": [ 1, 2, 3 ]"));
         assert!(json.contains("\"previewSign\""));
         assert!(json.contains("\"previewSign7\""));
+    }
+
+    #[test]
+    fn types_follow_provisioning() {
+        use crate::attestation::BatchProfile::*;
+        let mut trust = MtcTrust::default();
+        assert_eq!(trust.types(&Unknown), "");
+        assert_eq!(trust.types(&Surrogate), r#""basic_surrogate""#);
+        assert_eq!(trust.types(&Generated(Default::default())), r#""basic_full""#);
+        trust.0[1] = Some(([0;32], true));
+        assert_eq!(trust.types(&Unknown), "");
+        trust.0[0] = Some(([0;32], true));
+        assert_eq!(trust.types(&Unknown), r#""basic_full""#);
+        trust.1 = true;
+        assert_eq!(trust.types(&Unknown), r#""basic_full", "basic_surrogate""#);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "reference_sha256": "6671a97a0c79eeca1f02de766c6a822ee6c46bf905cb9f5c51af45a100cb26ce",
-  "suite_content_sha256": "0247a2d7be2fdc6017067653e14db08086f1a398d73e82bc2bdfbb03890bb520",
+  "suite_content_sha256": "15f74bba20aa4d81e2417eb2931e9a2169dac633480a36a126f99a1d1e8ccea9",
   "node_version": "v24.22.0",
   "node": {
     "arm64": "719a43d185f3b6a59d8fcbba1ff06b93c75f76fb0bb9916f81d33921615d4cb5",

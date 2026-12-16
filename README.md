@@ -426,6 +426,10 @@ and a free local port 19089. It checks the binaries and seed files in both image
 then starts the native runner twice on each copied seed, including a second copy of
 the same ARM64 seed. Full guest OS boot tests remain separate.
 
+### Dashboard conformance tests
+
+The [private test VM](vm-builder/qualification/README.md#conformance-tests-in-the-vm-dashboard) adds **Conformance Tests** alongside **Authenticator**. Run integrity or regression checks with Rust and ECMAScript over simulated USB HID and CCID. USB sharing pauses during the run. Download HTML or JSON before rebooting.
+
 ### Live hardware
 
 On macOS with Python `fido2` installed and the hardware attached, the following

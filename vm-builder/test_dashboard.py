@@ -74,6 +74,37 @@ async function run() {
   setAccess({credential_management:'full'});
   await new Promise(resolve=>setTimeout(resolve,20));
   check(rows()===1 && !el('credList').textContent.includes(name),'refresh after deletion');
+  let requests=[], downloads=[];
+  const row={runner:'reference',id:'<b>info.hid</b>',status:'passed',ms:17};
+  const final={state:'passed',mode:'regression',runner:'reference',bus:'hid',rows:[row]};
+  window.fetch=async(url,opts)=>{
+    requests.push([url,opts]);
+    return result(opts.method==='POST'?{state:'running'}:final);
+  };
+  showTests(true);
+  await new Promise(resolve=>setTimeout(resolve,10));
+  check(el('authPanel').hidden&&!el('testPanel').hidden,'test navigation');
+  check(!el('testOptions').disabled,'ready');
+  renderTests({state:'unavailable'});
+  check(el('testOptions').disabled&&el('testDownloads').hidden,'no private payload');
+  renderTests({state:'running',rows:[row,{...row,status:'pending'}]});
+  check(el('testOptions').disabled&&el('testProgress').value===1&&el('testProgress').max===2,'progress');
+  renderTests({state:'idle'});
+  el('testRunner').value='reference';
+  el('testBus').value='hid';
+  window.confirm=()=>true;
+  await runTests('regression');
+  await new Promise(resolve=>setTimeout(resolve,10));
+  const post=requests.find(x=>x[1].method==='POST');
+  check(post[0]==='/api/conformance?mode=regression&runner=reference&bus=hid'&&post[1].headers['X-FIDOnt-Test']==='start','job choices');
+  check(!el('testRows').querySelector('b')&&!el('testDownloads').hidden,'escaped result');
+  URL.createObjectURL=b=>{downloads.push(b);return 'blob:test'};
+  HTMLAnchorElement.prototype.click=()=>{};
+  downloadTests('html');downloadTests('json');
+  check((await downloads[0].text()).includes('&lt;b&gt;info.hid'),'safe report');
+  check(JSON.parse(await downloads[1].text()).rows[0].ms===17,'JSON report');
+  showTests(false);
+  check(!el('authPanel').hidden,'return to console');
   document.body.dataset.test='passed';
 }
 run().catch(e=>document.body.dataset.error=String(e));
@@ -89,6 +120,7 @@ with tempfile.TemporaryDirectory() as tmp:
     html.write_text(
         page
         + "<script>"
+        + source[source.index("const testEl="):source.index("let lastSeq = 0;")]
         + functions
         + "\nfunction setAccess(s) {\n"
         + access

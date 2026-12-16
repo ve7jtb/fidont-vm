@@ -7,12 +7,24 @@ mode=${1:-integrity}
 case "$mode" in integrity|regression|boot-save|boot-check) ;; *) exit 2;; esac
 export FIDONT_SESSION=${2:?session UUID required} FIDONT_FIXTURE=1
 [[ $FIDONT_SESSION =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+dashboard=${FIDONT_DASHBOARD_JOB:-0}
+runners="rust reference"
+if [[ $dashboard == 1 ]]; then
+    [[ $PWD == /usr/local/lib/fidont-tests && $mode != boot-* ]]
+    [[ $(cat /run/fidont-dashboard-job) == "$mode $FIDONT_TEST_RUNNER $FIDONT_TEST_BUS" ]]
+    case "$FIDONT_TEST_RUNNER" in both) ;; rust|reference) runners=$FIDONT_TEST_RUNNER;; *) exit 2;; esac
+    case "$FIDONT_TEST_BUS" in both|hid|ccid) ;; *) exit 2;; esac
+    [[ ! -e /sys/kernel/config/usb_gadget/fidont && ! -e /dev/hidg0 ]]
+    ! systemctl is-active --quiet fidont-pi || exit 1
+else
+unset FIDONT_TEST_BUS FIDONT_TEST_RUNNER FIDONT_DASHBOARD_JOB
 test "$(findmnt -n -o LABEL -T "$PWD")" = FIDONT-TEST
 source_dev=$(findmnt -n -o SOURCE -T "$PWD")
 block=/sys/block/${source_dev##*/}
 [[ $(cat "$block/serial") == FIDONT-TEST && $(cat "$block/ro") == 1 ]]
 [[ $(ls /sys/class/net) == lo ]] || { echo "Offline guest required" >&2; exit 1; }
 
+fi
 sha256sum --check --status SHA256SUMS
 state=/run/fidont-test
 report=/run/fidont-qualification
@@ -67,12 +79,15 @@ cleanup(){
     if (( result == 0 )); then
         printf 'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\n' > "$report/cleanup.log" || result=1
     fi
+    if [[ $dashboard == 1 && -f $state/events ]]; then
+        cp "$state/events" "$report/events" || result=1
+    fi
     rm -rf -- "$state" || result=1
     [[ ! -e $state ]] || result=1
     if (( result == 0 )); then echo temporary=removed >> "$report/cleanup.log" || result=1; fi
     mark end || result=1
     dmesg | awk -v id="fidont-$FIDONT_SESSION" -f usb-events.awk > "$report/usb.log" || result=1
-    if [[ $mode != boot-* ]]; then
+    if [[ $mode != boot-* && $dashboard != 1 ]]; then
         timeout 60 ./node report.cjs "$mode" "$result" || result=1
     fi
     if (( result )); then
@@ -86,6 +101,7 @@ cleanup(){
 phase=preflight
 trap cleanup EXIT
 trap 'exit 1' TERM INT
+if [[ $dashboard != 1 ]]; then
 systemctl stop systemd-networkd-wait-online.service || :
 for n in {1..100}; do
     [[ -s /var/lib/fidont/scp_keys.bin && ! -e /var/lib/fidont/store.initialize ]] && break
@@ -97,11 +113,15 @@ systemctl is-active --quiet fidont-pi
 timeout 90 ./node preflight.cjs > "$report/preflight.json"
 mark teardown
 systemctl stop virtualhere fidont-pi fidont-usb-gadget
+else
+    mark teardown
+fi
 if pgrep -x vhusbd || pgrep -x usbipd || pgrep -x fidont-pi; then exit 1; fi
 sha256sum /var/lib/fidont/{scp_keys,store}.bin /etc/default/fidont-pi > "$state/before"
 set -a
 source /etc/default/fidont-pi
 set +a
+if [[ $dashboard == 1 ]]; then export FIDONT_CREDENTIAL_MANAGEMENT=full; fi
 [[ $FIDONT_CREDENTIAL_MANAGEMENT == full ]]
 staged=1
 launch(){
@@ -137,6 +157,7 @@ stop_candidate(){
 run_group(){
     local name=$1
     phase=$name
+    echo "$name" > "$report/phase"
     shift
     timeout 1500 ./node reference.cjs "$@" > "$report/$name.json" &
     child=$!
@@ -185,8 +206,9 @@ if [[ $mode == boot-* ]]; then
     mode=regression
     rm -f "$state"/{scp_keys.bin,store.bin}
 fi
-for runner in rust reference; do
+for runner in $runners; do
     phase=$runner
+    echo "$runner" > "$report/phase"
     "$gadget" local-test composite
     # Prevalidated release seed supplied on the read-only disk, never the active store.
     install -m 600 factory.bin "$state/store.bin"
@@ -203,12 +225,12 @@ for runner in rust reference; do
     fi
     grep -q '"ok":true' "$report/$runner.json"
     cat "$report/$runner.json"
-    if [[ $mode == regression ]]; then
+    if [[ $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]]; then
         run_group "$runner-life" lifecycle metadata.json "$runner"
         if [[ $runner == reference ]]; then run_group original original metadata.json; fi
     fi
     # PC/SC claims the CCID interface. Only try it after all direct USB exchanges.
-    if [[ $runner == reference ]] && command -v fidont-ccid-client >/dev/null && command -v pcscd >/dev/null; then
+    if [[ $dashboard != 1 && $runner == reference ]] && command -v fidont-ccid-client >/dev/null && command -v pcscd >/dev/null; then
         timeout 45 fidont-ccid-client --reader FIDOnt --suite cleartext --cmd get-info > "$report/pcsc.log"
         grep -q 'AuthenticatorGetInfo OK' "$report/pcsc.log"
     fi

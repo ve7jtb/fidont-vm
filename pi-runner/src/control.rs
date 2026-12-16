@@ -1876,6 +1876,69 @@ pub fn serve_dashboard(
     }))
 }
 
+const TEST_JOB: &str = "/run/fidont-dashboard-job";
+const TEST_RESULT: &str = "/run/fidont-dashboard-result";
+const TEST_UNIT: &str = "fidont-dashboard-tests.service";
+
+fn test_request(target: &str, headers: &str) -> Option<String> {
+    // A browser must be on this dashboard origin to send a non-simple header.
+    let mut host = None;
+    let mut origin = None;
+    let mut intent = false;
+    for line in headers.lines().skip(1).take_while(|l| !l.is_empty()) {
+        let (key, value) = line.split_once(':')?;
+        match key.to_ascii_lowercase().as_str() {
+            "host" if host.is_none() => host = Some(value.trim()),
+            "origin" if origin.is_none() => origin = Some(value.trim()),
+            "x-fidont-test" if value.trim() == "start" => intent = true,
+            "host" | "origin" => return None,
+            _ => {}
+        }
+    }
+    if !intent || origin? != format!("http://{}", host?) { return None; }
+    let mode = query_param(target,"mode")?;
+    let runner = query_param(target,"runner")?;
+    let bus = query_param(target,"bus")?;
+    if !matches!(mode,"integrity"|"regression") || !matches!(runner,"both"|"rust"|"reference")
+        || !matches!(bus,"both"|"hid"|"ccid")
+        || target != format!("/api/conformance?mode={mode}&runner={runner}&bus={bus}") {
+        return None;
+    }
+    Some(format!("{mode} {runner} {bus}\n"))
+}
+
+fn vm_tests_enabled() -> bool {
+    cfg!(target_os="linux")
+        && std::path::Path::new("/etc/systemd/system/fidont-dashboard-tests.service").is_file()
+        && std::env::current_exe().is_ok_and(|p| p == std::path::Path::new("/usr/local/bin/fidont-pi"))
+        && std::env::var("FIDONT_GPIO_PIN").as_deref() == Ok("none")
+        && std::env::var("FIDONT_HTTP_ADDR").as_deref() == Ok("0.0.0.0:8080")
+}
+
+fn start_tests(request: &str) -> std::io::Result<()> {
+    use std::fs::{OpenOptions, remove_file};
+    let mut file = OpenOptions::new().write(true).create_new(true).open(TEST_JOB)?;
+    let start = || std::process::Command::new("/usr/bin/systemctl")
+        .args(["start","--no-block",TEST_UNIT]).status();
+    if file.write_all(request.as_bytes()).is_ok() && start().is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    let _ = remove_file(TEST_JOB);
+    Err(std::io::Error::other("Unable to start test service"))
+}
+
+#[test]
+fn dashboard_test_request_validation() {
+    let h="POST / HTTP/1.1\r\nHost: vm:8080\r\nOrigin: http://vm:8080\r\nX-FIDOnt-Test: start\r\n\r\n";
+    let url="/api/conformance?mode=regression&runner=both&bus=hid";
+    assert_eq!(test_request(url,h).as_deref(),Some("regression both hid\n"));
+    assert!(test_request(url,&h.replace("http://vm","http://elsewhere")).is_none());
+    assert!(test_request(url,&h.replace("start","")).is_none());
+    for v in ["hid&bus=ccid","hid%20ccid","hid;echo","usbip"] {
+        assert!(test_request(&url.replace("hid",v),h).is_none());
+    }
+}
+
 fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) {
     let mut buf = [0u8; 16384];
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1942,6 +2005,24 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
     let (status, content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
+        }
+        ("GET", "/api/conformance") => {
+            let body = if !vm_tests_enabled() {
+                r#"{"state":"unavailable"}"#.into()
+            } else if std::path::Path::new(TEST_JOB).exists() {
+                r#"{"state":"running","phase":"Preparing or restoring USB"}"#.into()
+            } else {
+                std::fs::read_to_string(TEST_RESULT).unwrap_or_else(|_| r#"{"state":"idle"}"#.into())
+            };
+            ("200 OK","application/json",body)
+        }
+        ("POST", "/api/conformance") => {
+            let Some(job) = test_request(target,&req) else { return error(stream,"400 Bad Request"); };
+            if !vm_tests_enabled() { return error(stream,"403 Forbidden"); }
+            if control.waiting_for_up.load(Ordering::Relaxed) || start_tests(&job).is_err() {
+                return error(stream,"409 Conflict");
+            }
+            ("202 Accepted","application/json",r#"{"state":"running"}"#.into())
         }
         ("GET", "/api/qualification") => {
             let status = std::fs::read_to_string("/run/fidont-qualification/status")
@@ -2527,6 +2608,23 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .l-touchly { color: #fbbf24; }
   .l-event { color: #34d399; }
   .l-err { color: #f87171; }
+.test-nav,#testPanel { max-width:1320px;margin:0 auto 16px }
+  .test-nav {display:flex;gap:6px;border-bottom:1px solid #334155}
+  .test-nav button {flex:none;background:transparent;color:#94a3b8;border-radius:0}
+  .test-nav button[aria-pressed=true] {color:#7dd3fc;border-bottom:3px solid #38bdf8}
+  #authPanel[hidden],#testPanel [hidden] {display:none}
+  #testOptions {display:flex;align-items:end;flex-wrap:wrap;gap:14px;padding:0;border:0}
+  #testOptions label,#testOptions button {flex:1 1 190px}
+  #testOptions select {display:block;width:100%;margin-top:6px;padding:9px;background:#0b1120;color:#f8fafc;border:1px solid #475569;border-radius:8px}
+  #testPanel p,#testSummary,#testOptions label {font-size:.86rem;line-height:1.6;color:#a9bad1}
+  #testPanel button:disabled {cursor:default;opacity:.5}
+  #testProgress {width:100%;accent-color:#38bdf8;margin:14px 0}
+  #testDownloads {margin-top:14px}
+  .btn-test {background:#7dd3fc;color:#082f49}
+  #testRows {font-size:.85rem;width:100%;text-align:left;border-collapse:collapse;margin-top:16px;overflow-wrap:anywhere}
+  #testRows td,#testRows th {padding:10px 5px;border-top:1px solid #27354b}
+  #testPanel [data-state=passed] {color:#6ee7b7}
+  #testPanel [data-state=failed] {color:#fda4af}
 </style>
 </head>
 <body>
@@ -2546,7 +2644,39 @@ const INDEX_HTML: &str = r#"<!doctype html>
   </div>
 </div>
 
-<div class="grid">
+<nav class="test-nav" aria-label="Dashboard">
+  <button class="btn-sec" id="authTab" aria-pressed="true" onclick="showTests(false)">Authenticator</button>
+  <button class="btn-sec" id="testTab" aria-pressed="false" onclick="showTests(true)">Conformance Tests</button>
+</nav>
+<section id="testPanel" hidden>
+  <div class="card">
+    <h2>Simulated USB</h2>
+    <p>Tests pause USB sharing. Each runner uses a fresh temporary store. Your credentials stay on the original store.</p>
+    <fieldset id="testOptions" disabled>
+      <label>Runner<select id="testRunner">
+        <option value="both">Both runners</option><option value="rust">Rust</option><option value="reference">ECMAScript</option>
+      </select></label>
+      <label>Transport<select id="testBus" onchange="describeTests()">
+        <option value="both">HID + CCID</option><option value="hid">HID</option><option value="ccid">CCID</option>
+      </select></label>
+      <button class="btn-sec" onclick="runTests('integrity')">Run Integrity Tests</button>
+      <button class="btn-test" onclick="runTests('regression')">Run Regression Tests</button>
+    </fieldset>
+    <p id="testScope"></p>
+  </div>
+  <div class="card">
+    <h2>Test results</h2>
+    <div role="status" id="testState">Checking availability…</div>
+    <progress id="testProgress" hidden></progress>
+    <div id="testSummary"></div>
+    <div id="testDownloads" hidden>
+      <button class="btn-sec" onclick="downloadTests('html')">Download HTML</button>
+      <button class="btn-sec" onclick="downloadTests('json')">Download JSON</button>
+    </div>
+    <table id="testRows" hidden><thead><tr><th>Runner</th><th>Test</th><th>Result</th><th>Time</th></tr></thead><tbody></tbody></table>
+  </div>
+</section>
+<div class="grid" id="authPanel">
   <div>
     <div class="card">
       <h2>FIDO Conformance Test Mode</h2>
@@ -2856,6 +2986,95 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </div>
 
 <script>
+const testEl=id=>document.getElementById(id);
+let testTimer, testEpoch=0, testResult;
+function showTests(open){
+  testEl('authPanel').hidden=open;
+  testEl('testPanel').hidden=!open;
+  testEl('authTab').setAttribute('aria-pressed',String(!open));
+  testEl('testTab').setAttribute('aria-pressed',String(open));
+  clearTimeout(testTimer);
+  ++testEpoch;
+  if(open){describeTests();pollTests()}
+}
+function describeTests(){
+  testEl('testScope').textContent='Integrity checks GetInfo. Regression adds ES256 and FN-DSA signature checks. '+
+    (testEl('testBus').value==='both'?'Both transports enable cross-transport signatures and credential management.':'Only the selected transport is exercised. Choose HID + CCID for credential management.');
+}
+const testName=r=>({reference:'ECMAScript',rust:'Rust',both:'Both runners'})[r]||r;
+function renderTests(data){
+  const {state,rows=[],phase}=data;
+  const done=state==='passed'||state==='failed';
+  testResult=done?data:null;
+  testEl('testOptions').disabled=!done&&state!=='idle';
+  testEl('testDownloads').hidden=!done;
+  const label=testEl('testState');
+  label.dataset.state=state;
+  label.textContent=({unavailable:'Requires a VM image with the private conformance tools installed.',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
+  if(phase) label.textContent+=' · '+phase;
+  const completed=rows.filter(r=>['passed','failed'].includes(r.status)).length;
+  const bar=testEl('testProgress');
+  bar.hidden=state!=='running';
+  if(rows.length){bar.max=rows.length;bar.value=completed}else bar.removeAttribute('value');
+  const text=[];
+  if(data.mode)text.push(data.mode,testName(data.runner),data.bus==='both'?'HID + CCID':data.bus.toUpperCase(),completed+' of '+rows.length+' complete');
+  if(data.metadata)text.push('Metadata '+data.metadata.passed+' passed, '+data.metadata.pending.length+' pending');
+  if(data.completed)text.push(new Date(data.completed).toLocaleString());
+  testEl('testSummary').textContent=text.join(' · ');
+  const table=testEl('testRows');
+  table.hidden=!rows.length;
+  const body=table.tBodies[0];
+  body.replaceChildren();
+  const add=(runner,id,status,ms)=>{
+    const tr=body.insertRow();
+    for(const value of [testName(runner),id,status,Number.isFinite(ms)?ms+' ms':'—'])tr.insertCell().textContent=value;
+    tr.cells[2].dataset.state=status;
+  };
+  for(const r of rows)add(r.runner,r.id,r.status,r.ms);
+  for(const g of data.groups||[])for(const id of g.results)add('reference',g.name+' '+id,'passed');
+  if(data.metadata)for(const kind of ['ids','pending','failed'])for(const id of data.metadata[kind])add('reference','Metadata '+id,kind==='ids'?'passed':kind);
+}
+async function pollTests(){
+  const epoch=++testEpoch;
+  clearTimeout(testTimer);
+  try{
+    const res=await fetch('/api/conformance',{cache:'no-store'});
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    if(epoch!==testEpoch)return;
+    renderTests(data);
+    if(data.state!=='running')return;
+  }catch{
+    if(epoch!==testEpoch)return;
+    testEl('testOptions').disabled=true;
+    testEl('testState').textContent='Reconnecting to the dashboard…';
+  }
+  testTimer=setTimeout(pollTests,1200);
+}
+async function runTests(mode){
+  if(!confirm('Pause VM USB sharing and run '+mode+' tests with temporary credentials?'))return;
+  ++testEpoch;
+  renderTests({state:'running',phase:'Starting'});
+  const params=new URLSearchParams({mode,runner:testEl('testRunner').value,bus:testEl('testBus').value});
+  try{
+    const response=await fetch('/api/conformance?'+params,{method:'POST',headers:{'X-FIDOnt-Test':'start'}});
+    if(!response.ok)alert('Unable to start. Check for an active test or pending touch request.');
+  }catch{} // The normal HTTP listener may already have paused.
+  pollTests();
+}
+function downloadTests(format){
+  if(!testResult)return;
+  const html=format==='html';
+  const content=html?'<!doctype html><meta charset="utf-8"><title>FIDOnt conformance</title><h1>FIDOnt conformance</h1>'+
+    ['testState','testSummary','testRows'].map(id=>testEl(id).outerHTML).join(''):JSON.stringify(testResult,null,2);
+  const url=URL.createObjectURL(new Blob([content],{type:html?'text/html;charset=utf-8':'application/json'}));
+  const link=document.createElement('a');
+  link.href=url;
+  link.download='fidont-'+(testResult.session||'test')+'.'+format;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),5000);
+}
+
 let lastSeq = 0;
 let delayEdited = false;
 let tlEdited = false;

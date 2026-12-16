@@ -197,7 +197,7 @@ fn verify(alg: i64, key: &Value, message: &[u8], signature: &[u8]) -> bool {
 fn cross(from: &str, to: &str, alg: i64) {
     use sha2::{Digest, Sha256};
     use sk_cbor::{cbor_array, cbor_bytes, cbor_map};
-    assert_ne!(from, to);
+    assert!(matches!(to, "hid" | "ccid"));
     let rp = "qual.fidont.test";
     let hash = Sha256::digest(rp.as_bytes());
     let make = command(
@@ -351,6 +351,37 @@ fn resident(action: &str, bus: &str) {
         std::fs::write(counter, next.to_be_bytes()).unwrap();
     }
 }
+fn selected_case(id: &str, transport: &str) -> Option<String> {
+    match transport {
+        "both" => Some(id.into()),
+        "hid" | "ccid" => match id.split('.').collect::<Vec<_>>().as_slice() {
+            ["info", bus] if *bus == transport => Some(id.into()),
+            ["cross", from, _, alg] if *from == transport => {
+                Some(format!("same.{transport}.{transport}.{alg}"))
+            }
+            _ => None,
+        },
+        _ => panic!("invalid test transport"),
+    }
+}
+
+#[test]
+fn transport_selection() {
+    for bus in ["hid", "ccid"] {
+        let cases: Vec<_> = CASES
+            .lines()
+            .filter_map(|l| selected_case(l.split_whitespace().next()?, bus))
+            .collect();
+        assert_eq!(cases.len(), 4);
+        assert_eq!(cases[0], format!("info.{bus}"));
+        assert!(
+            cases[1..]
+                .iter()
+                .all(|id| id.starts_with(&format!("same.{bus}.{bus}.")))
+        );
+    }
+}
+
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["identity"] {
@@ -393,12 +424,15 @@ fn main() {
         return;
     }
     assert!(args.len() == 1 && matches!(args[0].as_str(), "integrity" | "regression"));
+    let transport = std::env::var("FIDONT_TEST_BUS").unwrap_or_else(|_| "both".into());
     let mut passed = Vec::new();
     let mut baseline = None;
     let mut elapsed = Vec::new();
     for line in CASES.trim().lines().filter(|l| !l.starts_with('#')) {
         let mut cols = line.split_whitespace();
-        let id = cols.next().unwrap();
+        let Some(id) = selected_case(cols.next().unwrap(), &transport) else {
+            continue;
+        };
         if cols.next() == Some("regression") && args[0] != "regression" {
             continue;
         }
@@ -417,10 +451,19 @@ fn main() {
                     std::fs::write(format!("/run/fidont-test/{bus}.cbor"), buf).unwrap();
                 }
             }
-            ["cross", from, to, alg] => cross(from, to, alg.parse().unwrap()),
+            ["cross" | "same", from, to, alg] => cross(from, to, alg.parse().unwrap()),
             _ => panic!("invalid case"),
         }
         elapsed.push(start.elapsed().as_millis());
+        if std::env::var_os("FIDONT_DASHBOARD_JOB").is_some() {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/run/fidont-test/events")
+                .unwrap();
+            writeln!(f, "rust {} {}", id, elapsed.last().unwrap()).unwrap();
+        }
         passed.push(id)
     }
     assert!(!passed.is_empty());

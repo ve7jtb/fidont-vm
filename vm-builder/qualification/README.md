@@ -2,6 +2,62 @@
 
 Use a fresh disposable overlay of the matching FIDOnt VM on each architecture. The private test disk includes the candidate daemon, native Rust runner, local ECMAScript reference bundle, Node and a validated release seed. Keep it separate from the public release. Never use a live authenticator store or a guest with attached physical USB devices.
 
+## Conformance Tests in the VM dashboard
+
+Private dashboard images include the pinned Node runtime, CTAP suite, Rust runner,
+and a validated factory seed. Keep these images private. Standard images and
+physical devices show the tab as unavailable and reject test starts. The live
+authenticator's **Conformance Test Mode** preset remains a separate control.
+
+Open the VM dashboard over HTTP on port 8080 on a trusted network. Use the
+default VM settings (VirtualHere, composite USB, GPIO off). Disconnect any
+active USB client before starting. In **Conformance Tests**, choose Rust,
+ECMAScript or both, and HID, CCID or both. Confirm the temporary interruption
+of USB sharing. Keep the page open for live results. If you reload during a
+run, the maintenance page returns to the dashboard once the service is back.
+
+* **Run Integrity Tests** checks GetInfo against the factory profile and live
+  metadata of a temporary authenticator. It does not inspect your credentials.
+* **Run Regression Tests** adds ES256 and both FN-DSA signature checks.
+  Selecting one bus keeps registration and assertion on that bus. Both buses
+  enable both directions, resident credentials, PIN and management checks.
+  ECMAScript with both buses also runs seven original CTAP cases. Rust uses
+  the common Node driver for lifecycle operations and metadata comparisons.
+* Download HTML or JSON from the results card. Only the last run is retained,
+  in RAM until the next run or reboot. Pending metadata tests are shown separately.
+  Dashboard results do not replace reboot testing or independent release replay.
+
+The systemd worker pauses the normal service, prevents USB export, mounts
+the original state read-only in a private mount namespace, and uses a
+loopback-only network and dummy_hcd. Each runner gets its own test store.
+The service's ExecStopPost restores the normal gadget and daemon, checks their
+health, and compares the original files with the quiesced checksums. If a
+run fails, inspect `journalctl -u fidont-dashboard-tests` inside the VM.
+
+### Build private dashboard images on Touchly2
+
+Use a fresh private directory with the tools and Node trees described below,
+a checkout of this revision with the matching metadata and pi-runner sources,
+the completed build directory RUN and reference bundle INPUT. The builder
+uses sudo to mount a temporary copy of the verified base disk. It writes
+standalone QCOW2 files here, outside the distribution output directory.
+
+```sh
+umask 077
+for arch in arm64 amd64; do
+    bash "$Q/dashboard-image.sh" "$RUN" "$INPUT" "$arch"
+done
+```
+
+To test a disposable copy of a private image from inside the guest, copy
+`test_dashboard.cjs` into /root, then run as root after USB is ready.
+
+```sh
+cd /usr/local/lib/fidont-tests
+./node /root/test_dashboard.cjs integrity both both
+./node /root/test_dashboard.cjs regression both both
+```
+
 ## Automated dual-architecture qualification on Touchly2
 
 Use a new private working directory with a short path for QEMU sockets. Provide

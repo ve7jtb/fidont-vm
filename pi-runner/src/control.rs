@@ -19,6 +19,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 500;
 
+/// A single append keeps records from the fixture and USB clients separate.
+pub fn test_console(event: &str) {
+    if std::env::var_os("FIDONT_DASHBOARD_JOB").is_none() {
+        return;
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().append(true)
+        .open("/run/fidont-qualification/console")
+    {
+        let line = format!("{} {event}\n", format_hms_ms());
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UpMode {
@@ -146,6 +159,7 @@ impl Default for AuthenticatorSnapshot {
 }
 
 pub struct LogRing {
+    stream: u64,
     next_seq: u64,
     entries: VecDeque<(u64, String)>,
 }
@@ -153,6 +167,7 @@ pub struct LogRing {
 impl Default for LogRing {
     fn default() -> Self {
         Self {
+            stream: rand::random(),
             next_seq: 1,
             entries: VecDeque::with_capacity(MAX_LOG_LINES),
         }
@@ -847,6 +862,21 @@ impl ControlState {
 
     pub fn push_log(&self, line: impl Into<String>) {
         let raw = line.into();
+        // Only fixed, payload-free daemon milestones may leave a test fixture.
+        if std::env::var_os("FIDONT_DASHBOARD_JOB").is_some() {
+            let event = match raw.as_str() {
+                "[event] UP auto-approved" => Some("presence"),
+                "[event] UP declined" => Some("declined"),
+                "[event] UP cancelled" => Some("cancelled"),
+                "[fidont-pi] HID send error; will reconnect" => Some("hid-error"),
+                s if s.starts_with("[fidont-pi] Ready (") => Some("ready"),
+                s if s.starts_with("[fidont-pi] Reconnected to ") => Some("reconnected"),
+                _ => None,
+            };
+            if let Some(event) = event {
+                test_console(&format!("daemon {event}"));
+            }
+        }
         let ts = format_hms_ms();
         let formatted = format!("{ts} {raw}");
         eprintln!("{formatted}");
@@ -877,7 +907,7 @@ impl ControlState {
                 items.push_str(&format!("{{\"seq\":{},\"text\":\"{}\"}}", seq, json_escape(text)));
             }
         }
-        format!("{{\"next_seq\":{},\"lines\":[{}]}}", ring.next_seq, items)
+        format!("{{\"stream\":\"{:016x}\",\"next_seq\":{},\"lines\":[{}]}}", ring.stream, ring.next_seq, items)
     }
 
     pub(crate) fn register_ccid(&self) -> u64 {
@@ -1972,7 +2002,7 @@ fn test_request(target: &str, headers: &str) -> Option<String> {
     let mode = query_param(target,"mode")?;
     let runner = query_param(target,"runner")?;
     let bus = query_param(target,"bus")?;
-    if !matches!(mode,"integrity"|"regression") || !matches!(runner,"both"|"rust"|"reference")
+    if !matches!(mode,"integrity"|"regression"|"full") || (mode=="full" && (runner!="reference" || bus!="both")) || !matches!(runner,"both"|"rust"|"reference")
         || !matches!(bus,"both"|"hid"|"ccid")
         || target != format!("/api/conformance?mode={mode}&runner={runner}&bus={bus}") {
         return None;
@@ -2026,6 +2056,11 @@ fn start_tests(request: &str) -> std::io::Result<()> {
 #[test]
 fn dashboard_test_request_validation() {
     let h="POST / HTTP/1.1\r\nHost: vm:8080\r\nOrigin: http://vm:8080\r\nX-FIDOnt-Test: start\r\n\r\n";
+    let full="/api/conformance?mode=full&runner=reference&bus=both";
+    assert_eq!(test_request(full,h).as_deref(),Some("full reference both\n"));
+    for invalid in [full.replace("reference","rust"),full.replace("both","ccid")] {
+        assert!(test_request(&invalid,h).is_none());
+    }
     let url="/api/conformance?mode=regression&runner=both&bus=hid";
     assert_eq!(test_request(url,h).as_deref(),Some("regression both hid\n"));
     assert!(test_request(url,&h.replace("http://vm","http://elsewhere")).is_none());
@@ -2723,13 +2758,30 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .console-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
   .console-toolbar .controls { display: flex; align-items: center; gap: 10px; font-size: 0.83rem; }
   .console-toolbar button { flex: initial; padding: 6px 12px; font-size: 0.8rem; }
-  pre#logBox { flex: 1; margin: 0; padding: 13px; background: #050811; border: 1px solid #1e293b; border-radius: 10px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.46; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+  pre#logBox,pre#testLog { flex: 1; margin: 0; padding: 13px; background: #050811; border: 1px solid #1e293b; border-radius: 10px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; line-height: 1.46; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+  #testLog {height:clamp(260px, 50vh, 670px);overflow:auto}
+  #testPanel:not([hidden]) {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
+  #testPanel>.card:first-child {grid-column:1/-1}
+  #testPanel>.card {min-width:0}
+  #testPanel .test-console {position:sticky;top:12px}
+  @media(max-width:900px){
+    #testPanel:not([hidden]) {grid-template-columns:minmax(0,1fr)}
+    #testPanel .test-console {grid-row:2;position:static}
+  }
   .l-ctap { color: #38bdf8; }
   .l-opensk { color: #a78bfa; }
   .l-touchly { color: #fbbf24; }
   .l-event { color: #34d399; }
   .l-err { color: #f87171; }
 .test-nav,#testPanel { max-width:1320px;margin:0 auto 16px }
+  .att-group {min-width:0;margin:14px 0 0;padding:12px;border:1px solid #334155;border-radius:10px;font-size:.84rem}
+  .att-group legend {padding:0 6px;font-weight:600;color:#7dd3fc}
+  #enterpriseSettings legend {color:#c4b5fd}
+  .att-group p {font-size:.78rem;color:#a9bad1;line-height:1.5}
+  .att-group .row {align-items:center;flex-wrap:wrap}
+  .att-group select {padding:6px 8px;border:1px solid #475569;border-radius:7px;background:#0f172a;color:#e2e8f0}
+  .att-group select:disabled {opacity:.6}
+  .att-group [role=status] {overflow-wrap:anywhere;color:#cbd5e1}
   .test-nav {display:flex;gap:6px;border-bottom:1px solid #334155}
   .test-nav button {flex:none;background:transparent;color:#94a3b8;border-radius:0}
   .test-nav button[aria-pressed=true] {color:#7dd3fc;border-bottom:3px solid #38bdf8}
@@ -2755,7 +2807,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <div class="badges">
     <span id="qualificationBadge" class="badge" hidden></span>
     <span id="verBadge" class="badge">v-</span>
-    <span id="confBadge" class="badge warn" style="display:none">CONFORMANCE TEST MODE</span>
+    <span id="confBadge" class="badge warn" style="display:none">EXTERNAL TEST MODE</span>
     <span id="upBadge" class="badge">Idle</span>
     <span id="ipBadge" class="badge">IP: -</span>
     <span id="hidBadge" class="badge">HID: ?</span>
@@ -2773,7 +2825,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <section id="testPanel" hidden>
   <div class="card">
     <h2>Simulated USB</h2>
-    <p>Tests pause USB sharing. Each runner uses a fresh temporary store. Your credentials stay on the original store.</p>
+    <p>Leave external test mode off for built-in tests. USB sharing pauses while each runner uses a temporary authenticator. Your original credentials stay isolated.</p>
     <fieldset id="testOptions" disabled>
       <label>Runner<select id="testRunner">
         <option value="both">Both runners</option><option value="rust">Rust</option><option value="reference">ECMAScript</option>
@@ -2783,6 +2835,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </select></label>
       <button class="btn-sec" onclick="runTests('integrity')">Run Integrity Tests</button>
       <button class="btn-test" onclick="runTests('regression')">Run Regression Tests</button>
+      <button class="btn-test" onclick="runTests('full')">Run Full Authenticator Suite</button>
+      <p>Full suite uses ECMAScript with HID for protocol tests and CCID for NFC APDUs regardless of the selectors above. Allow up to 55 minutes. Unsupported features and interactive cases are reported separately. This is a local test, not certification.</p>
     </fieldset>
     <p id="testScope"></p>
   </div>
@@ -2795,19 +2849,31 @@ const INDEX_HTML: &str = r#"<!doctype html>
     <div id="testDownloads" hidden>
       <button class="btn-sec" onclick="downloadTests('html')">Download HTML</button>
       <button class="btn-sec" onclick="downloadTests('json')">Download JSON</button>
+      <button class="btn-sec" onclick="downloadTests('txt')">Download log</button>
     </div>
     <table id="testRows" hidden><thead><tr><th>Runner</th><th>Test</th><th>Result</th><th>Time</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="card test-console">
+    <div class="console-toolbar">
+      <h2 style="margin:0">Live test console</h2>
+      <div class="controls">
+        <label><input id="testScroll" type="checkbox" checked> Auto-scroll</label>
+      </div>
+    </div>
+    <pre id="testLog" tabindex="0" aria-label="Test activity">Waiting for a test run</pre>
+    <p>UTC · Simulated USB · Command and response summaries only</p>
   </div>
 </section>
 <div class="grid" id="authPanel">
   <div>
     <div class="card">
-      <h2>FIDO Conformance Test Mode</h2>
+      <h2>FIDO Conformance Test Mode · External tools</h2>
+      <p style="font-size:.84rem;color:#cbd5e1;line-height:1.5">Use only with external HID or CCID tools on a dedicated test device. They can change the live PIN and credentials. Leave this off for the built-in tests.</p>
       <div class="row" style="margin-top:0">
-        <button id="btnConfMode" class="btn-conf" onclick="toggleConformanceMode()">Enable Conformance Test Mode</button>
+        <button id="btnConfMode" class="btn-conf" onclick="toggleConformanceMode()">Enable external test mode</button>
       </div>
       <div style="margin-top:8px;font-size:0.78rem;color:#94a3b8;line-height:1.4">
-        One-click preset for FIDO Conformance Tools over HID &amp; CCID: sets <code>Auto-Approve UP (50ms)</code>, <code>CCID Admin = Allowed</code>, and <code>CCID Policy = Optional</code>. Turning off restores Interactive Touch &amp; CCID Ceremony-Only mode.
+        Auto-approves touch after 50 ms, permits CCID administration and makes secure messaging optional. Turning it off restores interactive touch, ceremony-only CCID and the previous CCID policy.
       </div>
     </div>
 
@@ -3039,38 +3105,26 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
     <div class="card">
       <h2>Attestation and MDS3 metadata</h2>
-      <div class="row">
-        <label for="pqDefault">Default PQ attestation</label>
-        <select id="pqDefault" disabled onchange="saveAttestation(this)" style="padding:6px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
-          <option value="packed">Packed</option>
-          <option value="none">None</option>
-          <option value="mtc" id="pqMtc">MTC</option>
-        </select>
-        <span id="pqSave" role="status"></span>
-      </div>
-      <p style="font-size:0.8rem;color:#94a3b8">Applies to ML-DSA, FN-DSA and composite credentials when MakeCredential supplies no format preference. Explicit preferences and enterprise attestation keep their usual behavior. Changes save immediately.</p>
-      <p id="pqWarning" hidden></p>
-      <div class="row">
-        <label><input type="checkbox" id="enterpriseEnabled" disabled onchange="saveAttestation(this)"> Enterprise attestation</label>
-        <label for="enterpriseDefault">Default format</label>
-        <select id="enterpriseDefault" disabled onchange="saveAttestation(this)" style="padding:6px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0">
-          <option value="packed">Packed</option>
-          <option value="none">None</option>
-          <option value="mtc" id="enterpriseMtc">MTC</option>
-        </select>
-        <span id="enterpriseSave" role="status"></span>
-      </div>
-      <p style="font-size:0.8rem;color:#94a3b8" id="enterpriseNote"></p>
-      <div class="kv" style="margin-bottom:8px">
-        <div class="k">Issuer binding</div><div class="v" id="issuerBinding">—</div>
-        <div class="k">Batch certificate SHA-256</div><code id="leafHash" style="overflow-wrap:anywhere">—</code>
-        <div class="k">Batch MTC anchor</div><div class="v" id="batchTrust">—</div>
-        <div class="k">Enterprise MTC anchor</div><div class="v" id="enterpriseTrust">—</div>
-        <div class="k">Attestation types</div><div class="v" id="attTypes">—</div>
-      </div>
-      <div class="kv" style="margin-bottom:8px">
-        <div class="k">Active Packed</div><div class="v" id="stPackedAtt">-</div>
-      </div>
+      <fieldset class="att-group" id="batchSettings">
+        <legend>Batch attestation</legend>
+        <div class="row">
+          <label for="pqDefault">Default PQ format</label>
+          <select id="pqDefault" disabled onchange="saveAttestation(this)">
+            <option value="packed">Packed</option>
+            <option value="none">None</option>
+            <option value="mtc" id="pqMtc">MTC</option>
+          </select>
+          <span id="pqSave" role="status"></span>
+        </div>
+        <p>Saves immediately. Applies to non-enterprise ML-DSA, FN-DSA and composite credentials when the client gives no format preference.</p>
+        <p id="pqWarning" hidden></p>
+        <div class="kv">
+          <div class="k">Certificate</div><div class="v" id="stBatch">—</div>
+          <div class="k">Issuer binding</div><div class="v" id="issuerBinding">—</div>
+          <div class="k">SHA-256</div><code id="leafHash" style="overflow-wrap:anywhere">—</code>
+          <div class="k">MTC anchor</div><div class="v" id="batchTrust">—</div>
+          <div class="k">Active packed</div><div class="v" id="stPackedAtt">—</div>
+        </div>
       <div class="row" style="margin-bottom:8px">
         <div style="flex:1">
           <div style="font-size:0.72rem;color:#94a3b8;margin-bottom:3px">Batch Key</div>
@@ -3094,14 +3148,35 @@ const INDEX_HTML: &str = r#"<!doctype html>
           </select>
         </div>
       </div>
-      <div class="row">
-        <button class="btn-ok" style="flex:1.2" onclick="applyPackedAttestation()">Apply Packed Attestation</button>
+        <button class="btn-ok" onclick="applyPackedAttestation()">Apply packed batch settings</button>
+      </fieldset>
+      <fieldset class="att-group" id="enterpriseSettings">
+        <legend>Enterprise attestation</legend>
+        <label><input type="checkbox" id="enterpriseEnabled" disabled onchange="saveAttestation(this)"> Enable enterprise attestation</label>
+        <div class="row">
+          <label for="enterpriseDefault">Default format</label>
+          <select id="enterpriseDefault" disabled onchange="saveAttestation(this)">
+            <option value="packed">Packed</option>
+            <option value="none">None</option>
+            <option value="mtc" id="enterpriseMtc">MTC</option>
+          </select>
+          <span id="enterpriseSave" role="status"></span>
+        </div>
+        <p id="enterpriseNote"></p>
+        <div class="kv">
+          <div class="k">Certificate</div><div class="v" id="stEnt">—</div>
+          <div class="k">MTC anchor</div><div class="v" id="enterpriseTrust">—</div>
+        </div>
+      </fieldset>
+      <fieldset class="att-group" id="metadataSettings">
+        <legend>MDS3 metadata</legend>
+        <div class="kv"><div class="k">Attestation types</div><div class="v" id="attTypes">—</div></div>
+        <p>Generated from the active algorithms, AAGUID, firmware and attestation roots.</p>
+        <div class="row">
         <a class="btn-sec" style="flex:1;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center" href="/api/metadata?download=1" download="fidont_mds3_metadata.json">Download MDS3 JSON</a>
         <a class="btn-sec" style="flex:0.6;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center" href="/api/metadata" target="_blank">View</a>
-      </div>
-      <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
-        Dynamically generates FIDO MDS3 metadata matching the currently enabled algorithms, live AAGUID, firmware version, and active attestation root certificates.
-      </div>
+        </div>
+      </fieldset>
     </div>
 
     <div class="card" style="margin-bottom:0">
@@ -3112,8 +3187,6 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <div class="k">Firmware</div><div class="v" id="stFw">-</div>
         <div class="k">Resident Keys</div><div class="v"><span id="stRk">-</span> <a id="credLink" hidden href='#credCard' style="color:#93c5fd">Manage credentials</a></div>
         <div class="k">Client PIN</div><div class="v" id="stPin">-</div>
-        <div class="k">Batch / MTC Cert</div><div class="v" id="stBatch">-</div>
-        <div class="k">Enterprise Cert</div><div class="v" id="stEnt">-</div>
         <div class="k">Sig Counter</div><div class="v" id="stCnt">-</div>
         <div class="k">Last Event</div><div class="v" id="stEvent">-</div>
       </div>
@@ -3156,6 +3229,21 @@ function describeTests(){
 const testName=r=>({reference:'ECMAScript',rust:'Rust',both:'Both runners'})[r]||r;
 function renderTests(data){
   const {state,rows=[],phase}=data;
+  const log=testEl('testLog');
+  if(data.session && log.dataset.session!==data.session){
+    log.dataset.session=data.session;
+    log.textContent='';
+  }
+  if(Array.isArray(data.console)){
+    const text=data.console.join('\n');
+    if(text!==log.textContent){
+      const top=log.scrollTop;
+      log.textContent=text;
+      log.scrollTop=testEl('testScroll').checked?log.scrollHeight:top;
+    }
+  }else if(!data.session && state!=='interrupted'){
+    log.textContent=state==='running'?'Starting tests…':'Waiting for a test run';
+  }
   const done=['passed','failed','cancelled'].includes(state);
   testEl('testCancel').hidden=state!=='running'||!data.session||!data.rows;
   testEl('testCancel').disabled=false;
@@ -3170,7 +3258,7 @@ function renderTests(data){
   label.dataset.state=state;
   label.textContent=({unavailable:'Requires a VM image with the private conformance tools installed.',cancelled:'Cancelled',interrupted:'Interrupted',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
   if(phase) label.textContent+=' · '+phase;
-  const completed=rows.filter(r=>['passed','failed'].includes(r.status)).length;
+  const completed=rows.filter(r=>['passed','failed','skipped'].includes(r.status)).length;
   const bar=testEl('testProgress');
   bar.hidden=state!=='running';
   if(rows.length){bar.max=rows.length;bar.value=completed}else bar.removeAttribute('value');
@@ -3180,6 +3268,7 @@ function renderTests(data){
   if(data.arch)text.push(data.arch,data.development?'Development build':'Clean build','VM '+data.vm,'OpenSK '+data.opensk,'Reference '+data.reference,'Source '+data.source,'Native SHA-256 '+data.nativeHash,'Reference SHA-256 '+data.referenceHash,data.sharedDriver);
   if(data.elapsed!=null)text.push(data.elapsed+' s');
   if(done&&data.fixture)text.push('Fixture '+data.fixture,'Cleanup '+(data.cleanup?'verified':'incomplete'),'Restoration '+(data.restored?'verified':'failed'),'Unexpected USB events '+data.usb,...data.diagnostics);
+  if(data.mode==='full')text.push(...['passed','failed'].map(status=>rows.filter(r=>r.status===status).length+' '+status));
   if(done)text.push(rows.filter(r=>r.status==='skipped').length+' skipped');
   if(data.metadata)text.push('Metadata '+data.metadata.passed+' passed, '+data.metadata.pending.length+' pending');
   if(data.completed)text.push(new Date(data.completed).toLocaleString());
@@ -3193,7 +3282,7 @@ function renderTests(data){
     for(const value of [testName(runner),id,status,Number.isFinite(ms)?ms+' ms':'—'])tr.insertCell().textContent=value;
     tr.cells[2].dataset.state=status;
   };
-  for(const r of rows)add(r.runner,r.id,r.status,r.ms);
+  for(const r of rows)add(r.runner,r.id+(r.reason?' · '+r.reason:''),r.status,r.ms);
   for(const g of data.groups||[])for(const id of g.results)add('reference',g.name+' '+id,'passed');
   if(data.metadata)for(const kind of ['ids','pending','failed'])for(const id of data.metadata[kind])add('reference','Metadata '+id,kind==='ids'?'passed':kind);
 }
@@ -3237,7 +3326,7 @@ async function runTests(mode){
   expectedSession=newTestSession();
   retryUntil=Date.now()+30000;
   renderTests({state:'running',phase:'Starting'});
-  const params=new URLSearchParams({mode,runner:testEl('testRunner').value,bus:testEl('testBus').value});
+  const params=new URLSearchParams({mode,runner:mode==='full'?'reference':testEl('testRunner').value,bus:mode==='full'?'both':testEl('testBus').value});
   try{
     const response=await fetch('/api/conformance?'+params,{method:'POST',signal:AbortSignal.timeout(8000),
       headers:{'X-FIDOnt-Test':'start','X-FIDOnt-Session':expectedSession}});
@@ -3264,9 +3353,9 @@ async function cancelTests(){
 function downloadTests(format){
   if(!testResult)return;
   const html=format==='html';
-  const content=html?'<!doctype html><meta charset="utf-8"><title>FIDOnt conformance</title><h1>FIDOnt conformance</h1>'+
-    ['testState','testSummary','testRows'].map(id=>testEl(id).outerHTML).join(''):JSON.stringify(testResult,null,2);
-  const url=URL.createObjectURL(new Blob([content],{type:html?'text/html;charset=utf-8':'application/json'}));
+  const content=format==='txt'?[testResult.session,testResult.phase,...(testResult.console||[])].join('\n')+'\n':html?'<!doctype html><meta charset="utf-8"><title>FIDOnt conformance</title><h1>FIDOnt conformance</h1>'+
+    ['testState','testSummary','testRows','testLog'].map(id=>testEl(id).outerHTML).join(''):JSON.stringify(testResult,null,2);
+  const url=URL.createObjectURL(new Blob([content],{type:html?'text/html;charset=utf-8':format==='txt'?'text/plain;charset=utf-8':'application/json'}));
   const link=document.createElement('a');
   link.href=url;
   link.download='fidont-'+(testResult.session||'test')+'.'+format;
@@ -3275,6 +3364,7 @@ function downloadTests(format){
 }
 
 let lastSeq = 0;
+let logStream = '', pollingLogs = false;
 let delayEdited = false;
 let tlEdited = false;
 let lastUsbSig = '';
@@ -3394,8 +3484,8 @@ async function pollStatus() {
     const btnConf = document.getElementById('btnConfMode');
     btnConf.className = 'btn-conf' + (confOn ? ' active' : '');
     btnConf.textContent = confOn
-      ? 'Conformance Test Mode: ON (Click to Restore Secure Mode)'
-      : 'Enable Conformance Test Mode';
+      ? 'Disable external test mode'
+      : 'Enable external test mode';
 
     document.getElementById('usbVh').textContent = 'VirtualHere (:7575)';
     const vhPill = document.getElementById('vhPill');
@@ -3561,9 +3651,19 @@ async function pollStatus() {
 }
 
 async function pollLogs() {
+  if (pollingLogs || !testEl('testPanel').hidden) return;
+  pollingLogs = true;
   try {
-    const r = await fetch('/api/logs?since=' + lastSeq);
+    const r = await fetch('/api/logs?since=' + lastSeq, {cache:'no-store',signal:AbortSignal.timeout(5000)});
+    if (!r.ok) return;
     const data = await r.json();
+    if ((logStream && data.stream !== logStream) || data.next_seq <= lastSeq) {
+      lastSeq = 0;
+      logStream = data.stream;
+      document.getElementById('logBox').replaceChildren();
+      return;
+    }
+    logStream = data.stream;
     if (data.lines && data.lines.length > 0) {
       const box = document.getElementById('logBox');
       for (const item of data.lines) {
@@ -3575,7 +3675,9 @@ async function pollLogs() {
         box.scrollTop = box.scrollHeight;
       }
     }
-  } catch (_) {}
+  } catch (_) {
+    // The dashboard switches processes while USB is restored.
+  } finally { pollingLogs = false; }
 }
 
 async function post(url) {

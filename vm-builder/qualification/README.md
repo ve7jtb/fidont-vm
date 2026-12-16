@@ -7,7 +7,17 @@ Use a fresh disposable overlay of the matching FIDOnt VM on each architecture. T
 Private dashboard images include the pinned Node runtime, CTAP suite, Rust runner,
 and a validated factory seed. Keep these images private. Standard images and
 physical devices show the tab as unavailable and reject test starts. The live
-authenticator's **Conformance Test Mode** preset remains a separate control.
+authenticator's **FIDO Conformance Test Mode** preset is for external HID and
+CCID tools. Leave it off for built-in tests. It auto-approves user presence
+after 50 ms and permits CCID administration with optional secure messaging.
+An external tool can change the live credential store and PIN.
+
+The test console shows UTC times, runner phases, selected daemon events and
+USB command names, sizes, CTAP status and elapsed time. It excludes raw
+requests, responses, debug dumps and credentials. Download the latest session
+as text, HTML or JSON before starting another run or rebooting. The fixture
+checks the simulated FIDOnt interface by USB identity and dummy_hcd ancestry
+so the UTM keyboard, mouse and tablet can remain attached.
 
 Open the VM dashboard over HTTP on port 8080 on a trusted network. Use the
 default VM settings (VirtualHere, composite USB, GPIO off). Disconnect any
@@ -16,6 +26,22 @@ ECMAScript or both, and HID, CCID or both. Confirm the temporary interruption
 of USB sharing. Keep the page open for live results. If you reload during a
 run, the maintenance page returns to the dashboard once the service is back.
 
+* **Run Full Authenticator Suite** runs the original ECMAScript CTAP 2.3
+  authenticator inventory. It overrides the two selectors. Protocol cases
+  and shared setup use HID. The NFC file sends test APDUs over CCID.
+  This profile registers 578 cases including 10 Bluetooth LE cases that
+  skip on a USB-only guest. UpdateAndDelete F-3 and F-4 come from the
+  headless supplement pinned to `credmgmt-rpid-scoping-tests` at `24bedc3`.
+  They check that a token scoped to another RP cannot update or delete a
+  credential. The enterprise profile follows the presence of the ep option,
+  including when it starts disabled. The suite excludes server and UAF modules. The full
+  button runs the original suite independently of the two-runner regression
+  and the separate attestation matrix. External conformance mode can stay off.
+  Each row identifies a file, ordinal and source case. A skipped row indicates
+  an unmet suite precondition, unavailable BLE or manual selection. A failed
+  assertion, hook error, missing result, inventory mismatch or failed restoration
+  prevents a pass. Check the downloaded JSON for hook errors. Allow up to
+  55 minutes plus USB restoration. These local results are not certification.
 * **Run Integrity Tests** checks GetInfo against the factory profile and live
   metadata of a temporary authenticator. It does not inspect your credentials.
 * **Run Regression Tests** adds ES256 and both FN-DSA signature checks.

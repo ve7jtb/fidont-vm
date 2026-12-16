@@ -1,5 +1,5 @@
 'use strict';
-// Expose only test names and outcomes during maintenance. No dashboard actions.
+// Expose only structured diagnostics and test outcomes during maintenance.
 const fs=require('node:fs');
 const assert=require('node:assert/strict');
 const dir='/run/fidont-qualification/';
@@ -45,6 +45,62 @@ function validate(r,group,expected,session){
         }
     }
 }
+function consoleLines(session){
+    if(!session || read(saved+'.session')!==session || read(dir+'session')!==session)return [];
+    // Ignore partial writes and never forward arbitrary stderr or runner output.
+    let raw;
+    try{raw=fs.readFileSync(dir+'console','utf8')}catch{return []}
+    const [owner,...records]=raw.slice(0,raw.lastIndexOf('\n')+1).split('\n');
+    if(owner!==session)return [];
+    return records.slice(0,8192).map(formatEvent).filter(Boolean);
+}
+function formatEvent(record){
+    const daemon={ready:'Authenticator ready',presence:'User presence auto-approved',declined:'Presence declined',
+        cancelled:'Presence cancelled','hid-error':'HID send error',reconnected:'USB reconnected'};
+    const m=/^(\d\d:\d\d:\d\d\.\d{3}Z) daemon (ready|presence|declined|cancelled|hid-error|reconnected)$/.exec(record);
+    if(m)return m[1]+' [daemon] '+daemon[m[2]];
+    const phase=/^(\d\d:\d\d:\d\d\.\d{3}Z) runner (rust|reference|rust-life|reference-life|original|full|fixture) (started|passed|failed)$/.exec(record);
+    if(phase){
+        const labels={rust:'Rust',reference:'ECMAScript','rust-life':'Rust lifecycle',
+            'reference-life':'ECMAScript lifecycle',original:'Original CTAP cases',full:'Full authenticator suite',fixture:'Fixture'};
+        return phase[1]+' [runner] '+labels[phase[2]]+' '+phase[3];
+    }
+    const usb=/^(\d\d:\d\d:\d\d\.\d{3}Z) (HID|CCID) (tx|rx) (1|2|4|6|7|8|9|10|11|12|13|65) (\d{1,6})(?: (\d{1,6}) (\d{1,7}))?$/.exec(record);
+    if(!usb)return null;
+    const [,time,bus,dir,cmd,value,size,elapsed]=usb;
+    const name={1:'MakeCredential',2:'GetAssertion',4:'GetInfo',6:'ClientPIN',7:'Reset',8:'GetNextAssertion',9:'BioEnrollmentPreview',10:'CredentialManagement',11:'Selection',12:'LargeBlobs',13:'AuthenticatorConfig',65:'BioEnrollment'}[cmd];
+    const prefix=time+' ['+bus+'] '+name+' ';
+    if(dir==='tx')return size?null:prefix+'request · '+Number(value)+' B';
+    if(!size||Number(value)>256)return null;
+    const status=Number(value)===256?'empty reply':(Number(value)?'CTAP error ':'OK ')+'0x'+Number(value).toString(16).padStart(2,'0');
+    return prefix+'response · '+status+' · '+Number(size)+' B · '+Number(elapsed)+' ms';
+}
+function fullRows(data,final){
+    const parse=p=>{try{return JSON.parse(read(p))}catch{return null}};
+    const receipt=parse(dir+'full.json');
+    const r=receipt||parse(dir+'progress.json');
+    if(!r || r.session!==requested || r.runner!=='reference' || r.source!==build.reference ||
+       r.mode!=='full' || r.platform!==({arm64:'arm64',amd64:'x64'})[build.arch] ||
+       runner!=='reference'||bus!=='both'||!Array.isArray(r.rows)||r.rows.length!==578)return false;
+    const ids=r.rows.map(x=>x?.id);
+    if(ids.some(x=>typeof x!=='string'||x.includes('\n'))||
+       require('node:crypto').createHash('sha256').update(ids.join('\n')).digest('hex')!==rules.inventory)return false;
+    const partial=parse('/run/fidont-test/partial');
+    if(!receipt&&Array.isArray(partial)&&Number.isInteger(r.offset)&&r.offset>=0&&
+        partial.every((x,i)=>x&&x.id===ids[r.offset+i]))r.rows.splice(r.offset,partial.length,...partial);
+    const reasons=['BLE unavailable','Suite precondition','Interactive selection','Assertion','Execution','Missing runtime binding','Type error','Incomplete group','Group timeout','Group interrupted'];
+    for(const row of r.rows){
+        if(!['passed','failed','running','pending','skipped'].includes(row.status)||
+           (row.reason!==undefined&&!reasons.includes(row.reason)&&
+            !(typeof row.reason==='string'&&/^(APDU 0x[0-9a-f]{4}|CTAP 0x[0-9a-f]{2})$/.test(row.reason)))||
+           (row.ms!==undefined&&(!Number.isSafeInteger(row.ms)||row.ms<0)))return false;
+    }
+    data.rows=r.rows.map(({id,status,ms,reason})=>({runner:'reference',id,status,ms,reason}));
+    if(!final)data.phase=data.rows.find(x=>x.status==='running')?.id||'Full authenticator suite';
+    if(Array.isArray(r.hooks))data.hooks=r.hooks.filter(h=>ids.some(id=>id.split(' #')[0]===h));
+    return receipt?.ok===true && r.hooks?.length===0 && data.rows.some(x=>x.status==='passed') &&
+        data.rows.every(x=>x.status==='passed'||(x.status==='skipped'&&['BLE unavailable','Suite precondition','Interactive selection'].includes(x.reason)));
+}
 function summary(final,restored){
     const session=requested;
     const data={session,runner,bus,mode,arch:build.arch,source:build.source_sha256,reference:build.reference,
@@ -52,7 +108,7 @@ function summary(final,restored){
         nativeHash:build.files['fidont-test'],development:build.source_dirty||build.reference_dirty,
         sharedDriver:'Node coordinates lifecycle restarts, discovery and metadata comparisons',
         started:Number(read(saved+'.started'))*1000,
-        state:'running',phase:'Preparing simulated USB',rows:[]};
+        state:'running',phase:'Preparing simulated USB',rows:[],console:consoleLines(session)};
     const cancelled=read(saved+'.cancel')===session;
     if(final){
         data.state='failed';
@@ -72,7 +128,8 @@ function summary(final,restored){
     data.elapsed=Math.max(0,Math.floor((Date.now()-data.started)/1000));
     if(!final&&cancelled)data.phase='Cancelling and restoring USB';
     let complete=true;
-    for(const name of names){
+    if(mode==='full')complete=fullRows(data,final);
+    else for(const name of names){
         const groups=[name];
         if(mode==='regression'&&bus==='both'){
             groups.push(name+'-life');
@@ -162,12 +219,20 @@ async function main(){
                 fs.writeFileSync(saved+'.cancel',requested);
                 res.writeHead(202);res.end();
                 require('node:child_process').execFile('/usr/bin/systemctl',['stop','--no-block','fidont-dashboard-tests.service']);
+            }else if(req.method==='GET'&&/^\/api\/logs(?:\?since=\d+)?$/.test(req.url)){
+                const since=Number(req.url.split('=')[1]||0);
+                const events=consoleLines(requested);
+                const lines=events.map((text,i)=>({seq:i+1,text})).filter(item=>item.seq>since);
+                res.setHeader('Content-Type','application/json');
+                res.end(JSON.stringify({stream:requested,next_seq:events.length+1,lines}));
             }else if(req.method==='GET'&&req.url==='/api/conformance'){
                 res.setHeader('Content-Type','application/json');
                 res.end(JSON.stringify(summary(false)));
             }else if(req.method==='GET'&&req.url==='/'){
                 res.setHeader('Content-Type','text/html; charset=utf-8');
-                res.end('<meta http-equiv="refresh" content="3"><p>Conformance tests running. The dashboard will return automatically.</p>');
+                res.end('<meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Conformance tests</title>'+
+                    '<h2>Conformance tests running</h2><p>The dashboard will return automatically.</p><pre>'+
+                    consoleLines(requested).slice(-50).join('\n')+'</pre>');
             }else{res.writeHead(503);res.end()}
         }).listen(8080,'0.0.0.0',()=>fs.writeFileSync(saved+'.ready',''));
         break;
@@ -181,4 +246,4 @@ async function main(){
     }
 }
 if(require.main===module) main().catch(e=>{console.error(e);process.exitCode=1});
-module.exports={cases,summary};
+module.exports={cases,summary,formatEvent,consoleLines};

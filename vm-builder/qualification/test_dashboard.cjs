@@ -13,6 +13,7 @@ async function get(){
 }
 async function run(){
     const [mode,runner,bus]=process.argv.slice(2);
+    if(mode==='full')assert(runner==='reference'&&bus==='both');
     const job=new URLSearchParams({mode,runner,bus});
     const url=base+'/api/conformance?'+job;
     const previous=await get();
@@ -44,6 +45,22 @@ async function run(){
         console.log(data.state,data.phase,data.rows?.length,'rows');
         assert.deepEqual(before,snapshot());
         await verifyInventory();
+        if(mode==='full'){
+            const ids=data.rows.map(r=>r.id);
+            assert.equal(ids.length,578);
+            assert.equal(crypto.createHash('sha256').update(ids.join('\n')).digest('hex'),
+                JSON.parse(fs.readFileSync('expectations.json')).inventory);
+            assert.deepEqual(data.rows.filter(r=>r.id.startsWith('CredentialManagement-UpdateAndDelete '))
+                .slice(-2).map(r=>[r.id.split(' ').pop(),r.status]),[['F-3','passed'],['F-4','passed']]);
+            // These ARKG cases must execute, even if the suite permits optional skips.
+            for(const id of ['previewSign #4 P-4','previewSign #18 F-11',
+                'previewSign7 #4 P-4','previewSign7 #13 P-13']){
+                assert.equal(data.rows.find(row=>row.id===id)?.status,'passed',id);
+            }
+            assert.equal(data.rows.filter(r=>r.reason==='BLE unavailable').length,10);
+            assert(data.rows.every(r=>['passed','skipped','failed'].includes(r.status)));
+            assert.deepEqual(data.hooks,[]);
+        }
         assert.equal(data.state,'passed');
         assert.notEqual(data.session,previous.session);
         assert.equal(data.restored,true);
@@ -52,7 +69,7 @@ async function run(){
         assert.equal(data.mode,mode);
         assert.equal(data.runner,runner);
         assert.equal(data.bus,bus);
-        assert(progress&&data.rows.length>0&&data.rows.every(r=>r.status==='passed'));
+        assert(progress&&data.rows.length>0&&data.rows.every(r=>r.status==='passed'||(mode==='full'&&r.status==='skipped')));
         if(bus!=='both')assert(data.rows.every(r=>r.id.includes('.'+bus)&&!r.id.includes(bus==='hid'?'ccid':'hid')));
         if(runner!=='both')assert(data.rows.every(r=>r.runner===runner));
         fs.writeFileSync('/root/'+mode+'-'+runner+'-'+bus+'.json',JSON.stringify(data));

@@ -75,6 +75,7 @@ async function run() {
   renderCredentials();
   check(el('credList').querySelectorAll('.btn-danger').length===2,'full');
   window.confirm = () => true;
+  const realPollLogs = window.pollLogs;
   window.pollStatus = window.pollLogs = () => {};
   for (const action of ['disable','enable','delete']) {
     const before = credData;
@@ -104,9 +105,13 @@ async function run() {
   setAccess({credential_management:'full'});
   await new Promise(resolve=>setTimeout(resolve,20));
   check(rows()===1 && !el('credList').textContent.includes(name),'refresh after deletion');
+  check(el('batchSettings').contains(el('pqDefault')) && el('batchSettings').contains(el('selBatchKey')),'batch settings');
+  check(el('enterpriseSettings').contains(el('enterpriseEnabled')) && el('enterpriseSettings').contains(el('enterpriseTrust')),'enterprise settings');
+  check(el('metadataSettings').querySelectorAll('a').length===2,'metadata controls');
+  check(el('btnConfMode').textContent.includes('external') && el('testPanel').textContent.includes('external test mode off'),'separate testing modes');
   let requests=[], downloads=[];
   const row={runner:'reference',id:'<b>info.hid</b>',status:'passed',ms:17};
-  const final={state:'passed',mode:'regression',runner:'reference',bus:'hid',rows:[row]};
+  const final={state:'passed',mode:'regression',runner:'reference',bus:'hid',rows:[row],console:['[HID] <b>GetInfo</b>']};
   window.fetch=async(url,opts)=>{
     requests.push([url,opts]);
     if(opts.method==='POST')final.session=opts.headers['X-FIDOnt-Session'];
@@ -131,9 +136,17 @@ async function run() {
   check(!el('testRows').querySelector('b')&&!el('testDownloads').hidden,'escaped result');
   URL.createObjectURL=b=>{downloads.push(b);return 'blob:test'};
   HTMLAnchorElement.prototype.click=()=>{};
-  downloadTests('html');downloadTests('json');
+  check(!el('testLog').querySelector('b') && el('testLog').textContent===final.console[0],'safe test console');
+  downloadTests('html');downloadTests('json');downloadTests('txt');
+  check((await downloads[2].text()).includes(final.console[0]),'text log download');
   check((await downloads[0].text()).includes('&lt;b&gt;info.hid'),'safe report');
   check(JSON.parse(await downloads[1].text()).rows[0].ms===17,'JSON report');
+  el('testRunner').value='rust';
+  await runTests('full');
+  await new Promise(resolve=>setTimeout(resolve,10));
+  check(requests.some(([path,opts])=>opts.method==='POST'&&path==='/api/conformance?mode=full&runner=reference&bus=both'),'full suite routing');
+  renderTests({state:'running',mode:'full',runner:'reference',bus:'both',rows:[row,{...row,status:'skipped'},{...row,status:'failed'}]});
+  check(el('testProgress').value===3 && el('testSummary').textContent.includes('1 failed'),'full suite progress');
   const oldSession=final.session;
   window.fetch=async(url,opts)=>{
     if(opts.method==='POST')throw Error('lost connection');
@@ -146,6 +159,15 @@ async function run() {
   check(el('testState').dataset.state==='interrupted','reconnect deadline');
   showTests(false);
   check(!el('authPanel').hidden,'return to console');
+  window.pollLogs = realPollLogs;
+  let logRequests=[];
+  window.fetch=async url=>{
+    logRequests.push(url);
+    return result({stream:'new',next_seq:20,lines:[{seq:1,text:'new daemon'}]});
+  };
+  logStream='old';lastSeq=7;
+  await pollLogs();await pollLogs();
+  check(logRequests[1]==='/api/logs?since=0' && el('logBox').textContent==='new daemon','restarted log stream');
   document.body.dataset.test='passed';
 }
 run().catch(e=>document.body.dataset.error=String(e));
@@ -162,6 +184,9 @@ with tempfile.TemporaryDirectory() as tmp:
         page
         + "<script>"
         + source[source.index("const testEl="):source.index("let lastSeq = 0;")]
+        + source[source.index("let lastSeq = 0;"):source.index("let delayEdited")]
+        + source[source.index("function colorizeLine"):source.index("async function pollStatus")]
+        + source[source.index("async function pollLogs"):source.index("async function post(url)")]
         + functions
         + "\nfunction renderTrust(s) {const a={enterprise_enabled:false};\n"
         + source[source.index("    const trust = s.attestation_trust"):source.index("    if (s.packed_attestation?.batch_key)")]

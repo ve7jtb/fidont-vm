@@ -3,12 +3,38 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
+# Match the dashboard USB adapter, independent of UTM keyboard/tablet numbering.
+fixture_hid(){
+    local node device found=0 ready=0
+    for node in /sys/class/hidraw/hidraw*; do
+        [[ -e "$node" ]] || continue
+        device=$(readlink -f "$node") || continue
+        [[ $device == */dummy_hcd.*/* ]] || continue
+        device=${device%/hidraw/*}
+        device=${device%/*}
+        device=${device%/*}
+        [[ -r $device/idVendor && -r $device/idProduct && -r $device/serial ]] || continue
+        [[ $(<"$device/idVendor") == 18d1 && $(<"$device/idProduct") == 0239 &&
+           $(<"$device/serial") == FIDONT-VM-0001 ]] || continue
+        found=$((found+1))
+        [[ -c /dev/${node##*/} ]] && ready=$((ready+1))
+    done
+    case "$1" in
+        ready) ((found==1 && ready==1)) ;;
+        stopped) ((found==0)) ;;
+        *) return 2 ;;
+    esac
+}
+if [[ ${1:-} == probe-hid ]]; then fixture_hid "$2";exit;fi
 mode=${1:-integrity}
-case "$mode" in integrity|regression|boot-save|boot-check) ;; *) exit 2;; esac
+case "$mode" in integrity|regression|full|boot-save|boot-check) ;; *) exit 2;; esac
 export FIDONT_SESSION=${2:?session UUID required} FIDONT_FIXTURE=1
 [[ $FIDONT_SESSION =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 dashboard=${FIDONT_DASHBOARD_JOB:-0}
 runners="rust reference"
+if [[ $mode == full ]]; then
+    [[ $dashboard == 1 && $FIDONT_TEST_RUNNER == reference && $FIDONT_TEST_BUS == both ]]
+fi
 if [[ $dashboard == 1 ]]; then
     [[ $PWD == /usr/local/lib/fidont-tests && $mode != boot-* ]]
     [[ $(cat /run/fidont-dashboard-job) == "$mode $FIDONT_TEST_RUNNER $FIDONT_TEST_BUS $FIDONT_SESSION" ]]
@@ -45,20 +71,28 @@ if [[ -e $state ]]; then
 fi
 mkdir -m 700 "$state"
 if [[ $dashboard == 1 ]]; then echo "$FIDONT_SESSION" > "$state/dashboard-owner"; fi
+if [[ $dashboard == 1 ]]; then
+    printf '%s\n' "$FIDONT_SESSION" > "$report/console"
+fi
 echo "$FIDONT_SESSION" > "$report/session"
-rm -f "$report"/{result.json,report.html,pcsc.log,original.json,rust-life.json,reference-life.json}
+rm -f "$report"/{result.json,report.html,full.json,progress.json,pcsc.log,original.json,rust-life.json,reference-life.json}
 echo running > "$report/status"
 rm -f "$report/rust.json" "$report/reference.json"
 gadget=$PWD/gadget.sh
 mark(){
     echo "fidont-$FIDONT_SESSION $1" > /dev/kmsg
 }
+console_phase(){
+    if [[ $dashboard == 1 ]]; then
+        printf '%s runner %s %s\n' "$(date -u +%T.%3NZ)" "$1" "$2" >> "$report/console"
+    fi
+}
 mark start
 # Disposable overlay only. Restarting export services would expose the test device.
 verify_stopped(){
     local attempt
     for attempt in {1..50}; do
-        if [[ ! -e /sys/kernel/config/usb_gadget/fidont && ! -e /dev/hidg0 && ! -e /dev/hidraw0 ]] &&
+        if [[ ! -e /sys/kernel/config/usb_gadget/fidont && ! -e /dev/hidg0 ]] && fixture_hid stopped &&
            ! grep -qs ' /dev/ffs-ccid functionfs ' /proc/mounts && ! pgrep -x fidont-pi >/dev/null; then
             return 0
         fi
@@ -70,6 +104,7 @@ verify_stopped(){
 cleanup(){
     result=$?
     trap - EXIT
+    if (( result != 0 )); then console_phase "${phase:-fixture}" failed || :; fi
     set +e
     if [[ -n ${child:-} ]]; then kill "$child"; wait "$child"; fi
     if [[ -n ${pid:-} ]]; then kill "$pid"; wait "$pid"; fi
@@ -142,10 +177,10 @@ launch(){
     echo "$pid" > "$state/pid"
     for i in {1..100}; do
         kill -0 "$pid" || { tail -4 "$state/daemon.log" >&2;exit 1; }
-        if [[ -e /dev/hidraw0 && ! -e $state/store.initialize ]]; then break; fi
+        if fixture_hid ready && [[ ! -e $state/store.initialize ]]; then break; fi
         sleep .2
     done
-    [[ -e /dev/hidraw0 && ! -e $state/store.initialize ]] || { echo "readiness timeout" >&2; exit 1; }
+    fixture_hid ready && [[ ! -e $state/store.initialize ]] || { echo "readiness timeout" >&2; exit 1; }
     for i in {1..100}; do
         if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/status HTTP/1.0\r\n\r\n" >&3; cat <&3' 2>/dev/null | grep -F "200 OK" >/dev/null; then
             sleep 1
@@ -167,8 +202,11 @@ run_group(){
     local name=$1
     phase=$name
     echo "$name" > "$report/phase"
+    console_phase "$name" started
     shift
-    timeout 1500 ./node reference.cjs "$@" > "$report/$name.json" &
+    local seconds=1500
+    if [[ $name == full ]]; then seconds=3300; export FIDONT_FULL_SUITE=1; fi
+    timeout "$seconds" ./node reference.cjs "$@" > "$report/$name.json" &
     child=$!
     while kill -0 "$child" 2>/dev/null; do
         if [[ -e $state/restart ]]; then
@@ -186,6 +224,7 @@ run_group(){
     unset child
     ((rc==0)) || return "$rc"
     grep -q '"ok":true' "$report/$name.json"
+    console_phase "$name" passed
 }
 if [[ $mode == boot-* ]]; then
     # Persist only the isolated seed across one reboot of the disposable overlay.
@@ -218,6 +257,7 @@ fi
 for runner in $runners; do
     phase=$runner
     echo "$runner" > "$report/phase"
+    console_phase "$runner" started
     "$gadget" local-test composite
     # Prevalidated release seed supplied on the read-only disk, never the active store.
     install -m 600 factory.bin "$state/store.bin"
@@ -226,6 +266,11 @@ for runner in $runners; do
     # HTTP supplies dashboard status, dynamic metadata and UI-only management actions.
     timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/qualification HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | grep -F '"state":"running"' >/dev/null
     timeout 20 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/metadata HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | sed '1,/^\r$/d' > "$state/live.json"
+    if [[ $mode == full ]]; then
+        run_group full full metadata.json
+        stop_candidate
+        continue
+    fi
     if [[ "$runner" == rust ]]; then
         timeout 300 ./fidont-test "$mode" > "$report/rust.json"
         timeout 120 ./node reference.cjs check-rust metadata.json
@@ -233,6 +278,7 @@ for runner in $runners; do
         timeout 360 ./node reference.cjs "$mode" metadata.json > "$report/reference.json"
     fi
     grep -q '"ok":true' "$report/$runner.json"
+    console_phase "$runner" passed
     cat "$report/$runner.json"
     if [[ $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]]; then
         run_group "$runner-life" lifecycle metadata.json "$runner"

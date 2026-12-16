@@ -10,6 +10,37 @@ HERE = Path(__file__).resolve().parent
 
 
 class Preflight(unittest.TestCase):
+    def test_simulated_hid_is_independent_of_host_device_numbers(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            hid = root / "hidraw"
+            hid.mkdir()
+            source = (HERE / "fixture.sh").read_text().replace("/sys/class/hidraw/", str(hid)+"/")
+            source = source.replace("-c /dev/", "-e " + str(hid) + "/")
+            def probe(mode):
+                return subprocess.run(["bash", "-c", source, "fixture", "probe-hid", mode],
+                                      cwd=HERE).returncode == 0
+            def add(name, controller):
+                usb = root / controller / "usb5" / "5-1"
+                endpoint = usb / "5-1:1.0" / "0003:18D1:0239" / "hidraw" / name
+                endpoint.mkdir(parents=True)
+                (hid / name).symlink_to(endpoint)
+                for key, value in {"idVendor":"18d1","idProduct":"0239","serial":"FIDONT-VM-0001"}.items():
+                    (usb / key).write_text(value)
+                return usb
+            add("hidraw0", "pci0000")
+            self.assertTrue(probe("stopped"))
+            self.assertFalse(probe("ready"))
+            usb = add("hidraw3", "dummy_hcd.0")
+            self.assertTrue(probe("ready"))
+            self.assertFalse(probe("stopped"))
+            (usb / "serial").write_text("other")
+            self.assertFalse(probe("ready"))
+            (usb / "serial").write_text("FIDONT-VM-0001")
+            add("hidraw4", "dummy_hcd.1")
+            self.assertFalse(probe("ready"))
+            self.assertFalse(probe("stopped"))
+
     def test_rejected_before_stop(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

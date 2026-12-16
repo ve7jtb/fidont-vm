@@ -42,8 +42,8 @@ for runner in rust reference;do
         ./fidont-pi --gadget-script "$PWD/gadget.sh" --hid-device /dev/hidg0 --ccid-ffs-dir /dev/ffs-ccid --store "$state/store.bin" --scp-keys "$state/scp_keys.bin" --http-addr 127.0.0.1:18088 --up-mode auto --gpio-pin none --led-pin none > "$state/$id/daemon.log" 2>&1 &
         pid=$!
         echo "$pid" > "$state/pid"
-        for i in {1..200};do kill -0 "$pid" || exit 1; [[ -e /dev/hidraw0 && ! -e $state/store.initialize ]] && break;sleep .3;done
-        [[ -e /dev/hidraw0 && ! -e $state/store.initialize ]]
+        for i in {1..200};do kill -0 "$pid" || exit 1; ./fixture.sh probe-hid ready && [[ ! -e $state/store.initialize ]] && break;sleep .3;done
+        ./fixture.sh probe-hid ready && [[ ! -e $state/store.initialize ]]
         sleep 2
         ./node -e 'fetch("http://127.0.0.1:18088/api/metadata").then(r=>r.json()).then(j=>console.log(JSON.stringify(j)))' >"$report/$id.json"
         if [[ $runner == rust ]];then

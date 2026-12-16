@@ -66,5 +66,6 @@
     "functionfs=unmounted",
     "store=preserved",
     "temporary=removed"
-  ]
+  ],
+  "inventory": "8efbadea587eb67acc33c4e420b721281f9860809aad7ec2dcc3b99459573977"
 }

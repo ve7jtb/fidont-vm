@@ -142,6 +142,21 @@ fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
     result.truncate(length);
     result
 }
+// Record only transport metadata. No APDU, CBOR, credential or PIN bytes.
+fn trace_command(bus: &str, data: &[u8], send: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+    use fidont_pi::control::test_console;
+    if std::env::var_os("FIDONT_DASHBOARD_JOB").is_none() {
+        return send();
+    }
+    let command = data[0];
+    test_console(&format!("{bus} tx {command} {}", data.len()));
+    let start = Instant::now();
+    let reply = send();
+    let status = reply.first().copied().map(u16::from).unwrap_or(256);
+    test_console(&format!("{bus} rx {command} {status} {} {}", reply.len(), start.elapsed().as_millis()));
+    reply
+}
+
 fn hid(data: &[u8], pair: bool) -> Vec<u8> {
     let mut f = endpoint(true);
     let mut nonce = [0; 8];
@@ -160,9 +175,10 @@ fn hid(data: &[u8], pair: bool) -> Vec<u8> {
             assert!(hid_msg(&mut f, cid, 0x81, &ping) == ping, "ping mismatch");
         }
     }
-    let first = hid_msg(&mut f, cid, 0x90, data);
+    let mut command = |req: &[u8]| trace_command("HID", req, || hid_msg(&mut f, cid, 0x90, req));
+    let first = command(data);
     if pair {
-        frame_pair(first, hid_msg(&mut f, cid, 0x90, &[8]))
+        frame_pair(first, command(&[8]))
     } else {
         first
     }
@@ -196,12 +212,12 @@ fn bulk(f: &File, ep: u32, b: &mut [u8], end: Instant) -> usize {
     );
     n as usize
 }
-fn ccid(data: &[u8], pair: bool) -> Vec<u8> {
+fn ccid(data: &[u8], pair: bool, apdus: bool) -> Vec<u8> {
     let f = endpoint(false);
     std::thread::scope(|scope| {
         let (stop, done) = std::sync::mpsc::channel::<()>();
         scope.spawn(|| drain_notifications(&f, done));
-        let result = ccid_exchange(&f, data, pair);
+        let result = ccid_exchange(&f, data, pair, apdus);
         drop(stop);
         result
     })
@@ -254,7 +270,7 @@ fn fragments() {
     b[4] = 1;
     assert!(std::panic::catch_unwind(|| complete(&b, 1)).is_err());
 }
-fn ccid_exchange(f: &File, data: &[u8], pair: bool) -> Vec<u8> {
+fn ccid_exchange(f: &File, data: &[u8], pair: bool, apdus: bool) -> Vec<u8> {
     let mut seq = 0u8;
     let end = Instant::now() + Duration::from_secs(45);
     let mut transfer = |cmd: u8, data: &[u8]| {
@@ -307,7 +323,23 @@ fn ccid_exchange(f: &File, data: &[u8], pair: bool) -> Vec<u8> {
         super::ccid_payload(&selected, false).unwrap().unwrap(),
         b"U2F_V2"
     );
-    let mut command = |data: &[u8]| {
+    if apdus {
+        // One length-prefixed APDU chain with a single card activation.
+        let mut remaining = data;
+        let mut result = Vec::new();
+        while !remaining.is_empty() {
+            let size = u16::from_be_bytes(remaining[..2].try_into().unwrap()) as usize;
+            assert!(size >= 4 && size + 2 <= remaining.len());
+            let reply = transfer(0x6f, &remaining[2..2 + size]);
+            let reply = super::apdu_reply(reply, |cmd| transfer(0x6f, cmd));
+            result.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            result.extend_from_slice(&reply);
+            if !reply.ends_with(&[0x90, 0]) { break; }
+            remaining = &remaining[2 + size..];
+        }
+        return result;
+    }
+    let mut command = |data: &[u8]| trace_command("CCID", data, || {
         let pollable = matches!(data[0], 1 | 2 | 8);
         let mut apdu = vec![128, 16, if pollable { 128 } else { 0 }, 0, 0];
         apdu.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -321,7 +353,7 @@ fn ccid_exchange(f: &File, data: &[u8], pair: bool) -> Vec<u8> {
             std::thread::sleep(Duration::from_millis(60));
             reply = transfer(0x6f, &[0x80, 0x11, 0, 0, 0, 0, 0]);
         }
-    };
+    });
     let first = command(data);
     if pair {
         frame_pair(first, command(&[8]))
@@ -338,8 +370,16 @@ pub fn assertion_pair(bus: &str, request: &[u8]) -> Vec<u8> {
 }
 fn exchange_inner(bus: &str, request: &[u8], pair: bool) -> Vec<u8> {
     assert!(!request.is_empty() && request.len() <= 7609);
-    if request != [4] {
-        assert!(matches!(request[0], 1 | 2 | 6 | 7 | 10));
+    let full = std::env::var("FIDONT_FULL_SUITE").as_deref() == Ok("1");
+    let apdus = bus == "apdu";
+    assert!(!apdus || full);
+    if request != [4] || apdus {
+        assert!(matches!(request[0], 1 | 2 | 6 | 7 | 10)
+            || (full && (apdus || matches!(request[0], 4 | 8 | 9 | 11 | 12 | 13 | 65))));
+        if full {
+            assert_eq!(text("/run/fidont-dashboard-job".into()),
+                format!("full reference both {}", std::env::var("FIDONT_SESSION").unwrap()));
+        }
         assert_eq!(std::env::var("FIDONT_FIXTURE").as_deref(), Ok("1"));
         let session = text("/run/fidont-qualification/session".into());
         assert!(session.len() == 36 && std::env::var("FIDONT_SESSION").unwrap() == session);
@@ -360,7 +400,7 @@ fn exchange_inner(bus: &str, request: &[u8], pair: bool) -> Vec<u8> {
     }
     match bus {
         "hid" => hid(request, pair),
-        "ccid" => ccid(request, pair),
+        "ccid" | "apdu" => ccid(request, pair, apdus),
         _ => panic!("unknown transport"),
     }
 }

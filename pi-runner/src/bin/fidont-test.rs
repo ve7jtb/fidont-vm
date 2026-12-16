@@ -9,6 +9,38 @@ fn ccid_payload(reply: &[u8], pollable: bool) -> Result<Option<&[u8]>, &'static 
         _ => Err("invalid response status or keepalive"),
     }
 }
+// Short ISO 7816 replies use 61xx to request GET RESPONSE on the same
+// card activation. Keep only the final status word for the suite.
+#[cfg(any(target_os = "linux", test))]
+fn apdu_reply(mut reply: Vec<u8>, mut transfer: impl FnMut(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let mut result = Vec::new();
+    for _ in 0..=256 {
+        let n = reply.len();
+        assert!(n >= 2 && result.len() + n <= u16::MAX as usize);
+        if reply[n - 2] != 0x61 {
+            result.extend_from_slice(&reply);
+            return result;
+        }
+        result.extend_from_slice(&reply[..n - 2]);
+        reply = transfer(&[0x80, 0xc0, 0, 0, reply[n - 1]]);
+    }
+    panic!("CCID continuation limit exceeded");
+}
+
+#[test]
+fn short_apdu_continuation() {
+    let mut le = vec![];
+    let reply = apdu_reply(vec![1, 0x61, 0], |cmd| {
+        assert_eq!(&cmd[..4], &[0x80, 0xc0, 0, 0]);
+        le.push(cmd[4]);
+        if le.len() == 1 { vec![2, 0x61, 1] } else { vec![3, 0x90, 0] }
+    });
+    assert_eq!(le, [0, 1]);
+    assert_eq!(reply, [1, 2, 3, 0x90, 0]);
+    assert_eq!(apdu_reply(vec![0x6d, 0], |_| unreachable!()), [0x6d, 0]);
+    assert!(std::panic::catch_unwind(|| apdu_reply(vec![0], |_| unreachable!())).is_err());
+    assert!(std::panic::catch_unwind(|| apdu_reply(vec![0x61, 0], |_| vec![0x61, 0])).is_err());
+}
 #[cfg(target_os = "linux")]
 #[path = "qualification/usb.rs"]
 mod usb;

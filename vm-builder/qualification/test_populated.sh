@@ -29,7 +29,7 @@ echo seeded > "$state/store.initialize"
 pid=$!
 echo "$pid" > "$state/pid"
 trap 'kill "$pid" || :;wait "$pid" || :; ./gadget.sh stop' EXIT
-for n in {1..100};do [[ -e /dev/hidraw0 && ! -e $state/store.initialize ]] && break;sleep .4;done
+for n in {1..100};do ./fixture.sh probe-hid ready && [[ ! -e $state/store.initialize ]] && break;sleep .4;done
 sleep 2
 ./node reference.cjs boot-save metadata.json >"$state/seed.json"
 ./node - <<'JS'

@@ -54,7 +54,8 @@ if [[ $1 == restore ]]; then
     exit $?
 fi
 [[ $1 == run ]]
-[[ -z $extra && $mode =~ ^(integrity|regression)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
+[[ -z $extra && $mode =~ ^(integrity|regression|full)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
+[[ $mode != full || ( $runner == reference && $bus == both ) ]]
 sha256sum -c --status SHA256SUMS
 exec 8>>/run/fidont-install.lock
 flock -n 8

@@ -19,7 +19,22 @@ for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','
     const fake=name=>name==='node:fs'?{readFileSync:p=>files[p]||''}:name==='./build.json'?
         {arch:'arm64',files:{},source_sha256:'src',reference:'ref'}:require(name);
     new Function('module','require','process',code)(context,fake,{env:{SERVICE_RESULT:'success'}});
-    const {summary}=context.exports;
+    const {summary,formatEvent,consoleLines}=context.exports;
+    const time='12:34:56.123Z ';
+    const sample=time+'CCID rx 6 49 1 123';
+    assert.match(formatEvent(sample),/ClientPIN response .*CTAP error 0x31 .*123 ms/);
+    assert.match(formatEvent(time+'HID tx 4 1'),/GetInfo request/);
+    assert.match(formatEvent(time+'HID rx 1 0 15068 3'),/15068 B/);
+    for(const secret of ['PIN=1234','<script>','credentialId=secret','aabbccdd']){
+        assert.equal(formatEvent(sample+' '+secret),null);
+        assert.equal(formatEvent(time+'daemon '+secret),null);
+    }
+    files[dir+'console']=[session,time+'runner rust started',time+'daemon ready',time+'runner reference started',sample,'secret',time+'HID tx 1 9'].join('\n');
+    assert.equal(consoleLines(session).length,4);
+    assert.equal(summary(false).console.length,4);
+    assert.deepEqual(consoleLines('stale'),[]);
+    files[dir+'console']='old\n'+sample+'\n';
+    assert.deepEqual(consoleLines(session),[]);
     const names=runner==='both'?['rust','reference']:[runner];
     const ids=['info.hid','info.ccid'].filter(x=>bus==='both'||x.endsWith(bus));
     if(mode==='regression')for(const alg of [-7,-59,-60]){
@@ -71,3 +86,33 @@ for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','
     }
 }
 console.log('All 18 combinations, malformed receipts, interruptions and cancellation checks passed');
+
+// Full results must match the reviewed inventory and cannot hide incomplete runs.
+{
+    const session='50000000-0000-4000-8000-000000000001';
+    const rows=Array.from({length:578},(_,i)=>({id:'case '+i,status:'passed',ms:i}));
+    const inventory=require('node:crypto').createHash('sha256').update(rows.map(x=>x.id).join('\n')).digest('hex');
+    const rules={...require('./expectations.json'),inventory};
+    const files={'/run/fidont-dashboard-job':'full reference both '+session,
+        '/run/fidont-dashboard-restore.session':session,[dir+'session']:session,[dir+'status']:'passed',
+        [dir+'usb.log']:'disconnect=1\nunexpected=0',[dir+'cleanup.log']:rules.cleanup.join('\n')};
+    const mod={exports:{}};
+    new Function('module','require','process',code)(mod,name=>name==='node:fs'?{readFileSync:p=>files[p]||''}:
+        name==='./build.json'?{arch:'arm64',reference:'base',files:{}}:name==='./expectations.json'?rules:require(name),
+        {env:{SERVICE_RESULT:'success'}});
+    const receipt={mode:'full',session,platform:'arm64',runner:'reference',source:'base',rows,ok:true,hooks:[]};
+    const check=(patch,state='failed')=>{
+        files[dir+'full.json']=JSON.stringify({...receipt,...patch});
+        assert.equal(mod.exports.summary(true,true).state,state);
+    };
+    check({},'passed');
+    check({rows:rows.slice(1)});
+    check({session:'old'});
+    check({hooks:['setup']});
+    check({rows:rows.slice().reverse()});
+    for(const status of ['running','pending','failed','skipped'])check({rows:[{...rows[0],status},...rows.slice(1)]});
+    check({rows:[{...rows[0],status:'skipped',reason:'Suite precondition'},...rows.slice(1)]},'passed');
+    check({rows:[{...rows[0],reason:'credentialId=secret'},...rows.slice(1)]});
+    assert.equal(mod.exports.summary(true,true).rows.length,0);
+    console.log('Full suite inventory, session, redaction, hook and incomplete result checks passed');
+}

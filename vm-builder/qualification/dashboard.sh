@@ -7,36 +7,68 @@ job=/run/fidont-dashboard-job
 report=/run/fidont-qualification
 saved=/run/fidont-dashboard-restore
 result=/run/fidont-dashboard-result
+read -r mode runner bus session extra < "$job"
+[[ $session =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 if [[ $1 == restore ]]; then
     # systemd calls this even after timeout, signal or failed startup.
     set +e
     ok=1
-    if [[ -f $saved ]]; then
-        ./gadget.sh stop || ok=0
+    if [[ -f $saved && $(cat "$saved.session" 2>/dev/null) == "$session" ]]; then
+        # After a kill the private namespace has gone away, but configfs
+        # and temporary files can outlive the worker. Never remove unknown state.
+        if ! systemctl is-active --quiet fidont-pi; then
+            systemctl stop fidont-usb-gadget || ok=0
+            if ! pgrep -x fidont-pi >/dev/null; then
+                ./gadget.sh stop || ok=0
+                tmp=/run/fidont-test
+                if [[ -d $tmp && ! -L $tmp && $(cat "$tmp/dashboard-owner" 2>/dev/null) == "$session" ]]; then
+                    rm -rf --one-file-system -- "$tmp" || ok=0
+                fi
+            else
+                ok=0
+            fi
+        fi
+        [[ ! -e /run/fidont-test ]] || ok=0
         sha256sum --check --status "$saved" || ok=0
         if [[ -e $saved.vh ]]; then systemctl start virtualhere || ok=0; fi
         systemctl start fidont-usb-gadget fidont-pi || ok=0
         timeout 100 ./node dashboard.cjs health || ok=0
+        ./gadget.sh verify-mode virtualhere composite || ok=0
+        # configfs reports a synthetic stat size. Compare the actual nonempty names.
+        bound=$(cat /sys/kernel/config/usb_gadget/fidont/UDC) || ok=0
+        [[ -n $bound && $bound == "$(cat "$saved.udc")" ]] || ok=0
+        [[ -e /dev/ffs-ccid/ep0 && -e /dev/ffs-ccid/ep1 && -e /dev/hidg0 ]] || ok=0
         sha256sum --check --status "$saved" || ok=0
     else
         ok=0
     fi
     ./node dashboard.cjs finish "$ok" || echo '{"state":"failed","phase":"Report unavailable"}' > "$result"
-    rm -f "$saved" "$saved.vh" "$saved.tmp" "$saved.ready" "$saved.session" "$job"
+    if [[ $(cat "$saved.session" 2>/dev/null) == "$session" ]]; then
+        if [[ $ok == 0 && -f $saved ]]; then
+            cp "$saved" "$saved.failed-$session"
+        fi
+        rm -f "$saved" "$saved.vh" "$saved.tmp" "$saved.ready" "$saved.session" "$saved.udc" "$saved.started" "$saved.cancel"
+    fi
+    rm -f "$job"
     [[ $ok == 1 ]]
     exit $?
 fi
 [[ $1 == run ]]
-read -r mode runner bus extra < "$job"
 [[ -z $extra && $mode =~ ^(integrity|regression)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
 sha256sum -c --status SHA256SUMS
-exec 8>/run/fidont-dashboard.lock
+exec 8>>/run/fidont-install.lock
 flock -n 8
+exec 9>>/run/fidont-qualification.lock
+flock -n 9
 [[ ! -e $saved && ! -e /run/fidont-test && ! -e /var/lib/fidont/store.initialize ]]
 [[ $(cat /run/fidont-usb-mode) == virtualhere && $(cat /run/fidont-usb-profile) == composite ]]
 systemctl is-active --quiet fidont-usb-gadget
-./node dashboard.cjs check
+timeout 75 ./node dashboard.cjs check
+./gadget.sh verify-mode virtualhere composite
+cat /sys/kernel/config/usb_gadget/fidont/UDC > "$saved.udc"
 if systemctl is-active --quiet virtualhere; then touch "$saved.vh"; fi
+echo "$session" > "$saved.session"
+date +%s > "$saved.started"
 # Record the restoration obligation before making any changes.
 files=(/var/lib/fidont/store.bin /var/lib/fidont/scp_keys.bin /etc/default/fidont-pi)
 if [[ -e /var/lib/fidont/packed_attestation.json ]]; then files+=(/var/lib/fidont/packed_attestation.json); fi
@@ -47,14 +79,13 @@ systemctl stop virtualhere fidont-pi fidont-usb-gadget
 sha256sum "${files[@]}" > "$saved.tmp"
 mv "$saved.tmp" "$saved"
 mkdir -p "$report"
-rm -f "$report"/{events,phase,failure.txt}
+rm -f "$report"/{events,phase,failure.txt,current}
 export FIDONT_TEST_BUS=$bus FIDONT_TEST_RUNNER=$runner FIDONT_DASHBOARD_JOB=1
-session=$(cat /proc/sys/kernel/random/uuid)
-echo "$session" > "$saved.session"
+
 ./node dashboard.cjs serve &
 server=$!
 trap 'kill "$server" 2>/dev/null || :; wait "$server" || :' EXIT
-for i in {1..200}; do
+for i in {1..450}; do
     kill -0 "$server"
     [[ -e $saved.ready ]] && break
     sleep .1

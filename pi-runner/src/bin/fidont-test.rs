@@ -48,7 +48,11 @@ fn stable(v: &Value) -> Value {
     assert_eq!(pairs.len(), 18, "unexpected GetInfo keys");
     Value::map(pairs)
 }
+#[cfg(test)]
 fn factory_fields() -> Vec<(i64, Value)> {
+    profile(false, false)
+}
+fn profile(pin: bool, filtered: bool) -> Vec<(i64, Value)> {
     use sk_cbor::cbor_array;
     let mut fields = vec![
         (
@@ -106,7 +110,11 @@ fn factory_fields() -> Vec<(i64, Value)> {
         .map(|s| {
             (
                 Value::text_string(s.to_string()),
-                Value::bool_value(!matches!(*s, "clientPin" | "alwaysUv" | "ep")),
+                Value::bool_value(if *s == "clientPin" {
+                    pin
+                } else {
+                    !matches!(*s, "alwaysUv" | "ep")
+                }),
             )
         })
         .collect();
@@ -116,12 +124,16 @@ fn factory_fields() -> Vec<(i64, Value)> {
     ];
     let list = algs
         .into_iter()
+        .filter(|a| !filtered || *a != -59)
         .map(|a| sk_cbor::cbor_map! {"alg"=>cbor_int!(a),"type"=>"public-key"})
         .collect();
     fields.push((10, Value::array(list)));
     fields
 }
 fn validate_info(v: &Value) -> Result<(), i64> {
+    validate_profile(v, false, false)
+}
+fn validate_profile(v: &Value, pin: bool, filtered: bool) -> Result<(), i64> {
     let pairs = v.clone().extract_map().ok_or(0i64)?;
     let mut seen = std::collections::BTreeMap::new();
     for (k, value) in pairs {
@@ -133,7 +145,7 @@ fn validate_info(v: &Value) -> Result<(), i64> {
             return Err(key);
         }
     }
-    for (k, expected) in factory_fields() {
+    for (k, expected) in profile(pin, filtered) {
         if seen.remove(&k) != Some(expected) {
             return Err(k);
         }
@@ -289,34 +301,6 @@ fn resident(action: &str, bus: &str) {
     let n = u16::from_be_bytes([auth[53], auth[54]]) as usize;
     let id = &auth[55..55 + n];
     let key = sk_cbor::read(&auth[55 + n..]).unwrap();
-    if matches!(action, "enumerated" | "updated" | "empty") {
-        // Decode the unmodified CTAP response independently of the JS parser.
-        let mut data = Vec::new();
-        std::io::stdin().take(16385).read_to_end(&mut data).unwrap();
-        assert_eq!(data[0], 10);
-        assert_eq!(bus, "hid");
-        let data = usb::exchange(bus, &data);
-        assert_eq!(data[0], 0);
-        let result = sk_cbor::read(&data[1..]).unwrap();
-        std::io::stdout().write_all(&data).unwrap();
-        if action == "empty" {
-            assert_eq!(field(&result, 1), cbor_int!(0));
-            return;
-        }
-        for (index, expected) in [(7, id), (6, user)] {
-            assert!(field(&result, index).extract_map().unwrap().contains(&(
-                Value::text_string("id".into()),
-                Value::byte_string(expected.to_vec())
-            )));
-        }
-        if action == "updated" {
-            assert!(field(&result, 6).extract_map().unwrap().contains(&(
-                Value::text_string("name".into()),
-                Value::text_string("updated".into())
-            )));
-        }
-        return;
-    }
     assert!(matches!(action, "hidden" | "visible"));
     for discover in [false, true] {
         let challenge = rand::random::<[u8; 32]>().to_vec();
@@ -382,8 +366,39 @@ fn transport_selection() {
     }
 }
 
+#[path = "qualification/lifecycle.rs"]
+mod lifecycle;
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, action] = args.as_slice()
+        && mode == "lifecycle"
+    {
+        lifecycle::lifecycle(action);
+        return;
+    }
+    if let [mode, pin, filtered, remaining] = args.as_slice()
+        && mode == "snapshot"
+    {
+        let mut prev = None;
+        for bus in ["hid", "ccid"] {
+            let info = request(bus, &[4]);
+            validate_profile(&info, pin.parse().unwrap(), filtered.parse().unwrap()).unwrap();
+            assert_eq!(
+                field(&info, 20).extract_unsigned(),
+                Some(remaining.parse().unwrap())
+            );
+            if let Some(old) = prev.replace(stable(&info)) {
+                assert_eq!(old, stable(&info));
+            }
+        }
+        return;
+    }
+    if let [mode, bus] = args.as_slice()
+        && mode == "account"
+    {
+        lifecycle::account(bus);
+        return;
+    }
     if args == ["identity"] {
         println!(
             "{}",
@@ -438,6 +453,9 @@ fn main() {
         }
         let start = std::time::Instant::now();
         eprintln!("running {id}");
+        if std::env::var_os("FIDONT_DASHBOARD_JOB").is_some() {
+            std::fs::write("/run/fidont-test/current",format!("rust {id}")).unwrap();
+        }
         match id.split('.').collect::<Vec<_>>().as_slice() {
             ["info", bus] => {
                 let v = request(bus, &[4]);
@@ -468,7 +486,8 @@ fn main() {
     }
     assert!(!passed.is_empty());
     println!(
-        r#"{{"runner":"rust","platform":"{}","mode":"{}","ok":true,"cases":{:?},"elapsed_ms":{:?},"session":"{}"}}"#,
+        r#"{{"runner":"rust","source":"{}","platform":"{}","mode":"{}","ok":true,"cases":{:?},"elapsed_ms":{:?},"session":"{}"}}"#,
+        env!("FIDONT_SOURCE_SHA256"),
         std::env::consts::ARCH,
         args[0],
         passed,

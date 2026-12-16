@@ -1915,6 +1915,29 @@ fn vm_tests_enabled() -> bool {
         && std::env::var("FIDONT_HTTP_ADDR").as_deref() == Ok("0.0.0.0:8080")
 }
 
+fn test_session(headers: &str) -> Option<String> {
+    let mut values = headers.lines().skip(1).take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k,_)| k.eq_ignore_ascii_case("x-fidont-session"));
+    let id = match values.next() {
+        Some((_,v)) => v.trim().to_string(),
+        None => std::fs::read_to_string("/proc/sys/kernel/random/uuid").ok()?.trim().to_string(),
+    };
+    if values.next().is_some() || id.len()!=36 || !id.bytes().enumerate().all(|(i,b)| {
+        if matches!(i,8|13|18|23) {b==b'-'} else {b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()}
+    }) {return None;}
+    Some(id)
+}
+
+#[test]
+fn dashboard_requires_one_well_formed_session() {
+    let valid = "50000000-0000-4000-8000-000000000001";
+    let header = format!("POST / HTTP/1.1\r\nX-FIDOnt-Session: {valid}\r\n");
+    assert_eq!(test_session(&header).as_deref(),Some(valid));
+    assert!(test_session(&header.repeat(2)).is_none());
+    assert!(test_session(&header.replace(valid,"invalid")).is_none());
+}
+
 fn start_tests(request: &str) -> std::io::Result<()> {
     use std::fs::{OpenOptions, remove_file};
     let mut file = OpenOptions::new().write(true).create_new(true).open(TEST_JOB)?;
@@ -2010,7 +2033,9 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             let body = if !vm_tests_enabled() {
                 r#"{"state":"unavailable"}"#.into()
             } else if std::path::Path::new(TEST_JOB).exists() {
-                r#"{"state":"running","phase":"Preparing or restoring USB"}"#.into()
+                let job = std::fs::read_to_string(TEST_JOB).unwrap_or_default();
+                let id = job.split_whitespace().nth(3).unwrap_or("");
+                format!(r#"{{"state":"running","phase":"Preparing or restoring USB","session":"{}"}}"#,json_escape(id))
             } else {
                 std::fs::read_to_string(TEST_RESULT).unwrap_or_else(|_| r#"{"state":"idle"}"#.into())
             };
@@ -2019,10 +2044,12 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         ("POST", "/api/conformance") => {
             let Some(job) = test_request(target,&req) else { return error(stream,"400 Bad Request"); };
             if !vm_tests_enabled() { return error(stream,"403 Forbidden"); }
+            let Some(session) = test_session(&req) else {return error(stream,"400 Bad Request");};
+            let job = format!("{} {session}\n",job.trim());
             if control.waiting_for_up.load(Ordering::Relaxed) || start_tests(&job).is_err() {
                 return error(stream,"409 Conflict");
             }
-            ("202 Accepted","application/json",r#"{"state":"running"}"#.into())
+            ("202 Accepted","application/json",format!(r#"{{"state":"running","session":"{session}"}}"#))
         }
         ("GET", "/api/qualification") => {
             let status = std::fs::read_to_string("/run/fidont-qualification/status")
@@ -2618,6 +2645,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   #testOptions select {display:block;width:100%;margin-top:6px;padding:9px;background:#0b1120;color:#f8fafc;border:1px solid #475569;border-radius:8px}
   #testPanel p,#testSummary,#testOptions label {font-size:.86rem;line-height:1.6;color:#a9bad1}
   #testPanel button:disabled {cursor:default;opacity:.5}
+  #testSummary {overflow-wrap:anywhere}
   #testProgress {width:100%;accent-color:#38bdf8;margin:14px 0}
   #testDownloads {margin-top:14px}
   .btn-test {background:#7dd3fc;color:#082f49}
@@ -2667,6 +2695,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <div class="card">
     <h2>Test results</h2>
     <div role="status" id="testState">Checking availability…</div>
+    <button id="testCancel" class="btn-danger" hidden onclick="cancelTests()">Cancel Tests</button>
     <progress id="testProgress" hidden></progress>
     <div id="testSummary"></div>
     <div id="testDownloads" hidden>
@@ -3004,13 +3033,19 @@ function describeTests(){
 const testName=r=>({reference:'ECMAScript',rust:'Rust',both:'Both runners'})[r]||r;
 function renderTests(data){
   const {state,rows=[],phase}=data;
-  const done=state==='passed'||state==='failed';
+  const done=['passed','failed','cancelled'].includes(state);
+  testEl('testCancel').hidden=state!=='running'||!data.session||!data.rows;
+  testEl('testCancel').disabled=false;
+  const badge=testEl('qualificationBadge');
+  badge.hidden=!done&&state!=='running';
+  badge.className='badge '+(state==='passed'?'ok':'warn');
+  badge.textContent='Simulated USB tests '+state;
   testResult=done?data:null;
-  testEl('testOptions').disabled=!done&&state!=='idle';
+  testEl('testOptions').disabled=!done&&state!=='idle'&&state!=='interrupted';
   testEl('testDownloads').hidden=!done;
   const label=testEl('testState');
   label.dataset.state=state;
-  label.textContent=({unavailable:'Requires a VM image with the private conformance tools installed.',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
+  label.textContent=({unavailable:'Requires a VM image with the private conformance tools installed.',cancelled:'Cancelled',interrupted:'Interrupted',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
   if(phase) label.textContent+=' · '+phase;
   const completed=rows.filter(r=>['passed','failed'].includes(r.status)).length;
   const bar=testEl('testProgress');
@@ -3018,6 +3053,11 @@ function renderTests(data){
   if(rows.length){bar.max=rows.length;bar.value=completed}else bar.removeAttribute('value');
   const text=[];
   if(data.mode)text.push(data.mode,testName(data.runner),data.bus==='both'?'HID + CCID':data.bus.toUpperCase(),completed+' of '+rows.length+' complete');
+  if(data.session)text.push('Session '+data.session);
+  if(data.arch)text.push(data.arch,data.development?'Development build':'Clean build','VM '+data.vm,'OpenSK '+data.opensk,'Reference '+data.reference,'Source '+data.source,'Native SHA-256 '+data.nativeHash,'Reference SHA-256 '+data.referenceHash,data.sharedDriver);
+  if(data.elapsed!=null)text.push(data.elapsed+' s');
+  if(done&&data.fixture)text.push('Fixture '+data.fixture,'Cleanup '+(data.cleanup?'verified':'incomplete'),'Restoration '+(data.restored?'verified':'failed'),'Unexpected USB events '+data.usb,...data.diagnostics);
+  if(done)text.push(rows.filter(r=>r.status==='skipped').length+' skipped');
   if(data.metadata)text.push('Metadata '+data.metadata.passed+' passed, '+data.metadata.pending.length+' pending');
   if(data.completed)text.push(new Date(data.completed).toLocaleString());
   testEl('testSummary').textContent=text.join(' · ');
@@ -3034,18 +3074,34 @@ function renderTests(data){
   for(const g of data.groups||[])for(const id of g.results)add('reference',g.name+' '+id,'passed');
   if(data.metadata)for(const kind of ['ids','pending','failed'])for(const id of data.metadata[kind])add('reference','Metadata '+id,kind==='ids'?'passed':kind);
 }
+let expectedSession='', retryUntil=0;
+function newTestSession(){
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  bytes[6]=(bytes[6]&15)|64;
+  bytes[8]=(bytes[8]&63)|128;
+  return Array.from(bytes,(b,i)=>([4,6,8,10].includes(i)?'-':'')+b.toString(16).padStart(2,'0')).join('');
+}
 async function pollTests(){
   const epoch=++testEpoch;
   clearTimeout(testTimer);
   try{
-    const res=await fetch('/api/conformance',{cache:'no-store'});
+    const res=await fetch('/api/conformance',{cache:'no-store',signal:AbortSignal.timeout(8000)});
     if(!res.ok)throw Error();
     const data=await res.json();
     if(epoch!==testEpoch)return;
+    if(expectedSession&&data.session!==expectedSession)throw Error();
     renderTests(data);
-    if(data.state!=='running')return;
+    if(data.state!=='running'){expectedSession='';retryUntil=0;return}
+    expectedSession=data.session;
+    retryUntil=Date.now()+180000;
   }catch{
     if(epoch!==testEpoch)return;
+    if(!retryUntil)retryUntil=Date.now()+30000;
+    if(Date.now()>=retryUntil){
+      renderTests({state:'interrupted',phase:'No matching session. Check VM services before retrying.'});
+      expectedSession='';retryUntil=0;
+      return;
+    }
     testEl('testOptions').disabled=true;
     testEl('testState').textContent='Reconnecting to the dashboard…';
   }
@@ -3053,13 +3109,33 @@ async function pollTests(){
 }
 async function runTests(mode){
   if(!confirm('Pause VM USB sharing and run '+mode+' tests with temporary credentials?'))return;
-  ++testEpoch;
+  const epoch=++testEpoch;
+  clearTimeout(testTimer);
+  expectedSession=newTestSession();
+  retryUntil=Date.now()+30000;
   renderTests({state:'running',phase:'Starting'});
   const params=new URLSearchParams({mode,runner:testEl('testRunner').value,bus:testEl('testBus').value});
   try{
-    const response=await fetch('/api/conformance?'+params,{method:'POST',headers:{'X-FIDOnt-Test':'start'}});
-    if(!response.ok)alert('Unable to start. Check for an active test or pending touch request.');
-  }catch{} // The normal HTTP listener may already have paused.
+    const response=await fetch('/api/conformance?'+params,{method:'POST',signal:AbortSignal.timeout(8000),
+      headers:{'X-FIDOnt-Test':'start','X-FIDOnt-Session':expectedSession}});
+    if(epoch!==testEpoch)return;
+    if(!response.ok){
+      expectedSession='';retryUntil=0;
+      renderTests({state:'interrupted',phase:'Start refused. Check for maintenance or a pending touch.'});
+      return;
+    }
+    if((await response.json()).session!==expectedSession)throw Error();
+  }catch{} // Only a matching session can now complete this launch.
+  if(epoch===testEpoch)await pollTests();
+}
+async function cancelTests(){
+  const session=expectedSession;
+  if(!session||!confirm('Cancel this test session and restore USB?'))return;
+  testEl('testCancel').disabled=true;
+  try{
+    const res=await fetch('/api/conformance/cancel',{method:'POST',headers:{'X-FIDOnt-Test':'cancel','X-FIDOnt-Session':session},signal:AbortSignal.timeout(8000)});
+    if(!res.ok)throw Error();
+  }catch{testEl('testState').textContent='Cancellation unconfirmed. Checking session…'}
   pollTests();
 }
 function downloadTests(format){
@@ -3103,9 +3179,10 @@ async function pollStatus() {
     const r = await fetch('/api/status');
     if (!window.qualificationDue || Date.now() >= window.qualificationDue) {
       window.qualificationDue = Date.now() + 10000;
-      fetch('/api/qualification', {cache:'no-store'}).then(res => res.json()).then(({state}) => {
+      fetch('/api/conformance', {cache:'no-store'}).then(res => res.json()).then(({state}) => {
+        if(!testEl('testPanel').hidden)return;
         const badge = document.getElementById('qualificationBadge');
-        badge.hidden = !['running','passed','failed'].includes(state);
+        badge.hidden = !['running','passed','failed','cancelled'].includes(state);
         badge.className = 'badge ' + (state === 'passed' ? 'ok' : 'warn');
         badge.textContent = 'Simulated USB tests ' + state;
       }).catch(() => {});

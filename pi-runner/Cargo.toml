@@ -47,6 +47,7 @@ aes = "0.8.4"
 cbc = { version = "0.1.2", default-features = false, features = ["alloc"] }
 cmac = "0.7.2"
 sha2 = "0.10.6"
+hmac = "0.12.1"
 hkdf = "0.12.3"
 p256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdh", "ecdsa"] }
 p384 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa"] }

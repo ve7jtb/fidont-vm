@@ -7,8 +7,9 @@ from pathlib import Path
 from uuid import UUID
 
 INVENTORY = Path(__file__).resolve().parents[2] / "pi-runner/src/bin/qualification/cases.txt"
-PASSED = [f"P-{i}" for i in (1,2,3,4,6,7,8,11,13,14,15,16,19,22,24,25,26,27,29,31,32,33,34,35,36)]
-PENDING = [f"P-{i}" for i in (5,17,18,20,28,37,38,39,40,41,42,43)]
+RULES = json.loads(Path(__file__).with_name("expectations.json").read_text())
+PASSED = [f"P-{i}" for i in RULES["passed"]]
+PENDING = [f"P-{i}" for i in RULES["pending"]]
 
 
 def digest(path):
@@ -53,7 +54,7 @@ def compare(directory, arch, manifest, session, mode="regression"):
         raise ValueError("Invalid dashboard receipt")
     cleanup = directory/"cleanup.log"
     if (result.get("teardown") != digest(cleanup) or cleanup.read_text().splitlines() !=
-            ["daemon=stopped","gadget=removed","functionfs=unmounted","store=preserved","temporary=removed"]):
+            RULES["cleanup"]):
         raise ValueError("Incomplete cleanup")
     usb = directory/"usb.log"
     if result.get("usb") != digest(usb) or usb.read_text().splitlines()[-1:] != ["unexpected=0"]:
@@ -105,8 +106,7 @@ def compare(directory, arch, manifest, session, mode="regression"):
                     or any(type(t) is not int or t < 0 for t in item["elapsed_ms"])):
                 raise ValueError("Invalid supplemental coverage")
             if name == "original":
-                groups = ["Authr-Generic-1","Authr-ClientPin1-KeyAgreement","Authr-ClientPin2-KeyAgreement",
-                          "Authr-MakeCred-Req-1","Authr-GetAssertion-Req-1"]
+                groups = RULES["groups"]
                 if item["groups"] != [dict(name=g,results=["P-1","P-2","P-3"] if i==0 else ["P-1"])
                                       for i,g in enumerate(groups)]:
                     raise ValueError("Missing original conformance cases")
@@ -114,7 +114,7 @@ def compare(directory, arch, manifest, session, mode="regression"):
                 raise ValueError("Missing lifecycle checks")
             else:
                 points = item.get("snapshots", [])
-                labels = "factory filtered restored created disable enable pin-set pin-changed deleted reset matrix-reset".split()
+                labels = RULES["labels"]
                 if ([p["label"] for p in points] != labels or any(
                         p["clientPin"] is not (p["label"] in ("pin-set","pin-changed","deleted"))
                         or p["filtered"] is not (p["label"] == "filtered")

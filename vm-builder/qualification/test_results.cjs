@@ -1,40 +1,73 @@
-// Exercise the real dashboard aggregator with in-memory fixture receipts.
-const assert=require('node:assert/strict');
+// Exercise the shipped aggregator against independent fixture expectations.
+'use strict';
 const fs=require('node:fs');
-const vm=require('node:vm');
+const assert=require('node:assert/strict');
 const code=fs.readFileSync(__dirname+'/dashboard.cjs','utf8');
 const dir='/run/fidont-qualification/';
+const groups=['Authr-Generic-1','Authr-ClientPin1-KeyAgreement','Authr-ClientPin2-KeyAgreement','Authr-MakeCred-Req-1','Authr-GetAssertion-Req-1'];
+const labels='factory filtered restored created disable enable pin-set pin-changed deleted reset matrix-reset'.split(' ');
+const pins=labels.slice(6,9);
+const meta={passed:25,ids:[1,2,3,4,6,7,8,11,13,14,15,16,19,22,24,25,26,27,29,31,32,33,34,35,36].map(i=>'P-'+i),
+    pending:[5,17,18,20,28,37,38,39,40,41,42,43].map(i=>'P-'+i),failed:[]};
 for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','both'])for(const mode of ['integrity','regression']){
-    const files={
-        '/run/fidont-dashboard-job':[mode,runner,bus].join(' '),
-        '/run/fidont-dashboard-restore.session':'abc',
-        [dir+'session']:'abc',[dir+'status']:'passed',[dir+'usb.log']:'unexpected=0',
-        [dir+'cleanup.log']:'store=preserved'
-    };
-    const context={module:{},process:{env:{SERVICE_RESULT:'success'}},require(name){
-        if(name==='node:fs')return {readFileSync:p=>files[p]||''};
-        if(name==='./build.json')return {arch:'arm64'};
-        return require(name);
-    }};
-    vm.runInNewContext(code,context);
-    const {summary,cases}=context.module.exports;
+    const session='50000000-0000-4000-8000-000000000001';
+    const files={'/run/fidont-dashboard-job':[mode,runner,bus,session].join(' '),
+        '/run/fidont-dashboard-restore.session':session,[dir+'session']:session,
+        [dir+'status']:'passed',[dir+'usb.log']:'disconnect=3\nunexpected=0',
+        [dir+'cleanup.log']:'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\ntemporary=removed'};
+    const context={exports:{}};
+    const fake=name=>name==='node:fs'?{readFileSync:p=>files[p]||''}:name==='./build.json'?
+        {arch:'arm64',files:{},source_sha256:'src',reference:'ref'}:require(name);
+    new Function('module','require','process',code)(context,fake,{env:{SERVICE_RESULT:'success'}});
+    const {summary}=context.exports;
     const names=runner==='both'?['rust','reference']:[runner];
-    for(const name of names){
-        const ids=cases(bus,mode);
-        assert.equal(ids.length,(mode==='regression'?4:1)*(bus==='both'?2:1));
-        if(bus!=='both')assert(ids.every(id=>id.includes('.'+bus)));
-        const receipt={session:'abc',ok:true,cases:ids,elapsed_ms:ids.map(()=>1)};
-        files[dir+name+'.json']=JSON.stringify(receipt);
-        files[dir+name+'-life.json']=JSON.stringify({...receipt,target:name,cases:['resident.pin.management.reset']});
-        files[dir+'original.json']=JSON.stringify({...receipt,groups:[{results:Array(7).fill('pass')}]});
+    const ids=['info.hid','info.ccid'].filter(x=>bus==='both'||x.endsWith(bus));
+    if(mode==='regression')for(const alg of [-7,-59,-60]){
+        if(bus==='both')ids.push('cross.hid.ccid.'+alg,'cross.ccid.hid.'+alg);
+        else ids.push('same.'+bus+'.'+bus+'.'+alg);
     }
+    const base={session,runner:'reference',source:'ref',platform:'arm64',ok:true};
+    for(const name of names){
+        const receipt={...base,mode,cases:ids,elapsed_ms:ids.map(()=>1),runner:name,
+            ...(name==='rust'?{source:'src',platform:'aarch64'}:{metadata:meta})};
+        files[dir+name+'.json']=JSON.stringify(receipt);
+        files[dir+name+'-life.json']=JSON.stringify({...base,mode:'lifecycle',target:name,cases:['resident.pin.management.reset'],
+            elapsed_ms:[1],snapshots:labels.map(label=>({label,capacity:1,filtered:label==='filtered',clientPin:pins.includes(label)}))});
+    }
+    files[dir+'original.json']=JSON.stringify({...base,mode:'original',elapsed_ms:Array(7).fill(1),
+        groups:groups.map((name,i)=>({name,results:i?['P-1']:['P-1','P-2','P-3']}))});
+    const verdict=()=>summary(true,true).state;
     assert.equal(summary(false).state,'running');
-    assert.equal(summary(true,true).state,'passed');
+    assert.equal(verdict(),'passed');
     assert.equal(summary(true,false).state,'failed');
-    files[dir+'usb.log']='unexpected=1';
-    assert.equal(summary(true,true).state,'failed');
-    files[dir+'usb.log']='unexpected=0';
-    delete files[dir+names[0]+'.json'];
-    assert.equal(summary(true,true).state,'failed');
+    function reject(path,value){
+        const old=files[dir+path];files[dir+path]=value;
+        assert.equal(verdict(),'failed',path+' '+value);
+        files[dir+path]=old;
+    }
+    reject('usb.log','disconnect=1\nunexpected=01');
+    reject('cleanup.log','store=preserved');
+    reject('session','old');
+    const name=names[0]+'.json',report=JSON.parse(files[dir+name]);
+    for(const patch of [{session:'stale'},{mode:'wrong'},{runner:'other'},{platform:'other'},{source:'wrong'},
+        {cases:[]},{cases:[...ids,ids[0]]},{elapsed_ms:ids.map(()=>-1)},{ok:false}])
+        reject(name,JSON.stringify({...report,...patch}));
+    if(names.includes('reference')){
+        const ref=JSON.parse(files[dir+'reference.json']);
+        for(const metadata of [null,{...meta,failed:['P-1']},{...meta,pending:[]},{...meta,ids:[]}])
+            reject('reference.json',JSON.stringify({...ref,metadata}));
+        if(mode==='regression'&&bus==='both'){
+            reject('original.json',files[dir+'original.json'].replace('P-2','P-1'));
+            reject('reference-life.json',files[dir+'reference-life.json'].replace('matrix-reset','reset'));
+        }
+    }
+    if(ids.length>2){
+        delete files[dir+name];
+        files[dir+'phase']=names[0];files[dir+'events']=names[0]+' '+ids[0]+' 1';
+        files[dir+'current']=names[0]+' '+ids[1];
+        assert.deepEqual(summary(true,true).rows.slice(0,3).map(r=>r.status),['passed','failed','skipped']);
+        files['/run/fidont-dashboard-restore.cancel']=session;
+        assert.equal(verdict(),'cancelled');
+    }
 }
-console.log('All 18 dashboard combinations and failure checks passed');
+console.log('All 18 combinations, malformed receipts, interruptions and cancellation checks passed');

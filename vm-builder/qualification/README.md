@@ -21,8 +21,12 @@ run, the maintenance page returns to the dashboard once the service is back.
 * **Run Regression Tests** adds ES256 and both FN-DSA signature checks.
   Selecting one bus keeps registration and assertion on that bus. Both buses
   enable both directions, resident credentials, PIN and management checks.
-  ECMAScript with both buses also runs seven original CTAP cases. Rust uses
-  the common Node driver for lifecycle operations and metadata comparisons.
+  ECMAScript with both buses also runs seven original CTAP cases.
+  Rust performs its own test PIN, management, assertion and GetInfo checks.
+  Node coordinates restarts, discovery, metadata comparisons, reset and the
+  multi-account matrix.
+* During the active run, use **Cancel Tests** to stop and restore USB.
+  Wait for the final session verdict. Skipped cases did not complete.
 * Download HTML or JSON from the results card. Only the last run is retained,
   in RAM until the next run or reboot. Pending metadata tests are shown separately.
   Dashboard results do not replace reboot testing or independent release replay.
@@ -33,6 +37,16 @@ loopback-only network and dummy_hcd. Each runner gets its own test store.
 The service's ExecStopPost restores the normal gadget and daemon, checks their
 health, and compares the original files with the quiesced checksums. If a
 run fails, inspect `journalctl -u fidont-dashboard-tests` inside the VM.
+
+For a populated-store regression, boot a new disposable QEMU overlay with
+a restricted virtual NIC, copy test_populated.sh and test_dashboard.cjs to
+/root, then create /run/dashboard-disposable-overlay and run
+`bash /root/test_populated.sh` before the smoke tests below. The setup masks
+the empty guest store with RAM-backed test data until shutdown. Discard the
+overlay afterward. For recovery tests, copy test_interruptions.cjs to /root
+and run `./node /root/test_interruptions.cjs` from /usr/local/lib/fidont-tests
+on the disposable guest. This checks a busy lock, cancellation and forced
+worker termination. Never run this on a live VM or a physical authenticator.
 
 ### Build private dashboard images on Touchly2
 
@@ -99,6 +113,11 @@ bash vm-builder/qualification/payload.sh "$arch" "$guest_test" "$guest_node" "$b
 qemu-img create -f qcow2 -F qcow2 -b "$absolute_base_image" "$arch-test.qcow2"
 ```
 
+Public CI checks the lock format with `--pins-only`. Before packaging, run
+`FIDONT_REFERENCE_DIR=/path/to/conformance python3 -B vm-builder/qualification/check_reference.py`
+from the VM repository root to compare the private checkout's runner digest.
+The conformance workflow rebuilds that runner and verifies the digest.
+
 The packager checks the architecture of all three ELF programs. It checks reference.lock.json against the bundled code and the normalized suite content. That content hash excludes only the checkout commit, which the manifest records separately. Review source changes before updating the pins. Use the esbuild version from the conformance repository and a clean build directory.
 
 Use arm64 or amd64 for arch. Boot the overlay with fresh firmware variables, no network, the guest agent and these QEMU options
@@ -136,4 +155,4 @@ The replay command verifies the dashboard download and injects 24 defects into t
 
 The inventory in pi-runner/src/bin/qualification/cases.txt defines the order and expected outcomes. Both runners send CTAP commands through Linux dummy_hcd using hidraw for HID and usbfs for CCID. The direct path needs no PC/SC middleware. In a guest with pcscd and fidont-ccid-client installed, the fixture also checks GetInfo through PC/SC after the direct exchanges. Keep the PC/SC service from claiming the interface during the direct phase. The optional check is reported separately. No physical USB device is needed. Loopback HTTP supplies the dashboard state, dynamic metadata and the UI-only disable and enable operations. All CTAP commands use simulated USB.
 
-Each runner starts with its own temporary store and SCP keys. The fixture checks the original guest store, keys and configuration by digest on exit. Integrity checks the factory GetInfo profile on both transports. The native expectations are pinned to this profile and must be reviewed when the factory metadata changes. Regression creates temporary non-discoverable credentials and verifies assertions on the opposite transport, including rejection of a corrupted signature for ES256 and both FN-DSA variants. Cleanup discards the temporary state. Each runner also creates a discoverable ES256 credential. A shared Node fixture drives restarts, PIN changes, authenticated enumeration, user update, deletion and reset over the USB adapter. Each runner verifies discovery and allow-list responses across both transports and restarts. The reference then runs seven original Mocha tests over HID. They cover GetInfo P-1 through P-3, key agreement P-1 for each PIN protocol, MakeCredential request P-1 and GetAssertion request P-1. A registered case only counts if Mocha reports it as passed. Each lifecycle checks live metadata against both transports at eleven checkpoints, including a persisted algorithm change. Deletion is verified before reset. The multi-account matrix exercises ES256 and both FN-DSA variants, stale updates, conflicts, disabled records, access changes and CCID policy. Each restart preserves the temporary store until its runner finishes. An interrupted fixture requires a new overlay.
+Each runner starts with its own temporary store and SCP keys. The fixture checks the original guest store, keys and configuration by digest on exit. Integrity checks the factory GetInfo profile on both transports. The native expectations are pinned to this profile and must be reviewed when the factory metadata changes. Regression creates temporary non-discoverable credentials and verifies assertions on the opposite transport, including rejection of a corrupted signature for ES256 and both FN-DSA variants. Cleanup discards the temporary state. Each runner also creates a discoverable ES256 credential. A shared Node fixture drives restarts and reset. Rust and ECMAScript implement PIN changes, authenticated enumeration, user update and deletion separately over the USB adapter. Each runner verifies discovery and allow-list responses across both transports and restarts. The reference then runs seven original Mocha tests over HID. They cover GetInfo P-1 through P-3, key agreement P-1 for each PIN protocol, MakeCredential request P-1 and GetAssertion request P-1. A registered case only counts if Mocha reports it as passed. Each lifecycle checks live metadata against both transports at eleven checkpoints, including a persisted algorithm change. Deletion is verified before reset. The multi-account matrix exercises ES256 and both FN-DSA variants, stale updates, conflicts, disabled records, access changes and CCID policy. Each restart preserves the temporary store until its runner finishes. An interrupted fixture requires a new overlay.

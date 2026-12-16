@@ -79,7 +79,8 @@ async function run() {
   const final={state:'passed',mode:'regression',runner:'reference',bus:'hid',rows:[row]};
   window.fetch=async(url,opts)=>{
     requests.push([url,opts]);
-    return result(opts.method==='POST'?{state:'running'}:final);
+    if(opts.method==='POST')final.session=opts.headers['X-FIDOnt-Session'];
+    return result(opts.method==='POST'?{state:'running',session:final.session}:final);
   };
   showTests(true);
   await new Promise(resolve=>setTimeout(resolve,10));
@@ -103,6 +104,16 @@ async function run() {
   downloadTests('html');downloadTests('json');
   check((await downloads[0].text()).includes('&lt;b&gt;info.hid'),'safe report');
   check(JSON.parse(await downloads[1].text()).rows[0].ms===17,'JSON report');
+  const oldSession=final.session;
+  window.fetch=async(url,opts)=>{
+    if(opts.method==='POST')throw Error('lost connection');
+    return result(final);
+  };
+  await runTests('regression');
+  check(!testResult&&expectedSession!==oldSession&&el('testDownloads').hidden,'stale pass');
+  retryUntil=Date.now()-1;
+  await pollTests();
+  check(el('testState').dataset.state==='interrupted','reconnect deadline');
   showTests(false);
   check(!el('authPanel').hidden,'return to console');
   document.body.dataset.test='passed';
@@ -135,7 +146,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "--no-first-run",
             "--disable-background-networking",
             "--user-data-dir=" + tmp,
-            "--virtual-time-budget=1000",
+            "--virtual-time-budget=10000",
             "--dump-dom",
             html.as_uri(),
         ],

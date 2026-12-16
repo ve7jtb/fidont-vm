@@ -1,0 +1,70 @@
+{
+  "passed": [
+    1,
+    2,
+    3,
+    4,
+    6,
+    7,
+    8,
+    11,
+    13,
+    14,
+    15,
+    16,
+    19,
+    22,
+    24,
+    25,
+    26,
+    27,
+    29,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36
+  ],
+  "pending": [
+    5,
+    17,
+    18,
+    20,
+    28,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43
+  ],
+  "labels": [
+    "factory",
+    "filtered",
+    "restored",
+    "created",
+    "disable",
+    "enable",
+    "pin-set",
+    "pin-changed",
+    "deleted",
+    "reset",
+    "matrix-reset"
+  ],
+  "groups": [
+    "Authr-Generic-1",
+    "Authr-ClientPin1-KeyAgreement",
+    "Authr-ClientPin2-KeyAgreement",
+    "Authr-MakeCred-Req-1",
+    "Authr-GetAssertion-Req-1"
+  ],
+  "cleanup": [
+    "daemon=stopped",
+    "gadget=removed",
+    "functionfs=unmounted",
+    "store=preserved",
+    "temporary=removed"
+  ]
+}

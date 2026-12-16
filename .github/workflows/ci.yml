@@ -47,7 +47,9 @@ jobs:
           bash -n vm-builder/build-touchly2.sh
           python3 -B -m unittest discover -s vm-builder/qualification
           for script in vm-builder/qualification/*.sh; do bash -n "$script"; done
-          node --check vm-builder/qualification/report.cjs
+          for script in vm-builder/qualification/*.cjs; do node --check "$script"; done
+          node vm-builder/qualification/test_results.cjs
+          python3 -B vm-builder/qualification/check_reference.py --pins-only
           python3 vm-builder/test_release.py
           python3 vm-builder/test_recovery.py
           bash vm-builder/test_usb.sh

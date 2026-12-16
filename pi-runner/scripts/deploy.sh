@@ -11,6 +11,7 @@ lock_deployment() {
   fi
   exec 8<"$lock" || return 1
   flock -n 8 || { echo "Another installation is running" >&2; return 1; }
+  [[ ! -e /run/fidont-dashboard-job ]] || { echo "Dashboard maintenance active" >&2; return 1; }
 }
 
 resolve_http_base() {

@@ -11,7 +11,7 @@ dashboard=${FIDONT_DASHBOARD_JOB:-0}
 runners="rust reference"
 if [[ $dashboard == 1 ]]; then
     [[ $PWD == /usr/local/lib/fidont-tests && $mode != boot-* ]]
-    [[ $(cat /run/fidont-dashboard-job) == "$mode $FIDONT_TEST_RUNNER $FIDONT_TEST_BUS" ]]
+    [[ $(cat /run/fidont-dashboard-job) == "$mode $FIDONT_TEST_RUNNER $FIDONT_TEST_BUS $FIDONT_SESSION" ]]
     case "$FIDONT_TEST_RUNNER" in both) ;; rust|reference) runners=$FIDONT_TEST_RUNNER;; *) exit 2;; esac
     case "$FIDONT_TEST_BUS" in both|hid|ccid) ;; *) exit 2;; esac
     [[ ! -e /sys/kernel/config/usb_gadget/fidont && ! -e /dev/hidg0 ]]
@@ -29,14 +29,22 @@ sha256sum --check --status SHA256SUMS
 state=/run/fidont-test
 report=/run/fidont-qualification
 mkdir -p "$report"
-exec 9>/run/fidont-qualification.lock
-flock -n 9 || exit 1
+if [[ $dashboard == 1 ]]; then
+    [[ /proc/self/fd/9 -ef /run/fidont-qualification.lock && /proc/self/fd/8 -ef /run/fidont-install.lock ]]
+else
+    exec 8>>/run/fidont-install.lock
+    flock -n 8 || exit 1
+    [[ ! -e /run/fidont-dashboard-job ]]
+    exec 9>>/run/fidont-qualification.lock
+    flock -n 9 || exit 1
+fi
 if [[ -e $state ]]; then
     echo failed > "$report/status"
     echo "Interrupted session. Discard overlay." >&2
     exit 1
 fi
 mkdir -m 700 "$state"
+if [[ $dashboard == 1 ]]; then echo "$FIDONT_SESSION" > "$state/dashboard-owner"; fi
 echo "$FIDONT_SESSION" > "$report/session"
 rm -f "$report"/{result.json,report.html,pcsc.log,original.json,rust-life.json,reference-life.json}
 echo running > "$report/status"
@@ -82,6 +90,7 @@ cleanup(){
     if [[ $dashboard == 1 && -f $state/events ]]; then
         cp "$state/events" "$report/events" || result=1
     fi
+    if [[ $dashboard == 1 && -f $state/current ]]; then cp "$state/current" "$report/current" || result=1; fi
     rm -rf -- "$state" || result=1
     [[ ! -e $state ]] || result=1
     if (( result == 0 )); then echo temporary=removed >> "$report/cleanup.log" || result=1; fi

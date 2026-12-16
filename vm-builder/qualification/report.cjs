@@ -11,6 +11,7 @@ const mode=process.argv[2];
 const success=process.argv[3]==='0';
 const result={session,payload:digest('build.json'),cleanup:success,preserved:success};
 const data={session,mode,build,status:success?'passed':'failed',completed:new Date().toISOString(),reports:{}};
+if(success) result.teardown=digest(dir+'cleanup.log');
 if(success) result.usb=digest(dir+'usb.log');
 if(success) result.preflight=digest(dir+'preflight.json');
 const names=['rust','reference'];

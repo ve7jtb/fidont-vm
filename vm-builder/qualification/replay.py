@@ -35,7 +35,33 @@ def verify_dashboard(directory, manifest, session):
         if download["reports"][name] != json.loads((directory / (name + ".json")).read_text()):
             raise ValueError("Dashboard runner mismatch")
 
+    verify_visible(html, download, match.group(1))
     return download
+
+
+def verify_visible(html, data, encoded):
+    from html import escape
+    build = data["build"]
+    rows = ""
+    for name in ("rust", "reference", "rust-life", "reference-life", "original"):
+        item = data["reports"][name]
+        cases = ([g["name"]+" "+case for g in item["groups"] for case in g["results"]]
+                 if name == "original" else item["cases"])
+        cells = [name, "Passed", str(len(cases)), ", ".join(cases),
+                 ", ".join(map(str,item["elapsed_ms"]))]
+        rows += "<tr>"+"".join("<td>"+escape(c,quote=False)+"</td>" for c in cells)+"</tr>"
+    meta = data["reports"]["reference"]["metadata"]
+    expected = f"""<!doctype html><meta charset="utf-8"><title>FIDOnt USB qualification</title>
+<style>body{{font:16px system-ui;max-width:1060px;margin:5% auto;color:#183341}}td,th{{border-bottom:1px solid #ddd;text-align:left;padding:12px}}h1{{color:#096550}}</style>
+<h1>Simulated USB · passed</h1><p>{build["arch"]} · regression · {data["completed"]}</p>
+<p>FIDOnt {build["fidont_commit"]}<br>Conformance {build["reference"]}</p>
+<table><tr><th>Runner</th><th>Result</th><th>Cases</th><th>HID and CCID checks</th><th>Time per case (ms)</th></tr>{rows}</table>
+<p>Metadata · {meta["passed"]} passed · {len(meta["pending"])} pending · {len(meta["failed"])} failed</p>
+<p>Optional PC/SC GetInfo · {data["pcsc"]}</p>
+<p>Cleanup and state preservation · verified</p>
+<a download="qualification.json" href="data:application/json;base64,{encoded}">Download JSON report</a>"""
+    if html != expected:
+        raise ValueError("Displayed report contradicts verified evidence")
 
 
 def controls(directory, arch, manifest, session, cases, download):
@@ -46,7 +72,10 @@ def controls(directory, arch, manifest, session, cases, download):
         "wrong mode": ("result", {"mode":"integrity"}),
         "wrong PCSC": ("result", {"pcsc":"failed"}),
         "invalid timestamp": ("result", {"completed":"invalid"}),
-        "visible status": ("html", None),
+        "visible status": ("html", ("Simulated USB · passed","Simulated USB · failed")),
+        "visible PCSC": ("html", ("GetInfo · "+download["pcsc"],"GetInfo · inconsistent")),
+        "visible metadata": ("html", ("25 passed · 12 pending","37 passed · 0 pending")),
+        "visible verdict": ("html", ("<td>Passed</td>","<td>Failed</td>")),
         "stale session": ("rust", {"session": str(uuid4())}),
         "wrong architecture": ("reference", {"platform": "other"}),
         "missing transport": ("rust", {"cases": cases[1:]}),
@@ -71,7 +100,9 @@ def controls(directory, arch, manifest, session, cases, download):
                     shutil.copyfile(path, root / path.name)
             if name == "html":
                 path = root/"report.html"
-                path.write_text(path.read_text().replace("Simulated USB · passed","Simulated USB · failed"))
+                path.write_text(path.read_text().replace(*fields,1))
+                receipt = root/"result.json"
+                receipt.write_text(json.dumps(json.loads(receipt.read_text()) | {"dashboard":digest(path)}))
             elif name == "status":
                 (root / name).write_text("failed")
             else:
@@ -83,6 +114,7 @@ def controls(directory, arch, manifest, session, cases, download):
                     (root / "result.json").write_text(json.dumps(receipt))
             try:
                 compare(root, arch, manifest, session)
+                verify_dashboard(root, manifest, session)
             except ValueError:
                 continue
             raise AssertionError("Comparator accepted " + defect)

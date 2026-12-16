@@ -128,7 +128,7 @@ fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
     result.truncate(length);
     result
 }
-fn hid(data: &[u8]) -> Vec<u8> {
+fn hid(data: &[u8], pair: bool) -> Vec<u8> {
     let mut f = endpoint(true);
     let mut nonce = [0; 8];
     rand::thread_rng().fill_bytes(&mut nonce);
@@ -146,7 +146,15 @@ fn hid(data: &[u8]) -> Vec<u8> {
             assert!(hid_msg(&mut f, cid, 0x81, &ping) == ping, "ping mismatch");
         }
     }
-    hid_msg(&mut f, cid, 0x90, data)
+    let first = hid_msg(&mut f, cid, 0x90, data);
+    if pair {
+        frame_pair(first, hid_msg(&mut f, cid, 0x90, &[8]))
+    } else {
+        first
+    }
+}
+fn frame_pair(first: Vec<u8>, next: Vec<u8>) -> Vec<u8> {
+    [(first.len() as u32).to_be_bytes().to_vec(), first, next].concat()
 }
 #[repr(C)]
 struct Bulk {
@@ -174,12 +182,12 @@ fn bulk(f: &File, ep: u32, b: &mut [u8], end: Instant) -> usize {
     );
     n as usize
 }
-fn ccid(data: &[u8]) -> Vec<u8> {
+fn ccid(data: &[u8], pair: bool) -> Vec<u8> {
     let f = endpoint(false);
     std::thread::scope(|scope| {
         let (stop, done) = std::sync::mpsc::channel::<()>();
         scope.spawn(|| drain_notifications(&f, done));
-        let result = ccid_exchange(&f, data);
+        let result = ccid_exchange(&f, data, pair);
         drop(stop);
         result
     })
@@ -232,16 +240,18 @@ fn fragments() {
     b[4] = 1;
     assert!(std::panic::catch_unwind(|| complete(&b, 1)).is_err());
 }
-fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
-    let mut seq = 0;
+fn ccid_exchange(f: &File, data: &[u8], pair: bool) -> Vec<u8> {
+    let mut seq = 0u8;
+    let end = Instant::now() + Duration::from_secs(45);
     let mut transfer = |cmd: u8, data: &[u8]| {
-        seq += 1;
+        assert!(Instant::now() < end, "CCID exchange deadline");
+        seq = seq.wrapping_add(1);
         let mut b = vec![cmd];
         b.extend_from_slice(&(data.len() as u32).to_le_bytes());
         b.extend_from_slice(&[0, seq, 0, 0, 0]);
         b.extend_from_slice(data);
         let start = Instant::now();
-        let end = start + Duration::from_secs(45);
+
         assert_eq!(bulk(f, 7, &mut b, end), b.len());
         b.resize(65548, 0);
         loop {
@@ -271,8 +281,7 @@ fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
                 );
                 return Vec::new();
             }
-            assert!(n >= 12 && b[n - 2..n] == [0x90, 0], "APDU status");
-            return b[10..n - 2].to_vec();
+            return b[10..n].to_vec();
         }
     };
     transfer(0x62, &[]);
@@ -280,14 +289,40 @@ fn ccid_exchange(f: &File, data: &[u8]) -> Vec<u8> {
         0x6f,
         &[0, 164, 4, 0, 0, 0, 8, 0xa0, 0, 0, 6, 0x47, 0x2f, 0, 1, 0, 0],
     );
-    assert_eq!(selected, b"U2F_V2");
-    let mut apdu = vec![128, 16, 0, 0, 0];
-    apdu.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    apdu.extend_from_slice(data);
-    apdu.extend_from_slice(&[0, 0]);
-    transfer(0x6f, &apdu)
+    assert_eq!(
+        super::ccid_payload(&selected, false).unwrap().unwrap(),
+        b"U2F_V2"
+    );
+    let mut command = |data: &[u8]| {
+        let pollable = matches!(data[0], 1 | 2 | 8);
+        let mut apdu = vec![128, 16, if pollable { 128 } else { 0 }, 0, 0];
+        apdu.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        apdu.extend_from_slice(data);
+        apdu.extend_from_slice(&[0, 0]);
+        let mut reply = transfer(0x6f, &apdu);
+        loop {
+            if let Some(payload) = super::ccid_payload(&reply, pollable).expect("APDU status") {
+                break payload.to_vec();
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            reply = transfer(0x6f, &[0x80, 0x11, 0, 0, 0, 0, 0]);
+        }
+    };
+    let first = command(data);
+    if pair {
+        frame_pair(first, command(&[8]))
+    } else {
+        first
+    }
 }
 pub fn exchange(bus: &str, request: &[u8]) -> Vec<u8> {
+    exchange_inner(bus, request, false)
+}
+pub fn assertion_pair(bus: &str, request: &[u8]) -> Vec<u8> {
+    assert_eq!(request.first(), Some(&2));
+    exchange_inner(bus, request, true)
+}
+fn exchange_inner(bus: &str, request: &[u8], pair: bool) -> Vec<u8> {
     assert!(!request.is_empty() && request.len() <= 7609);
     if request != [4] {
         assert!(matches!(request[0], 1 | 2 | 6 | 7 | 10));
@@ -310,8 +345,8 @@ pub fn exchange(bus: &str, request: &[u8]) -> Vec<u8> {
         );
     }
     match bus {
-        "hid" => hid(request),
-        "ccid" => ccid(request),
+        "hid" => hid(request, pair),
+        "ccid" => ccid(request, pair),
         _ => panic!("unknown transport"),
     }
 }

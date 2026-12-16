@@ -51,6 +51,10 @@ def compare(directory, arch, manifest, session, mode="regression"):
             or (pcsc and "AuthenticatorGetInfo OK" not in log.read_text())
             or result.get("dashboard") != digest(directory/"report.html")):
         raise ValueError("Invalid dashboard receipt")
+    cleanup = directory/"cleanup.log"
+    if (result.get("teardown") != digest(cleanup) or cleanup.read_text().splitlines() !=
+            ["daemon=stopped","gadget=removed","functionfs=unmounted","store=preserved","temporary=removed"]):
+        raise ValueError("Incomplete cleanup")
     usb = directory/"usb.log"
     if result.get("usb") != digest(usb) or usb.read_text().splitlines()[-1:] != ["unexpected=0"]:
         raise ValueError("USB teardown diagnostics mismatch")

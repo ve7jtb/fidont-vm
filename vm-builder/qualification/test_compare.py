@@ -28,6 +28,7 @@ class CompareTests(unittest.TestCase):
                                            pin_set=False,dashboard=True,commit="vm")))
             (root/"report.html").write_text("test")
             (root/"usb.log").write_text("unexpected=0\n")
+            (root/"cleanup.log").write_text("daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\ntemporary=removed\n")
             base = dict(mode="integrity", ok=True, cases=["info.hid","info.ccid"],
                         elapsed_ms=[1,2], session=session)
             rust = root / "rust.json"
@@ -39,7 +40,7 @@ class CompareTests(unittest.TestCase):
                           {"metadata":meta | dict(pending=["P-2"]*12)}]:
                 path = root / "reference.json"
                 path.write_text(json.dumps(ref | patch))
-                result = dict(usb=digest(root/"usb.log"),mode="integrity",completed="2026-12-15T12:01:02.123Z",pcsc="not run",
+                result = dict(teardown=digest(root/"cleanup.log"),usb=digest(root/"usb.log"),mode="integrity",completed="2026-12-15T12:01:02.123Z",pcsc="not run",
                               dashboard=digest(root/"report.html"),preflight=digest(pre),session=session, payload=digest(manifest), rust=digest(rust),
                               reference=digest(path), cleanup=True, preserved=True)
                 for status, edit in [("passed",{}),("failed",{}),("passed",dict(preserved=False)),

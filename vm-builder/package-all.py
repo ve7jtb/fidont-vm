@@ -754,6 +754,8 @@ def write_release_manifest(
     skip_audit: bool = False,
     sign_key: Path | None = None,
     allow_missing_provenance: bool = False,
+    qualification: Path | None = None,
+    reference_commit: str | None = None,
 ) -> tuple[Path, list[Path]]:
     pi_runner = repo_root / "pi-runner"
     cargo_toml = tomllib.loads((pi_runner / "Cargo.toml").read_text(encoding="utf-8"))
@@ -877,7 +879,17 @@ def write_release_manifest(
     sbom_path = write_cyclonedx_sbom(dist_dir, release_version, fidont_commit, deps, generated_at)
     extra_outputs = [sbom_path]
 
+    qualified = None
+    if qualification or reference_commit:
+        if not verified or not qualification or not reference_commit:
+            raise RuntimeError("Qualification requires verified inputs, evidence and reference commit")
+        import subprocess as gate_process, sys as gate_sys
+        qualified = json.loads(gate_process.check_output([
+            gate_sys.executable, "-B", str(Path(__file__).parent/"qualification/gate.py"),
+            str(qualification), "--profile", "release", "--vm", fidont_commit,
+            "--reference", reference_commit, "--provenance", str(dist_dir/"BUILD_PROVENANCE.json")]))
     manifest = {
+        **({"qualification":qualified} if qualified else {}),
         "schema_version": 3,
         "provenance_verified": verified,
         "release_version": release_version,
@@ -949,6 +961,8 @@ def main() -> int:
     ap.add_argument("--manifest-only", action="store_true", help="Only generate RELEASE_MANIFEST.json and SHA256SUMS.txt for existing dist artifacts")
     ap.add_argument("--sign-key", type=Path, default=None, help="Optional SSH private key to sign PROVENANCE.intoto.jsonl via ssh-keygen -Y sign")
     ap.add_argument("--allow-missing-provenance", action="store_true", help="Allow missing BUILD_PROVENANCE.json (for local dev only)")
+    ap.add_argument("--qualification", type=Path, help="Require matching two-guest release evidence")
+    ap.add_argument("--reference-commit", help="Expected clean conformance revision")
     args = ap.parse_args()
     if args.import_arm64_ova:
         print(import_arm_ova(*(Path(x).expanduser().resolve() for x in args.import_arm64_ova)))
@@ -1006,6 +1020,7 @@ def main() -> int:
         skip_audit=args.skip_audit,
         sign_key=args.sign_key,
         allow_missing_provenance=args.allow_missing_provenance,
+        qualification=args.qualification, reference_commit=args.reference_commit,
     )
     print(f"==> Wrote {manifest}")
     sums = write_checksums(dist_dir, release_files + extra_outputs + [manifest])

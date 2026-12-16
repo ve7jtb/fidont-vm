@@ -23,7 +23,7 @@ install -m 755 "$root/vm-builder/qualification/guest.sh" "$root/vm-builder/quali
 cp "$root/pi-runner/src/bin/qualification/cases.txt" "$dir/"
 cp "$root/metadata/fidont_mds3_metadata.json" "$dir/metadata.json"
 cp "$suite"/{reference.cjs,suite.json} "$dir/"
-cp "$root/vm-builder/qualification/"{preflight,report}.cjs "$dir/"
+cp "$root/vm-builder/qualification/"{preflight,report}.cjs "$root/vm-builder/qualification/usb-events.awk" "$dir/"
 python3 - "$dir" "$arch" "$root/vm-builder/qualification/reference.lock.json" "$(dirname "$8")" "$suite/reference-build.json" <<'PY'
 import pathlib, sys, hashlib, json, re
 root, arch = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -72,7 +72,7 @@ build.update(image_sha256=image_hash,source_dirty=prov["source_dirty"],node_vers
              provenance_sha256=hashlib.sha256((out/"BUILD_PROVENANCE.json").read_bytes()).hexdigest())
 (root/"build.json").write_text(json.dumps(build,sort_keys=True)+"\n")
 PY
-(cd "$dir"; sha256sum build.json preflight.cjs report.cjs fidont-pi factory.bin gadget.sh node fidont-test guest.sh fixture.sh cases.txt metadata.json reference.cjs suite.json > SHA256SUMS)
+(cd "$dir"; sha256sum build.json usb-events.awk preflight.cjs report.cjs fidont-pi factory.bin gadget.sh node fidont-test guest.sh fixture.sh cases.txt metadata.json reference.cjs suite.json > SHA256SUMS)
 truncate -s 192M "$disk"
 mkfs.ext4 -q -L FIDONT-TEST -d "$dir" "$disk"
 cp "$dir/build.json" "$disk.json"

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 mode=${1:-integrity}
-case "$mode" in integrity|regression) ;; *) exit 2;; esac
+case "$mode" in integrity|regression|boot-save|boot-check) ;; *) exit 2;; esac
 export FIDONT_SESSION=${2:?session UUID required} FIDONT_FIXTURE=1
 [[ $FIDONT_SESSION =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 test "$(findmnt -n -o LABEL -T "$PWD")" = FIDONT-TEST
@@ -30,6 +30,10 @@ rm -f "$report"/{result.json,report.html,pcsc.log,original.json,rust-life.json,r
 echo running > "$report/status"
 rm -f "$report/rust.json" "$report/reference.json"
 gadget=$PWD/gadget.sh
+mark(){
+    echo "fidont-$FIDONT_SESSION $1" > /dev/kmsg
+}
+mark start
 # Disposable overlay only. Restarting export services would expose the test device.
 verify_stopped(){
     local attempt
@@ -54,23 +58,29 @@ cleanup(){
     else
         result=1
     fi
+    mark teardown || result=1
     if [[ ${staged:-0} == 1 ]]; then
         "$gadget" stop || result=1
         verify_stopped || result=1
     fi
-    if (( result )); then
-        # Only bounded counts, never raw commands, credentials or keys.
-        { echo "exit=$result"; echo "phase=$phase"
-          echo "daemon_errors=$(grep -Eic 'error|panic|failed' "$state/daemon.log" 2>/dev/null || :)"
-        } > "$report/failure.txt"
+    daemon_errors=$(grep -Eic "error|panic|failed" "$state/daemon.log" 2>/dev/null || :)
+    if (( result == 0 )); then
+        printf 'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\n' > "$report/cleanup.log" || result=1
     fi
     rm -rf -- "$state" || result=1
     [[ ! -e $state ]] || result=1
-    dmesg | awk '/End Point Request ERROR: -108/{expected++;next}
-        /End Point Request ERROR:/{unexpected++}
-        END{print "disconnect=" expected+0; print "unexpected=" unexpected+0; exit unexpected>0}' > "$report/usb.log" || result=1
-    timeout 60 ./node report.cjs "$mode" "$result" || result=1
-    if (( result )); then echo failed > "$report/status"; else echo passed > "$report/status"; fi
+    if (( result == 0 )); then echo temporary=removed >> "$report/cleanup.log" || result=1; fi
+    mark end || result=1
+    dmesg | awk -v id="fidont-$FIDONT_SESSION" -f usb-events.awk > "$report/usb.log" || result=1
+    if [[ $mode != boot-* ]]; then
+        timeout 60 ./node report.cjs "$mode" "$result" || result=1
+    fi
+    if (( result )); then
+        printf 'exit=%s\nphase=%s\ndaemon_errors=%s\n' "$result" "$phase" "${daemon_errors:-0}" > "$report/failure.txt"
+        echo failed > "$report/status"
+    else
+        echo passed > "$report/status"
+    fi
     exit "$result"
 }
 phase=preflight
@@ -82,8 +92,10 @@ for n in {1..100}; do
     sleep 1
 done
 [[ -s /var/lib/fidont/scp_keys.bin && ! -e /var/lib/fidont/store.initialize ]]
+for n in {1..60};do systemctl is-active --quiet fidont-pi && break; sleep 1;done
 systemctl is-active --quiet fidont-pi
 timeout 90 ./node preflight.cjs > "$report/preflight.json"
+mark teardown
 systemctl stop virtualhere fidont-pi fidont-usb-gadget
 if pgrep -x vhusbd || pgrep -x usbipd || pgrep -x fidont-pi; then exit 1; fi
 sha256sum /var/lib/fidont/{scp_keys,store}.bin /etc/default/fidont-pi > "$state/before"
@@ -93,6 +105,7 @@ set +a
 [[ $FIDONT_CREDENTIAL_MANAGEMENT == full ]]
 staged=1
 launch(){
+    mark active
     ./fidont-pi --gadget-script "$gadget" --hid-device /dev/hidg0 --ccid-ffs-dir /dev/ffs-ccid \
        --store "$state/store.bin" --scp-keys "$state/scp_keys.bin" --http-addr 127.0.0.1:18088 \
        --up-mode auto --gpio-pin none --led-pin none >"$state/daemon.log" 2>&1 &
@@ -104,9 +117,17 @@ launch(){
         sleep .2
     done
     [[ -e /dev/hidraw0 && ! -e $state/store.initialize ]] || { echo "readiness timeout" >&2; exit 1; }
-    sleep 2
+    for i in {1..100}; do
+        if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/status HTTP/1.0\r\n\r\n" >&3; cat <&3' 2>/dev/null | grep -F "200 OK" >/dev/null; then
+            sleep 1
+            return 0
+        fi
+        sleep .2
+    done
+    return 1
 }
 stop_candidate(){
+    mark teardown
     kill "$pid"
     wait "$pid" || true
     unset pid
@@ -136,6 +157,34 @@ run_group(){
     ((rc==0)) || return "$rc"
     grep -q '"ok":true' "$report/$name.json"
 }
+if [[ $mode == boot-* ]]; then
+    # Persist only the isolated seed across one reboot of the disposable overlay.
+    saved=/var/lib/fidont-reboot-$FIDONT_SESSION
+    phase=$mode
+    if [[ $mode == boot-save ]]; then
+        mkdir -m 700 "$saved"
+        install -m 600 factory.bin "$state/store.bin"
+        echo seeded > "$state/store.initialize"
+    else
+        [[ -d $saved && ! -L $saved ]]
+        cp "$saved"/{store.bin,scp_keys.bin} "$state/"
+        cp /run/fidont-public.json "$state/public.json"
+    fi
+    "$gadget" local-test composite
+    launch
+    timeout 300 ./node reference.cjs "$mode" metadata.json > "$report/$mode.json"
+    stop_candidate
+    if [[ $mode == boot-save ]]; then
+        cp "$state"/{store.bin,scp_keys.bin} "$saved/"
+        sync -f "$saved"
+    else
+        rm "$saved"/{store.bin,scp_keys.bin}
+        rmdir "$saved"
+    fi
+    if [[ $mode == boot-save ]]; then exit 0; fi
+    mode=regression
+    rm -f "$state"/{scp_keys.bin,store.bin}
+fi
 for runner in rust reference; do
     phase=$runner
     "$gadget" local-test composite

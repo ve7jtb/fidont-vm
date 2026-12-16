@@ -1,10 +1,22 @@
 //! Black-box host diagnostics, separate from the authenticator daemon.
 extern crate alloc;
+// A keepalive is not a completed response. Only poll the existing request.
+#[cfg(any(target_os = "linux", test))]
+fn ccid_payload(reply: &[u8], pollable: bool) -> Result<Option<&[u8]>, &'static str> {
+    match reply {
+        [payload @ .., 0x90, 0] if !payload.is_empty() => Ok(Some(payload)),
+        [1 | 2, 0x91, 0] if pollable => Ok(None),
+        _ => Err("invalid response status or keepalive"),
+    }
+}
 #[cfg(target_os = "linux")]
 #[path = "qualification/usb.rs"]
 mod usb;
 #[cfg(not(target_os = "linux"))]
 mod usb {
+    pub fn assertion_pair(_: &str, _: &[u8]) -> Vec<u8> {
+        panic!("Linux guest required")
+    }
     pub fn exchange(_: &str, _: &[u8]) -> Vec<u8> {
         panic!("Linux guest required")
     }
@@ -36,9 +48,9 @@ fn stable(v: &Value) -> Value {
     assert_eq!(pairs.len(), 18, "unexpected GetInfo keys");
     Value::map(pairs)
 }
-fn check_info(v: &Value) {
+fn factory_fields() -> Vec<(i64, Value)> {
     use sk_cbor::cbor_array;
-    for (k, expected) in [
+    let mut fields = vec![
         (
             2,
             cbor_array![
@@ -65,25 +77,15 @@ fn check_info(v: &Value) {
         (16, cbor_int!(8)),
         (22, cbor_array!["mtc", "packed"]),
         (31, cbor_array![1, 2, 3]),
-    ] {
-        assert_eq!(field(v, k), expected, "GetInfo {k}");
-    }
-    stable(v);
-    assert_eq!(field(v, 14), cbor_int!(260));
-    assert_eq!(
-        field(v, 3),
+    ];
+    fields.push((14, cbor_int!(260)));
+    fields.push((
+        3,
         Value::byte_string(vec![
-            222, 173, 190, 239, 0, 0, 0, 0, 0, 0, 222, 173, 190, 239, 0, 0
-        ])
-    );
-    assert_eq!(
-        field(v, 1),
-        Value::array(
-            ["U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]
-                .map(|s| Value::text_string(s.into()))
-                .to_vec()
-        )
-    );
+            222, 173, 190, 239, 0, 0, 0, 0, 0, 0, 222, 173, 190, 239, 0, 0,
+        ]),
+    ));
+    fields.push((1, cbor_array!["U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]));
     let opts = [
         "rk",
         "up",
@@ -108,7 +110,7 @@ fn check_info(v: &Value) {
             )
         })
         .collect();
-    assert_eq!(field(v, 4), Value::map(map));
+    fields.push((4, Value::map(map)));
     let algs = [
         -7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -56, -57, -59, -60, -257,
     ];
@@ -116,7 +118,50 @@ fn check_info(v: &Value) {
         .into_iter()
         .map(|a| sk_cbor::cbor_map! {"alg"=>cbor_int!(a),"type"=>"public-key"})
         .collect();
-    assert_eq!(field(v, 10), Value::array(list));
+    fields.push((10, Value::array(list)));
+    fields
+}
+fn validate_info(v: &Value) -> Result<(), i64> {
+    let pairs = v.clone().extract_map().ok_or(0i64)?;
+    let mut seen = std::collections::BTreeMap::new();
+    for (k, value) in pairs {
+        let key = k
+            .extract_unsigned()
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or(0i64)?;
+        if seen.insert(key, value).is_some() {
+            return Err(key);
+        }
+    }
+    for (k, expected) in factory_fields() {
+        if seen.remove(&k) != Some(expected) {
+            return Err(k);
+        }
+    }
+    for k in [25, 30] {
+        if seen
+            .remove(&k)
+            .and_then(|v| v.extract_byte_string())
+            .map(|b| b.len())
+            != Some(32)
+        {
+            return Err(k);
+        }
+    }
+    if seen
+        .remove(&20)
+        .and_then(|v| v.extract_unsigned())
+        .is_none()
+    {
+        return Err(20);
+    }
+    if let Some(k) = seen.keys().next() {
+        return Err(*k);
+    }
+    Ok(())
+}
+fn check_info(v: &Value) {
+    validate_info(v).expect("invalid GetInfo field");
 }
 fn bytes(v: &Value, k: i64) -> Vec<u8> {
     field(v, k).extract_byte_string().unwrap()
@@ -248,8 +293,12 @@ fn resident(action: &str, bus: &str) {
         // Decode the unmodified CTAP response independently of the JS parser.
         let mut data = Vec::new();
         std::io::stdin().take(16385).read_to_end(&mut data).unwrap();
+        assert_eq!(data[0], 10);
+        assert_eq!(bus, "hid");
+        let data = usb::exchange(bus, &data);
         assert_eq!(data[0], 0);
         let result = sk_cbor::read(&data[1..]).unwrap();
+        std::io::stdout().write_all(&data).unwrap();
         if action == "empty" {
             assert_eq!(field(&result, 1), cbor_int!(0));
             return;
@@ -330,12 +379,16 @@ fn main() {
         return;
     }
     if let [mode, bus] = args.as_slice()
-        && mode == "exchange"
+        && matches!(mode.as_str(), "exchange" | "pair")
     {
         let mut req = Vec::new();
         std::io::stdin().take(7610).read_to_end(&mut req).unwrap();
         std::io::stdout()
-            .write_all(&usb::exchange(bus, &req))
+            .write_all(&if mode == "pair" {
+                usb::assertion_pair(bus, &req)
+            } else {
+                usb::exchange(bus, &req)
+            })
             .unwrap();
         return;
     }
@@ -384,6 +437,24 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn ccid_status() {
+        for status in [1, 2] {
+            let frame = [status, 0x91, 0];
+            assert_eq!(ccid_payload(&frame, true), Ok(None));
+            assert!(ccid_payload(&frame, false).is_err());
+        }
+        for invalid in [
+            &[0x91, 0][..],
+            &[3, 0x91, 0],
+            &[1, 1, 0x91, 0],
+            &[0x90, 0],
+            &[0x6a, 0x80],
+        ] {
+            assert!(ccid_payload(invalid, true).is_err());
+        }
+        assert_eq!(ccid_payload(&[0, 0x90, 0], true), Ok(Some(&[0][..])));
+    }
+    #[test]
     fn counters() {
         let mut data = [0; 37];
         assert_eq!(advance(0, &data), 0);
@@ -405,8 +476,31 @@ mod tests {
         assert!(ids.contains("info.ccid") && ids.contains("info.hid"));
     }
     #[test]
-    #[should_panic]
-    fn bad_firmware() {
-        check_info(&sk_cbor::cbor_map! {14=>0})
+    fn get_info_negative_controls() {
+        let mut fields = factory_fields();
+        fields.extend([
+            (20, cbor_int!(136)),
+            (25, Value::byte_string(vec![0; 32])),
+            (30, Value::byte_string(vec![1; 32])),
+        ]);
+        let build = |pairs: Vec<(i64, Value)>| {
+            Value::map(pairs.into_iter().map(|(k, v)| (cbor_int!(k), v)).collect())
+        };
+        assert_eq!(validate_info(&build(fields.clone())), Ok(()));
+        for (index, (key, _)) in fields.iter().enumerate() {
+            let mut missing = fields.clone();
+            missing.remove(index);
+            assert_eq!(validate_info(&build(missing)), Err(*key));
+            let mut malformed = fields.clone();
+            malformed[index].1 = if *key == 14 {
+                cbor_int!(0)
+            } else {
+                Value::bool_value(true)
+            };
+            assert_eq!(validate_info(&build(malformed)), Err(*key));
+        }
+        fields.push((99, cbor_int!(1)));
+        assert_eq!(validate_info(&build(fields)), Err(99));
+        assert!(sk_cbor::read(&[0xa2, 1, 0, 1, 1]).is_err());
     }
 }

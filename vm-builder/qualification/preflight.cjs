@@ -3,9 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const {execFileSync} = require('node:child_process');
-const build = require('./build.json');
+
 const digest = path => crypto.createHash('sha256').update(fs.readFileSync(path)).digest('hex');
 async function inspect() {
+    const build=require('./build.json');
     assert.equal(process.version,build.node_version);
     const identity=['fidont_commit','source_sha256','opensk_commit','vendor_sha256','target'].map(k=>build[k]).join(':');
     assert.equal(execFileSync('./fidont-test',['identity'],{encoding:'utf8'}).trim(),'FIDONT_TEST_ID='+identity+';');
@@ -37,4 +38,14 @@ async function inspect() {
     console.log(JSON.stringify({session:process.env.FIDONT_SESSION,daemon,access:list.access,total:list.total,
         pin_set:status.authenticator.pin_set,dashboard:true,commit:status.build.fidont_commit}));
 }
-inspect().catch(error=>{console.error(error);process.exitCode=1;});
+async function ready(read,attempts=40){
+    for(let i=0;i<attempts;i++){
+        try { return await read(); }
+        catch(error){
+            if(i+1===attempts || !(error.cause?.code==='ECONNREFUSED'||error.actual===503||error.name==='TimeoutError'))throw error;
+            await new Promise(resolve=>setTimeout(resolve,250));
+        }
+    }
+}
+if(require.main===module)ready(inspect).catch(error=>{console.error(error);process.exitCode=1;});
+module.exports=ready;

@@ -20,6 +20,24 @@ fn send(code: u8, body: Value) -> Option<Value> {
     assert_eq!(reply.first(), Some(&0), "native lifecycle operation failed");
     (reply.len() > 1).then(|| sk_cbor::read(&reply[1..]).unwrap())
 }
+fn fresh_pin(minimum: usize) -> Zeroizing<String> {
+    assert!((4..=63).contains(&minimum));
+    // ASCII has identical byte and code-point lengths. Never split UTF-8.
+    let mut value = Zeroizing::new(format!("{:032x}{:032x}", rand::random::<u128>(), rand::random::<u128>()));
+    value.truncate(minimum.max(16));
+    value
+}
+
+#[test]
+fn pin_policy_boundaries() {
+    for n in [4, 16, 17, 32, 63] {
+        let pin = fresh_pin(n);
+        assert_eq!(pin.chars().count(), n.max(16));
+        assert!(pin.len() < 64);
+        assert_ne!(*pin, *fresh_pin(n));
+    }
+}
+
 fn pin(op: u8) -> Vec<u8> {
     const PATH: &str = "/run/fidont-test/lifecycle-pin";
     let key = field(&command("hid", 6, cbor_map! {1=>1,2=>2}), 1);
@@ -58,9 +76,9 @@ fn pin(op: u8) -> Vec<u8> {
         return token;
     }
     assert!(op == 3 || op == 4);
-    let fresh = Zeroizing::new(format!("{:016x}", rand::random::<u64>()));
+    let fresh = fresh_pin(super::settings::Policy::selected().minimum as usize);
     let mut enc = vec![0; 64];
-    enc[..16].copy_from_slice(fresh.as_bytes());
+    enc[..fresh.len()].copy_from_slice(fresh.as_bytes());
     encrypt(&mut enc);
     let tag = mac(&secret, &[enc.clone(), prev.clone()].concat());
     let previous = (!prev.is_empty()).then(|| Value::byte_string(prev));

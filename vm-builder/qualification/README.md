@@ -29,7 +29,8 @@ run, the maintenance page returns to the dashboard once the service is back.
 The **Configuration** selector applies to all three actions.
 
 * **Factory conformance** is the default. It uses the reviewed factory metadata
-  and release seed even if the active dashboard settings have changed.
+  and release seed with the configured consumer or enterprise capability,
+  reset minimum PIN length and reset Always UV value. Enterprise starts disabled.
 * **Current configuration** snapshots the algorithm selections, Always UV,
   minimum PIN length, enterprise enablement and attestation defaults at startup.
   The fixture uses its own keys and test issuer. A generated batch profile
@@ -42,8 +43,13 @@ The **Configuration** selector applies to all three actions.
   Cleanup is recorded before replacement. The two protocol 2 token groups
   check for an existing PIN before their own Reset and SetPIN. Each receives
   an independent random PIN over simulated HID for that precondition.
-  CTAP resets within a group still
-  have their normal effects. Only the temporary fixture is reset.
+  The setup helper restores the selected profile after administrative
+  resets. Raw CTAP reset tests observe the factory policy directly.
+  Before the full run, the fixture checks reset, enterprise availability,
+  minimum PIN increases and persistence across daemon restart. It checks
+  every enabled credential algorithm on both transports with batch and
+  enterprise requests, using omitted, packed, none and MTC preferences.
+  Only the temporary fixture is reset.
   The optional API parameter is appended as `&profile=current` or
   `&profile=factory` after the transport selector.
 

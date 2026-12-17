@@ -137,6 +137,11 @@ fn expected_fields(pin: bool, filtered: bool, policy: settings::Policy) -> Vec<(
     } else {
         cbor_array!["U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]
     }));
+    let consumer=std::env::var("FIDONT_FACTORY_PROFILE").as_deref()==Ok("consumer");
+    if consumer {
+        fields.retain(|(k,_)| *k!=31);
+        fields.push((31,cbor_array![2,3]));
+    }
     let opts = [
         "rk",
         "up",
@@ -154,6 +159,7 @@ fn expected_fields(pin: bool, filtered: bool, policy: settings::Policy) -> Vec<(
     ];
     let map = opts
         .iter()
+        .filter(|key| !consumer || **key!="ep")
         .map(|s| {
             (
                 Value::text_string(s.to_string()),
@@ -255,23 +261,26 @@ fn verify(alg: i64, key: &Value, message: &[u8], signature: &[u8]) -> bool {
         _ => panic!("unsupported COSE algorithm"),
     }
 }
-fn cross(from: &str, to: &str, alg: i64) {
+fn cross(from: &str, to: &str, alg: i64, rejection: Option<u8>) {
     use sha2::{Digest, Sha256};
     use sk_cbor::{cbor_array, cbor_bytes, cbor_map};
     assert!(matches!(to, "hid" | "ccid"));
     let rp = "qual.fidont.test";
     let hash = Sha256::digest(rp.as_bytes());
-    let make = command(
-        from,
-        1,
-        cbor_map! {
+    let params = cbor_map! {
             1=>cbor_bytes!(rand::random::<[u8;32]>().to_vec()),
             2=>cbor_map!{"id"=>rp},
             3=>cbor_map!{"id"=>cbor_bytes!(rand::random::<[u8;16]>().to_vec()),"name"=>"qualification"},
             4=>cbor_array![cbor_map!{"alg"=>cbor_int!(alg),"type"=>"public-key"}],
             7=>cbor_map!{"rk"=>false},
-        },
-    );
+        };
+    if let Some(status) = rejection {
+        let mut request = vec![1];
+        sk_cbor::write(params, &mut request).unwrap();
+        assert_eq!(usb::exchange(from, &request), [status]);
+        return;
+    }
+    let make = command(from, 1, params);
     let auth = bytes(&make, 2);
     assert!(auth.len() > 55 && auth.starts_with(&hash) && auth[32] & 0x41 == 0x41);
     let n = u16::from_be_bytes([auth[53], auth[54]]) as usize;
@@ -426,6 +435,16 @@ fn main() {
         return attestation::run(bus);
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, batch, issuer] = args.as_slice()
+        && mode == "profile-issuer"
+    {
+        use fidont_pi::attestation::{BatchKeyAlg, CertSigAlg, root_ca_cert_and_subject};
+        use std::io::Write;
+        BatchKeyAlg::parse(batch).expect("fixture batch algorithm");
+        let cert = root_ca_cert_and_subject(CertSigAlg::parse(issuer).expect("issuer")).0;
+        std::io::stdout().write_all(&cert).unwrap();
+        return;
+    }
     if let [mode, minimum, always] = args.as_slice()
         && mode == "seed-policy"
     {
@@ -504,13 +523,28 @@ fn main() {
     let mut passed = Vec::new();
     let mut baseline = None;
     let mut elapsed = Vec::new();
-    for line in CASES.trim().lines().filter(|l| !l.starts_with('#')) {
+    let policy = settings::Policy::selected();
+    let mut inventory = CASES.to_string();
+    for alg in &policy.disabled {
+        if ![-7, -59, -60].contains(alg) {
+            inventory.push_str(&format!("\ncross.hid.ccid.{alg} regression\ncross.ccid.hid.{alg} regression"));
+        }
+    }
+    for line in inventory.trim().lines().filter(|l| !l.starts_with('#')) {
         let mut cols = line.split_whitespace();
         let Some(id) = selected_case(cols.next().unwrap(), &transport) else {
             continue;
         };
         if cols.next() == Some("regression") && args[0] != "regression" {
             continue;
+        }
+        let mut id = id;
+        if !id.starts_with("info.") {
+            let alg = id.rsplit('.').next().unwrap().parse::<i64>().unwrap();
+            if policy.disabled.contains(&alg) || policy.always_uv {
+                let kind = if policy.disabled.contains(&alg) { "reject" } else { "uv-required" };
+                id = format!("{kind}.{}", id.split_once('.').unwrap().1);
+            }
         }
         let start = std::time::Instant::now();
         eprintln!("running {id}");
@@ -530,7 +564,10 @@ fn main() {
                     std::fs::write(format!("/run/fidont-test/{bus}.cbor"), buf).unwrap();
                 }
             }
-            ["cross" | "same", from, to, alg] => cross(from, to, alg.parse().unwrap()),
+            ["cross" | "same", from, to, alg] => cross(from, to, alg.parse().unwrap(), None),
+            [kind @ ("reject" | "uv-required"), from, to, alg] => {
+                cross(from, to, alg.parse().unwrap(), Some(if *kind == "reject" { 0x26 } else { 0x36 }));
+            }
             _ => panic!("invalid case"),
         }
         elapsed.push(start.elapsed().as_millis());
@@ -547,12 +584,14 @@ fn main() {
     }
     assert!(!passed.is_empty());
     println!(
-        r#"{{"runner":"rust","source":"{}","platform":"{}","mode":"{}","ok":true,"cases":{:?},"elapsed_ms":{:?},"session":"{}"}}"#,
+        r#"{{"runner":"rust","source":"{}","platform":"{}","mode":"{}","ok":true,"cases":{:?},"elapsed_ms":{:?},"profile":"{}","configurationDigest":"{}","session":"{}"}}"#,
         env!("FIDONT_SOURCE_SHA256"),
         std::env::consts::ARCH,
         args[0],
         passed,
         elapsed,
+        if settings::current() { "current" } else { "factory" },
+        std::env::var("FIDONT_CONFIG_DIGEST").unwrap_or_default(),
         std::env::var("FIDONT_SESSION").unwrap_or_default()
     );
 }

@@ -49,7 +49,7 @@ if [[ $1 == restore ]]; then
         fi
         rm -f "$saved" "$saved.vh" "$saved.tmp" "$saved.ready" "$saved.session" "$saved.udc" "$saved.started" "$saved.cancel"
     fi
-    rm -f "$saved.profile" "$job"
+    rm -f "$saved.revision" "$saved.profile" "$job"
     [[ $ok == 1 ]]
     exit $?
 fi
@@ -65,6 +65,13 @@ flock -n 9
 [[ ! -e $saved && ! -e /run/fidont-test && ! -e /var/lib/fidont/store.initialize ]]
 [[ $(cat /run/fidont-usb-mode) == virtualhere && $(cat /run/fidont-usb-profile) == composite ]]
 systemctl is-active --quiet fidont-usb-gadget
+# A CTAP command may still complete while the HTTP snapshot is read.
+# Bind the captured policy to the exact revision that survives shutdown.
+revision(){
+    sha256sum /var/lib/fidont/{store,scp_keys}.bin /etc/default/fidont-pi
+    if [[ -f /var/lib/fidont/packed_attestation.json ]]; then sha256sum /var/lib/fidont/packed_attestation.json; fi
+}
+if [[ $profile == current ]]; then revision > "$saved.revision"; fi
 timeout 75 ./node dashboard.cjs check
 ./gadget.sh verify-mode virtualhere composite
 cat /sys/kernel/config/usb_gadget/fidont/UDC > "$saved.udc"
@@ -80,8 +87,11 @@ systemctl stop virtualhere fidont-pi fidont-usb-gadget
 # Use the quiesced snapshot in case a request completed during shutdown.
 sha256sum "${files[@]}" > "$saved.tmp"
 mv "$saved.tmp" "$saved"
+if [[ $profile == current ]]; then revision | cmp - "$saved.revision"; fi
 mkdir -p "$report"
 rm -f "$report"/{events,phase,failure.txt,current}
+export FIDONT_CONFIG_DIGEST=$(./node -e 'console.log(JSON.parse(require("fs").readFileSync("/run/fidont-dashboard-restore.profile")).digest)')
+[[ $FIDONT_CONFIG_DIGEST =~ ^[0-9a-f]{64}$ ]]
 export FIDONT_TEST_PROFILE=${profile:-factory}
 export FIDONT_TEST_BUS=$bus FIDONT_TEST_RUNNER=$runner FIDONT_DASHBOARD_JOB=1
 

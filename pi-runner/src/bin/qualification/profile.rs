@@ -51,7 +51,13 @@ impl Policy {
             assert_eq!(std::env::var("FIDONT_DASHBOARD_JOB").as_deref(), Ok("1"));
             Self::parse(&std::env::var("FIDONT_EXPECTED_PROFILE").unwrap()).unwrap()
         } else {
-            Self::parse("0:0:4:1:").unwrap()
+            let mut p = Self::parse("0:0:4:1:").unwrap();
+            if let Ok(minimum) = std::env::var("FIDONT_FACTORY_MIN_PIN_LENGTH") {
+                p.minimum = minimum.parse().unwrap();
+                assert!((4..=63).contains(&p.minimum));
+            }
+            p.always_uv = std::env::var("FIDONT_FACTORY_ALWAYS_UV").as_deref() == Ok("true");
+            p
         }
     }
 }
@@ -63,15 +69,37 @@ pub(super) fn current() -> bool {
 // Read only the checksummed release seed. The caller redirects stdout to a
 // private tmpfs store. No active store path or user-supplied file is accepted.
 pub(super) fn seed(minimum: &str, always: &str) {
-    use opensk::api::persist::keys;
     use std::io::Write;
-    use wasefire_store::{BufferOptions, BufferStorage, Storage, StorageIndex, Store};
-    assert!(current());
+    use wasefire_store::{Storage, StorageIndex};
+    assert!(matches!(
+        std::env::var("FIDONT_TEST_PROFILE").as_deref(),
+        Ok("current" | "factory")
+    ));
     assert_eq!(std::env::var("FIDONT_DASHBOARD_JOB").as_deref(), Ok("1"));
     assert_eq!(std::env::var("FIDONT_FIXTURE").as_deref(), Ok("1"));
     let minimum: u8 = minimum.parse().unwrap();
     assert!((4..=63).contains(&minimum) && matches!(always, "0" | "1"));
     let image = std::fs::read("factory.bin").unwrap();
+    let store = policy_store(image, minimum, always == "1");
+    let mut out = std::io::stdout().lock();
+    let storage = store.storage();
+    for page in 0..storage.num_pages() {
+        out.write_all(
+            &storage
+                .read_slice(StorageIndex { page, byte: 0 }, 4096)
+                .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn policy_store(
+    image: Vec<u8>,
+    minimum: u8,
+    always: bool,
+) -> wasefire_store::Store<wasefire_store::BufferStorage> {
+    use opensk::api::persist::keys;
+    use wasefire_store::{BufferOptions, BufferStorage, Store};
     let options = BufferOptions {
         word_size: 4,
         page_size: 4096,
@@ -86,19 +114,32 @@ pub(super) fn seed(minimum: &str, always: &str) {
     if minimum != 4 {
         store.insert(keys::MIN_PIN_LENGTH, &[minimum]).unwrap();
     }
-    if always == "1" {
+    if always {
         store.insert(keys::ALWAYS_UV, &[]).unwrap();
     }
-    let mut out = std::io::stdout().lock();
-    let storage = store.storage();
-    for page in 0..storage.num_pages() {
-        out.write_all(
-            &storage
+    fidont_pi::env::seal_image(&mut store).unwrap();
+    fidont_pi::env::validate_image(&store).unwrap();
+    store
+}
+
+#[test]
+fn changed_policy_reseals_the_disposable_seed() {
+    use opensk::api::persist::keys;
+    use wasefire_store::{Storage, StorageIndex};
+    let original = policy_store(vec![0xff; 32 * 4096], 4, false);
+    let mut bytes = vec![];
+    for page in 0..32 {
+        bytes.extend_from_slice(
+            &original
+                .storage()
                 .read_slice(StorageIndex { page, byte: 0 }, 4096)
                 .unwrap(),
-        )
-        .unwrap();
+        );
     }
+    let changed = policy_store(bytes, 8, true);
+    assert_eq!(changed.find(keys::MIN_PIN_LENGTH).unwrap(), Some(vec![8]));
+    assert_eq!(changed.find(keys::ALWAYS_UV).unwrap(), Some(vec![]));
+    fidont_pi::env::validate_image(&changed).unwrap();
 }
 
 #[test]

@@ -8,11 +8,14 @@ const read=p=>{try{return fs.readFileSync(p,'utf8').trim()}catch{return ''}};
 const [mode,runner,bus,requested,profile='factory']=read('/run/fidont-dashboard-job').split(' ');
 const build=require('./build.json');
 const names=runner==='both'?['rust','reference']:[runner];
-function cases(bus,mode){
+function cases(bus,mode,config={}){
     const buses=bus==='both'?['hid','ccid']:[bus];
     const list=buses.map(x=>'info.'+x);
-    if(mode==='regression') for(const n of [-7,-59,-60]) for(const b of buses)
-        list.push([bus==='both'?'cross':'same',b,bus==='both'?(b==='hid'?'ccid':'hid'):b,n].join('.'));
+    const disabled=config.credential||[];
+    if(mode==='regression') for(const n of new Set([-7,-59,-60,...disabled])) for(const b of buses){
+        const kind=disabled.includes(n)?'reject':config.alwaysUv?'uv-required':bus==='both'?'cross':'same';
+        list.push([kind,b,bus==='both'?(b==='hid'?'ccid':'hid'):b,n].join('.'));
+    }
     return list;
 }
 const rules=require('./expectations.json');
@@ -75,6 +78,46 @@ function formatEvent(record){
     const status=Number(value)===256?'empty reply':(Number(value)?'CTAP error ':'OK ')+'0x'+Number(value).toString(16).padStart(2,'0');
     return prefix+'response · '+status+' · '+Number(size)+' B · '+Number(elapsed)+' ms';
 }
+function verifyMatrix(policy,rows,algs){
+    const enabled=algs.filter(alg=>!policy.credential.includes(alg));
+    if(!enabled.length||!Array.isArray(rows)||rows.length!==16*enabled.length)return false;
+    let i=0;
+    for(const bus of ['hid','ccid'])for(const alg of enabled)
+    for(const enterprise of [false,true])for(const preference of ['default','packed','none','mtc']){
+        const x=rows[i++];
+        const expected=enterprise&&!policy.ep?'disabled':policy.alwaysUv?'uv-required':
+            preference==='none'&&enterprise?'mtc':preference!=='default'?preference:
+            enterprise?policy.enterprise:[-48,-49,-50,-56,-57,-59,-60].includes(alg)?policy.pq:'packed';
+        if(!x||x.bus!==bus||x.alg!==alg||x.enterprise!==enterprise||x.preference!==preference||
+           x.expected!==expected||x.actual!==expected||x.verified!==true||
+           x.ep!==(enterprise&&['packed','mtc'].includes(expected)))return false;
+    }
+    return true;
+}
+function auditGroups(data,r,ids){
+    if(profile==='current'){
+        const algs=require('./metadata.json').authenticatorGetInfo.algorithms.map(a=>a.alg);
+        if(!verifyMatrix(data.configuration,r.attestation,algs))return false;
+        const reset=r.resetPolicy,c=data.configuration;
+        if(!reset||reset.minimum!==c.resetMinimum||reset.raised!==Math.min(63,c.resetMinimum+1)||
+            reset.enterprise!==(c.factory==='enterprise')||reset.alwaysUv!==c.resetUv)return false;
+        data.attestationChecks=r.attestation.length;
+    }
+    // IDs are already bound to the pinned inventory by fullRows.
+    const groups=[...new Set(ids.map(id=>id.split(' #')[0]))];
+    const audit=r.credentialCleanup;
+    if(groups.length!==53 || !Array.isArray(audit) || audit.length!==groups.length ||
+       r.profile!==profile || !data.configurationDigest || r.configurationDigest!==data.configurationDigest ||
+       r.profileChecks!==(profile==='current'?53:0))return false;
+    if(!audit.every((x,i)=>x && x.group===groups[i] && x.before===0 && x.afterHooks===0 &&
+        x.remaining===0 && x.interrupted===false))return false;
+    data.credentialCleanup=audit.map(({group,before,afterHooks,remaining,interrupted})=>
+        ({group,before,afterHooks,remaining,interrupted}));
+    data.profileChecks=r.profileChecks;
+    const required=['hid-1 #1 P-1','nfc-1 #1 P-1','Authr-Generic-1 #1 P-1',
+        'Authr-ClientPin2-GetPinToken #8 F-5','Authr-ClientPin2-GetPinUvAuthTokenUsingPinWithPermissions #5 F-1'];
+    return required.every(id=>r.rows.some(row=>row.id===id&&row.status==='passed'));
+}
 function fullRows(data,final){
     const parse=p=>{try{return JSON.parse(read(p))}catch{return null}};
     const receipt=parse(dir+'full.json');
@@ -97,8 +140,10 @@ function fullRows(data,final){
     }
     data.rows=r.rows.map(({id,status,ms,reason})=>({runner:'reference',id,status,ms,reason}));
     if(!final)data.phase=data.rows.find(x=>x.status==='running')?.id||'Full authenticator suite';
+    if(!final&&Array.isArray(r.attestation)&&!r.offset&&data.rows.every(row=>row.status==='pending'))
+        data.phase='Attestation checks completed · '+r.attestation.filter(x=>x?.verified===true).length;
     if(Array.isArray(r.hooks))data.hooks=r.hooks.filter(h=>ids.some(id=>id.split(' #')[0]===h));
-    return receipt?.ok===true && r.hooks?.length===0 && data.rows.some(x=>x.status==='passed') &&
+    return receipt?.ok===true && auditGroups(data,r,ids) && r.hooks?.length===0 && data.rows.some(x=>x.status==='passed') &&
         data.rows.every(x=>x.status==='passed'||(x.status==='skipped'&&['BLE unavailable','Suite precondition','Interactive selection'].includes(x.reason)));
 }
 function summary(final,restored){
@@ -109,10 +154,12 @@ function summary(final,restored){
         sharedDriver:'Node coordinates lifecycle restarts, discovery and metadata comparisons',
         started:Number(read(saved+'.started'))*1000,
         state:'running',phase:'Preparing simulated USB',rows:[],console:consoleLines(session)};
-    if(profile==='current'){
+    {
         const config=read(saved+'.profile');
         if(config && JSON.parse(config).session===session)data.configuration=JSON.parse(config);
     }
+    data.factoryProfile=data.configuration?.factory;
+    data.configurationDigest=data.configuration?.digest;
     const cancelled=read(saved+'.cancel')===session;
     if(final){
         data.state='failed';
@@ -127,7 +174,12 @@ function summary(final,restored){
     const phase=read(dir+'phase');
     if(!final) data.phase=phase||data.phase;
     const events=(read('/run/fidont-test/events')||read(dir+'events')).split('\n');
-    const expected=cases(bus,mode);
+    const expected=cases(bus,mode,data.configuration);
+    const limited=data.configuration?.alwaysUv||data.configuration?.credential.includes(-7);
+    if(mode==='regression'&&profile==='current'&&data.configuration){
+        data.unverified=require('./metadata.json').authenticatorGetInfo.algorithms.map(x=>x.alg)
+            .filter(a=>![-7,-59,-60].includes(a)&&!data.configuration.credential.includes(a));
+    }
     const current=read('/run/fidont-test/current')||read(dir+'current');
     data.elapsed=Math.max(0,Math.floor((Date.now()-data.started)/1000));
     if(!final&&cancelled)data.phase='Cancelling and restoring USB';
@@ -136,8 +188,11 @@ function summary(final,restored){
     else for(const name of names){
         const groups=[name];
         if(mode==='regression'&&bus==='both'){
-            groups.push(name+'-life');
-            if(name==='reference') groups.push('original');
+            if(limited){
+                data.rows.push({runner:name,id:'Credential lifecycle',status:'skipped',reason:'Requires ES256 without Always UV'});
+                if(name==='reference')data.rows.push({runner:name,id:'Original CTAP cases',status:'skipped',reason:'Requires ES256 without Always UV'});
+            }else groups.push(name+'-life');
+            if(!limited&&name==='reference') groups.push('original');
         }
         for(const group of groups){
             let r;
@@ -147,7 +202,10 @@ function summary(final,restored){
             const main=group===name;
             const ids=main?expected:group==='original'?['Original CTAP cases']:['Credential lifecycle'];
             let valid=false;
-            try{validate(r,group,expected,session);valid=true}catch{}
+            try{
+                assert(data.configurationDigest && r?.configurationDigest===data.configurationDigest && r.profile===profile);
+                validate(r,group,expected,session);valid=true
+            }catch{}
             if(!valid) complete=false;
             for(const [i,id] of ids.entries()){
                 const event=main&&events.find(x=>x.startsWith(name+' '+id+' '));
@@ -203,7 +261,7 @@ async function main(){
         for(let attempt=0;attempt<3;attempt++){
             try{
                 await check();
-                if(profile==='current')await require('./profiles.cjs').capture(requested);
+                await require('./profiles.cjs').capture(requested,profile);
                 return;
             }catch(error){
                 if(error.name!=='TimeoutError'||attempt===2)throw error;
@@ -254,4 +312,4 @@ async function main(){
     }
 }
 if(require.main===module) main().catch(e=>{console.error(e);process.exitCode=1});
-module.exports={cases,summary,formatEvent,consoleLines};
+module.exports={verifyMatrix,cases,summary,formatEvent,consoleLines};

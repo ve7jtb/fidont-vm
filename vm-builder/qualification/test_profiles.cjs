@@ -5,7 +5,7 @@ const factory = require('../../metadata/fidont_mds3_metadata.json');
 const original = structuredClone(factory);
 const info = structuredClone(factory.authenticatorGetInfo);
 const status = {
-    authenticator:{enterprise_enabled:true,pin_set:true,min_pin_length:8,secret:'must-never-export'},
+    authenticator:{factory_profile:"enterprise",factory_always_uv:false,factory_min_pin_length:6,enterprise_enabled:true,pin_set:true,min_pin_length:8,secret:'must-never-export'},
     algorithms:{
         credential:info.algorithms.map(({alg})=>({alg,enabled:alg!==-35})),
         preview_sign:[{alg:-7,enabled:false}]
@@ -22,7 +22,10 @@ info.forcePINChange=true;
 info.encIdentifier='must-never-export';
 info.algorithms=info.algorithms.filter(x=>x.alg!==-35);
 const profile=select(status,info);
-assert.equal(native(profile),'1:1:8:1:-35');
+assert.equal(profile.resetMinimum,6);
+assert.equal(profile.minPINLength,8);
+for(const n of [3,64,4.5,null])assert.throws(()=>select({...status,authenticator:{...status.authenticator,factory_min_pin_length:n}},info));
+assert.equal(native(profile,require('./profiles.cjs').provision(factory)),'1:1:8:1:-35');
 assert(!JSON.stringify(profile).includes('must-never-export'));
 assert.deepEqual(profile.preview_sign,[-7]);
 const result=expected(factory,profile);
@@ -40,5 +43,19 @@ assert.throws(()=>select(status,{...info,options:{...info.options,ep:false}}));
 assert.throws(()=>select(status,{...info,algorithms:[]}));
 assert.throws(()=>select({...status,attestation_trust:{pq_default:'other'}},info));
 assert.throws(()=>expected(factory,{...profile,credential:[-9999]}));
-assert.deepEqual(expected(factory,{...profile,ep:false,batch:['p256','p256']}).authenticatorGetInfo.attestationFormats,['packed']);
-console.log('Profile allowlist, drift, metadata isolation and negative controls passed');
+const rotated={...profile,ep:false,batch:['p256','p256']};
+const md=expected(factory,rotated,undefined,()=> 'rotated');
+assert.deepEqual(md.authenticatorGetInfo.attestationFormats,['mtc','packed']);
+assert.deepEqual(md.attestationFormats,md.authenticatorGetInfo.attestationFormats);
+assert.equal(md.attestationRootCertificates[1],'rotated');
+assert(md.userVerificationDetails.every(group=>group.some(x=>x.caDesc?.minLength===8)));
+assert.equal(native(rotated,{batch:true,enterprise:true}),'0:1:8:1:-35');
+assert.equal(native(rotated,{batch:false,enterprise:true}),'0:1:8:0:-35');
+assert(!expected(factory,rotated,{batch:false,enterprise:true},()=> 'rotated').mtcTrustAnchors);
+console.log('Profile allowlist, drift, metadata isolation and provisioning passed');
+
+const consumer=expected(factory,{...profile,factory:'consumer',ep:false});
+assert(!('ep' in consumer.authenticatorGetInfo.options));
+assert.deepEqual(consumer.authenticatorGetInfo.authenticatorConfigCommands,[2,3]);
+assert.equal(consumer.mtcTrustAnchors.length,1);
+assert.throws(()=>expected(factory,{...profile,factory:'consumer'}));

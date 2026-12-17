@@ -94,6 +94,10 @@ console_phase(){
         printf '%s runner %s %s\n' "$(date -u +%T.%3NZ)" "$1" "$2" >> "$report/console"
     fi
 }
+# A long profile run can rotate the kernel ring buffer many times.
+# Keep the log private in the disposable directory and export only counts.
+stdbuf -oL dmesg --follow > "$state/usb-kmsg" &
+monitor=$!
 mark start
 # Disposable overlay only. Restarting export services would expose the test device.
 verify_stopped(){
@@ -133,11 +137,17 @@ cleanup(){
         cp "$state/events" "$report/events" || result=1
     fi
     if [[ $dashboard == 1 && -f $state/current ]]; then cp "$state/current" "$report/current" || result=1; fi
+    mark end || result=1
+    for attempt in {1..50}; do
+        grep -Fq "fidont-$FIDONT_SESSION end" "$state/usb-kmsg" && break
+        sleep .1
+    done
+    kill "$monitor" || result=1
+    wait "$monitor" || :
+    awk -v id="fidont-$FIDONT_SESSION" -f usb-events.awk "$state/usb-kmsg" > "$report/usb.log" || result=1
     rm -rf -- "$state" || result=1
     [[ ! -e $state ]] || result=1
     if (( result == 0 )); then echo temporary=removed >> "$report/cleanup.log" || result=1; fi
-    mark end || result=1
-    dmesg | awk -v id="fidont-$FIDONT_SESSION" -f usb-events.awk > "$report/usb.log" || result=1
     if [[ $mode != boot-* && $dashboard != 1 ]]; then
         timeout 60 ./node report.cjs "$mode" "$result" || result=1
     fi
@@ -207,7 +217,7 @@ stop_candidate(){
 }
 start_profile(){
     metadata=metadata.json
-    if [[ -n $suffix ]]; then
+    if [[ $dashboard == 1 ]]; then
         policy=$(./node profiles.cjs policy)
         read -r minimum always <<< "$policy"
         ./fidont-test seed-policy "$minimum" "$always" > "$state/store.bin"
@@ -216,7 +226,7 @@ start_profile(){
     fi
     echo seeded > "$state/store.initialize"
     launch
-    if [[ -n $suffix ]]; then
+    if [[ $dashboard == 1 ]]; then
         FIDONT_EXPECTED_PROFILE=$(./node profiles.cjs)
         export FIDONT_EXPECTED_PROFILE
         metadata="$state/expected.json"
@@ -307,7 +317,8 @@ for runner in $runners; do
     grep -q '"ok":true' "$report/$runner.json"
     console_phase "$runner" passed
     cat "$report/$runner.json"
-    if [[ $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]]; then
+    if [[ $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]] &&
+        ./node -e 'const i=require(process.argv[1]).authenticatorGetInfo;process.exitCode=i.options.alwaysUv||!i.algorithms.some(x=>x.alg===-7)?1:0' "$(realpath "$metadata")"; then
         run_group "$runner-life" lifecycle "$metadata" "$runner"
         if [[ $runner == reference ]]; then run_group original original "$metadata"; fi
     fi

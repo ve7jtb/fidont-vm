@@ -153,6 +153,22 @@ The host-only PC/SC reader tool is opt-in. Build it on a host with PC/SC
 development libraries using `cargo build --locked --features pcsc-client --bin fidont-ccid-client`.
 The Pi authenticator and simulated CCID tests do not require these libraries.
 
+### Factory policy
+
+Set these values in `/etc/default/fidont-pi` and restart the service to load
+them. The dashboard shows the loaded policy alongside the active settings.
+Changing a reset default leaves the stored PIN policy and credentials intact.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `FIDONT_FACTORY_PROFILE` | `enterprise` | With provisioned enterprise material, GetInfo advertises `ep` and configuration command 1. Reset disables attestation until enabled again. Set `consumer` to hide both immediately on startup and refuse activation without erasing provisioning. |
+| `FIDONT_FACTORY_ALWAYS_UV` | `false` | Reset starts with Always UV disabled. Set `true` to start enabled after reset. |
+| `FIDONT_FACTORY_MIN_PIN_LENGTH` | `4` | Integer from 4 through 63 applied on reset. AuthenticatorConfig can raise the active minimum. The raised value survives restarts and power cycles until reset. |
+
+An authenticator reset **deletes credentials and the PIN**. Use an isolated
+fixture to test these settings. Returning to enterprise mode can reveal a
+previously stored enabled state if no reset occurred in the meantime.
+
 ### Dashboard attestation defaults
 
 In **Attestation and MDS3 metadata**, choose **Packed** (initial default),
@@ -171,7 +187,7 @@ The enterprise switch requires provisioned enterprise material. Enabling
 can identify the device to eligible requesting parties. Disabling preserves
 the enterprise key, certificate and selected default. GetInfo and dashboard
 metadata report the current option as ep=true or ep=false on a provisioned
-device. Unprovisioned devices omit ep. A busy authenticator rejects changes
+enterprise device. Consumer and unprovisioned devices omit ep. A busy authenticator rejects changes
 until the active operation finishes. The settings survive restarts. CTAP
 reset clears the format preferences (records 597 and 598) and enable flag.
 

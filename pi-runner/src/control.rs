@@ -130,6 +130,9 @@ pub struct AuthenticatorSnapshot {
     pub batch_cert_bytes: usize,
     pub enterprise_cert_bytes: usize,
     pub enterprise_enabled: bool,
+    pub consumer: bool,
+    pub factory_min_pin_length: u8,
+    pub factory_always_uv: bool,
     pub pq_default: AttestationFormat,
     pub enterprise_default: AttestationFormat,
     pub signature_counter: u32,
@@ -151,6 +154,9 @@ impl Default for AuthenticatorSnapshot {
             batch_cert_bytes: 0,
             enterprise_cert_bytes: 0,
             enterprise_enabled: false,
+            consumer: false,
+            factory_min_pin_length: 4,
+            factory_always_uv: false,
             pq_default: AttestationFormat::Packed,
             enterprise_default: AttestationFormat::Packed,
             signature_counter: 1,
@@ -1405,6 +1411,9 @@ impl ControlState {
         }
         let state = self.committed_state();
         let env = ctap.env();
+        if state.snapshot.consumer && path.starts_with("/api/attestation/enterprise") {
+            return Err((403, "Consumer factory profile"));
+        }
         let result = if path == "/api/attestation/enterprise" {
             match query_param(target, "enabled") {
                 Some("true") if state.snapshot.enterprise_cert_bytes == 0 =>
@@ -1626,7 +1635,7 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"attestation_trust\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"attestation_trust\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"factory_profile\":\"{}\",\"factory_min_pin_length\":{},\"factory_always_uv\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
             self.credential_access.label(),
@@ -1677,6 +1686,9 @@ impl ControlState {
             snap.batch_cert_bytes,
             snap.enterprise_cert_bytes,
             snap.enterprise_enabled,
+            if snap.consumer { "consumer" } else { "enterprise" },
+            snap.factory_min_pin_length,
+            snap.factory_always_uv,
             snap.signature_counter
         )
     }
@@ -2141,6 +2153,11 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         return;
     }
 
+    // The job marker is created exclusively before the profile is sampled.
+    // The isolated daemon runs from a different path and must accept setup.
+    if method == "POST" && vm_tests_enabled() && std::path::Path::new(TEST_JOB).exists() {
+        return error(stream, "409 Conflict");
+    }
     let (status, content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
@@ -2469,6 +2486,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                     Err((code, msg)) => {
                         let status = match code {
                             400 => "400 Bad Request",
+                            403 => "403 Forbidden",
                             409 => "409 Conflict",
                             503 => "503 Service Unavailable",
                             _ => "500 Internal Server Error",
@@ -3164,6 +3182,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </fieldset>
       <fieldset class="att-group" id="enterpriseSettings">
         <legend>Enterprise attestation</legend>
+        <p id="factoryDefaults"></p>
         <label><input type="checkbox" id="enterpriseEnabled" disabled onchange="saveAttestation(this)"> Enable enterprise attestation</label>
         <div class="row">
           <label for="enterpriseDefault">Default format</label>
@@ -3285,6 +3304,11 @@ function renderTests(data){
     'Batch '+(cfg.batch?.join(' / ')||'test issuer'),'Always UV '+(cfg.alwaysUv?'on':'off'),
     'Minimum PIN length '+cfg.minPINLength,'Disabled credential algorithms '+(cfg.credential.join(', ')||'none'),
     'Disabled previewSign algorithms '+(cfg.preview_sign.join(', ')||'none'),...cfg.omitted);
+  if(data.factoryProfile)text.push('Factory capability '+data.factoryProfile);
+  if(data.configurationDigest)text.push('Configuration SHA-256 '+data.configurationDigest);
+  if(data.credentialCleanup)text.push(data.credentialCleanup.length+' clean groups');
+  if(data.unverified?.length)text.push('No independent regression verifier for COSE '+data.unverified.join(', '));
+  if(data.attestation)text.push(data.attestation.length+' attestation checks');
   if(data.session)text.push('Session '+data.session);
   if(data.arch)text.push(data.arch,data.development?'Development build':'Clean build','VM '+data.vm,'OpenSK '+data.opensk,'Reference '+data.reference,'Source '+data.source,'Native SHA-256 '+data.nativeHash,'Reference SHA-256 '+data.referenceHash,data.sharedDriver);
   if(data.elapsed!=null)text.push(data.elapsed+' s');
@@ -3923,12 +3947,15 @@ function renderAttestation(trust, a) {
   el('pqMtc').disabled = !trust.batch_mtc;
   el('pqWarning').hidden = !!trust.batch_mtc;
   el('pqWarning').textContent = 'MTC requires a verified batch MTC anchor.';
+  if(el('factoryDefaults'))el('factoryDefaults').textContent='Factory profile '+(a.factory_profile||'enterprise')+
+    ' · Minimum PIN length after reset '+a.factory_min_pin_length+' · Always UV after reset '+(a.factory_always_uv?'on':'off');
   enabled.checked = !!a.enterprise_enabled;
-  enabled.disabled = !trust.enterprise_default || (!enabled.checked && !a.enterprise_cert_bytes);
+  enabled.disabled = a.factory_profile==='consumer' || !trust.enterprise_default || (!enabled.checked && !a.enterprise_cert_bytes);
   enterprise.value = trust.enterprise_default || 'packed';
   enterprise.disabled = !enabled.checked || !a.enterprise_cert_bytes || !trust.enterprise_default;
   el('enterpriseMtc').disabled = !trust.enterprise_mtc;
-  el('enterpriseNote').textContent = !a.enterprise_cert_bytes ? 'No enterprise attestation material provisioned.' :
+  el('enterpriseNote').textContent = a.factory_profile==='consumer' ? 'Consumer factory profile. Enterprise attestation is unavailable.' :
+    !a.enterprise_cert_bytes ? 'No enterprise attestation material provisioned.' :
     !enabled.checked ? 'Disabled. Enabling permits identifying attestation for eligible enterprise requests.' :
     'Applies to eligible enterprise requests without a format preference, including classical and PQ credentials. None omits the enterprise attestation statement.' +
     (trust.enterprise_mtc ? '' : ' MTC requires a verified enterprise anchor.');

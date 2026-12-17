@@ -12,12 +12,13 @@ const meta={passed:25,ids:[1,2,3,4,6,7,8,11,13,14,15,16,19,22,24,25,26,27,29,31,
 for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','both'])for(const mode of ['integrity','regression']){
     const session='50000000-0000-4000-8000-000000000001';
     const files={'/run/fidont-dashboard-job':[mode,runner,bus,session].join(' '),
+        '/run/fidont-dashboard-restore.profile':JSON.stringify({session,digest:'sha',credential:[]}),
         '/run/fidont-dashboard-restore.session':session,[dir+'session']:session,
         [dir+'status']:'passed',[dir+'usb.log']:'disconnect=3\nunexpected=0',
         [dir+'cleanup.log']:'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\ntemporary=removed'};
     const context={exports:{}};
     const fake=name=>name==='node:fs'?{readFileSync:p=>files[p]||''}:name==='./build.json'?
-        {arch:'arm64',files:{},source_sha256:'src',reference:'ref'}:require(name);
+        {arch:'arm64',files:{'metadata.json':'sha'},source_sha256:'src',reference:'ref'}:require(name);
     new Function('module','require','process',code)(context,fake,{env:{SERVICE_RESULT:'success'}});
     const {summary,formatEvent,consoleLines}=context.exports;
     const time='12:34:56.123Z ';
@@ -41,7 +42,7 @@ for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','
         if(bus==='both')ids.push('cross.hid.ccid.'+alg,'cross.ccid.hid.'+alg);
         else ids.push('same.'+bus+'.'+bus+'.'+alg);
     }
-    const base={session,runner:'reference',source:'ref',platform:'arm64',ok:true};
+    const base={session,profile:'factory',configurationDigest:'sha',runner:'reference',source:'ref',platform:'arm64',ok:true};
     for(const name of names){
         const receipt={...base,mode,cases:ids,elapsed_ms:ids.map(()=>1),runner:name,
             ...(name==='rust'?{source:'src',platform:'aarch64'}:{metadata:meta})};
@@ -91,27 +92,51 @@ console.log('All 18 combinations, malformed receipts, interruptions and cancella
 {
     const session='50000000-0000-4000-8000-000000000001';
     const rows=Array.from({length:578},(_,i)=>({id:'case '+i,status:'passed',ms:i}));
+    const groups=['hid-1','nfc-1','Authr-Generic-1','Authr-ClientPin2-GetPinToken','Authr-ClientPin2-GetPinUvAuthTokenUsingPinWithPermissions',
+        ...Array.from({length:48},(_,i)=>'other'+i)];
+    rows.forEach((r,i)=>r.id=groups[Math.min(i,52)]+' #'+(i===3?'8 F-5':i===4?'5 F-1':i<53?'1 P-1':i+' F-2'));
+    const credentialCleanup=groups.map(group=>({group,before:0,afterHooks:0,remaining:0,interrupted:false}));
     const inventory=require('node:crypto').createHash('sha256').update(rows.map(x=>x.id).join('\n')).digest('hex');
     const rules={...require('./expectations.json'),inventory};
     const files={'/run/fidont-dashboard-job':'full reference both '+session,
+        '/run/fidont-dashboard-restore.profile':JSON.stringify({session,digest:'sha',credential:[]}),
         '/run/fidont-dashboard-restore.session':session,[dir+'session']:session,[dir+'status']:'passed',
         [dir+'usb.log']:'disconnect=1\nunexpected=0',[dir+'cleanup.log']:rules.cleanup.join('\n')};
     const mod={exports:{}};
     new Function('module','require','process',code)(mod,name=>name==='node:fs'?{readFileSync:p=>files[p]||''}:
-        name==='./build.json'?{arch:'arm64',reference:'base',files:{}}:name==='./expectations.json'?rules:require(name),
+        name==='./build.json'?{arch:'arm64',reference:'base',files:{'metadata.json':'sha'}}:name==='./expectations.json'?rules:require(name),
         {env:{SERVICE_RESULT:'success'}});
-    const receipt={mode:'full',session,platform:'arm64',runner:'reference',source:'base',rows,ok:true,hooks:[]};
+    const receipt={mode:'full',credentialCleanup,profile:'factory',profileChecks:0,configurationDigest:'sha',session,platform:'arm64',runner:'reference',source:'base',rows,ok:true,hooks:[]};
     const check=(patch,state='failed')=>{
         files[dir+'full.json']=JSON.stringify({...receipt,...patch});
         assert.equal(mod.exports.summary(true,true).state,state);
     };
     check({},'passed');
+    const matrix=[];
+    for(const bus of ['hid','ccid'])for(const enterprise of [false,true])
+    for(const preference of ['default','packed','none','mtc']){
+        const expected=enterprise?'disabled':preference==='default'?'packed':preference;
+        matrix.push({bus,alg:-7,enterprise,preference,expected,actual:expected,verified:true,ep:false});
+    }
+    const valid=rows=>mod.exports.verifyMatrix({credential:[-59],ep:false},rows,[-7,-59]);
+    assert(valid(matrix));
+    assert(!valid(matrix.slice(1)));
+    for(const patch of [{ep:true},{alg:-59},{verified:false},{actual:'none'},{bus:'ccid'}])
+        assert(!valid([{...matrix[0],...patch},...matrix.slice(1)]));
+    check({credentialCleanup:undefined});
+    check({credentialCleanup:credentialCleanup.slice(1)});
+    check({credentialCleanup:[...credentialCleanup].reverse()});
+    for(const patch of [{before:1},{remaining:1},{afterHooks:1},{interrupted:true}])
+        check({credentialCleanup:[{...credentialCleanup[0],...patch},...credentialCleanup.slice(1)]});
+    check({configurationDigest:'wrong'});
+    check({profile:'current'});
+    check({rows:rows.map((r,i)=>i?{...r,status:'skipped',reason:'Suite precondition'}:r)});
     check({rows:rows.slice(1)});
     check({session:'old'});
     check({hooks:['setup']});
     check({rows:rows.slice().reverse()});
     for(const status of ['running','pending','failed','skipped'])check({rows:[{...rows[0],status},...rows.slice(1)]});
-    check({rows:[{...rows[0],status:'skipped',reason:'Suite precondition'},...rows.slice(1)]},'passed');
+    check({rows:rows.map((r,i)=>i===7?{...r,status:'skipped',reason:'Suite precondition'}:r)},'passed');
     check({rows:[{...rows[0],reason:'credentialId=secret'},...rows.slice(1)]});
     assert.equal(mod.exports.summary(true,true).rows.length,0);
     console.log('Full suite inventory, session, redaction, hook and incomplete result checks passed');

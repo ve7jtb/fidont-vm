@@ -372,6 +372,9 @@ pub struct PiEnv {
     store: Store<BufferStorage>,
     store_path: Option<PathBuf>,
     customization: CustomizationImpl,
+    consumer: bool,
+    factory_min_pin_length: u8,
+    factory_always_uv: bool,
     clock: MonotonicClock,
     hid: SharedHid,
     control: Arc<ControlState>,
@@ -445,6 +448,27 @@ impl PiEnv {
             store,
             store_path,
             customization,
+            factory_min_pin_length: match std::env::var("FIDONT_FACTORY_MIN_PIN_LENGTH") {
+                Err(std::env::VarError::NotPresent) => 4,
+                value => value.ok().and_then(|s| s.parse::<u8>().ok())
+                    .filter(|n| (4..=63).contains(n))
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                        "FIDONT_FACTORY_MIN_PIN_LENGTH must be 4..63"))?,
+            },
+            factory_always_uv: match std::env::var("FIDONT_FACTORY_ALWAYS_UV") {
+                Err(std::env::VarError::NotPresent) => false,
+                Ok(v) if v == "false" => false,
+                Ok(v) if v == "true" => true,
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                    "FIDONT_FACTORY_ALWAYS_UV must be true or false")),
+            },
+            consumer: match std::env::var("FIDONT_FACTORY_PROFILE") {
+                Err(std::env::VarError::NotPresent) => false,
+                Ok(value) if value == "enterprise" => false,
+                Ok(value) if value == "consumer" => true,
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                    "FIDONT_FACTORY_PROFILE must be consumer or enterprise")),
+            },
             clock: MonotonicClock::default(),
             hid,
             control,
@@ -688,6 +712,9 @@ impl PiEnv {
             batch_cert_bytes,
             enterprise_cert_bytes,
             enterprise_enabled,
+            consumer: self.consumer,
+            factory_min_pin_length: self.factory_min_pin_length,
+            factory_always_uv: self.factory_always_uv,
             pq_default: self.format_policy(false),
             enterprise_default: self.format_policy(true),
             signature_counter,
@@ -819,8 +846,14 @@ impl Persist for PiEnv {
     }
 
     fn reset(&mut self) -> CtapResult<()> {
+        let minimum = self.factory_min_pin_length;
+        let always_uv = self.factory_always_uv;
         self.edit_image(|image| {
             image.reset()?;
+            image.set_min_pin_length(minimum)?;
+            if always_uv {
+                image.insert(keys::ALWAYS_UV, &[])?;
+            }
             if image.iter_credentials()?.next().is_some() || image.pin_hash()?.is_some() {
                 return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE);
             }
@@ -829,6 +862,11 @@ impl Persist for PiEnv {
     }
 
     fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>> {
+        // OpenSK discovers enterprise support through the provisioning ID.
+        // Mask that ID and the active bit together without deleting key material.
+        if self.consumer && matches!(key, keys::ENTERPRISE_ATTESTATION_ID | keys::ENTERPRISE_ATTESTATION) {
+            return Ok(None);
+        }
         Ok(self.store.find(key)?)
     }
 
@@ -1023,6 +1061,83 @@ mod tests {
         assert_eq!(scp_mode, 0o600, "scp_keys.bin must be 0600");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_restores_always_uv_default_independently_of_enterprise() {
+        let control = Arc::new(ControlState::new(UpMode::Auto, 50, false, PathBuf::from("/bin/false")));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut ctap = opensk::Ctap::new(PiEnv::new(None, hid, control).unwrap());
+        for consumer in [false, true] {
+            ctap.env().consumer = consumer;
+            for default in [true,false] {
+                ctap.env().factory_always_uv = default;
+                for _ in 0..2 {
+                    ctap.env().reset().unwrap();
+                    let info = ctap.get_info().unwrap();
+                    let options = info.options.unwrap();
+                    assert!(options.contains(&("alwaysUv".into(),default)));
+                    assert!(options.contains(&("makeCredUvNotRqd".into(),!default)));
+                    assert_eq!(info.versions.iter().any(|v|v == "U2F_V2"),!default);
+                    ctap.env().toggle_always_uv().unwrap();
+                    assert_eq!(ctap.env().has_always_uv().unwrap(),!default);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raised_pin_minimum_survives_reopen_until_reset() {
+        let dir = std::env::temp_dir().join(format!("fidont_minimum_{}", std::process::id()));
+        let path = dir.join("store.bin");
+        let open = || {
+            let control = Arc::new(ControlState::new(UpMode::Auto, 50, false, PathBuf::from("/bin/false")));
+            let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+            let mut env = PiEnv::new(Some(path.clone()), hid, control).unwrap();
+            env.factory_min_pin_length = 8;
+            env
+        };
+        {
+            let mut env = open();
+            env.reset().unwrap();
+            assert_eq!(env.min_pin_length().unwrap(), Some(8));
+            env.set_min_pin_length(14).unwrap();
+        }
+        let mut env = open();
+        assert_eq!(env.min_pin_length().unwrap(), Some(14));
+        env.reset().unwrap();
+        drop(env);
+        assert_eq!(open().min_pin_length().unwrap(), Some(8));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn factory_profile_controls_enterprise_support_across_reset() {
+        use opensk::api::persist::Attestation;
+        let control = Arc::new(ControlState::new(UpMode::Auto, 50, false, PathBuf::from("/bin/false")));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut ctap = opensk::Ctap::new(PiEnv::new(None, hid, control).unwrap());
+        ctap.env().consumer = false;
+        ctap.env().set_attestation(AttestationId::Enterprise, Some(&Attestation {
+            wrapped_private_key: vec![1;32], certificate: vec![1;64],
+        })).unwrap();
+        let check = |ctap: &mut opensk::Ctap<PiEnv>, expected: Option<bool>| {
+            let info = ctap.get_info().unwrap();
+            assert_eq!(info.options.unwrap().into_iter().find(|x| x.0 == "ep").map(|x|x.1),expected);
+            assert_eq!(info.authenticator_config_commands.unwrap().contains(&1),expected.is_some());
+        };
+        check(&mut ctap,Some(false));
+        ctap.env().enable_enterprise_attestation().unwrap();
+        check(&mut ctap,Some(true));
+        ctap.env().consumer = true;
+        check(&mut ctap,None);
+        assert!(ctap.env().enable_enterprise_attestation().is_err());
+        ctap.env().consumer = false;
+        check(&mut ctap,Some(true));
+        ctap.env().reset().unwrap();
+        check(&mut ctap,Some(false));
+        ctap.env().enable_enterprise_attestation().unwrap();
+        check(&mut ctap,Some(true));
     }
 
     #[test]

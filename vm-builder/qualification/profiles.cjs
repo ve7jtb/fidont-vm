@@ -16,12 +16,26 @@ async function api(port,path,post=false) {
 }
 
 // Never serialize the original status, metadata, identity, counters or store.
-async function capture(session) {
+function resetMinimum(a){
+    const n=a.factory_min_pin_length;
+    assert(Number.isInteger(n)&&n>=4&&n<=63);
+    return n;
+}
+async function capture(session,mode) {
     const status = await api(8080,'status');
+    if(mode==='factory'){
+        const a=status.authenticator;
+        assert(['enterprise','consumer'].includes(a.factory_profile));
+        assert.equal(typeof a.factory_always_uv,'boolean');
+        const policy={factory:a.factory_profile,resetUv:a.factory_always_uv,alwaysUv:a.factory_always_uv,
+            ep:false,resetMinimum:resetMinimum(a),minPINLength:resetMinimum(a),pq:'packed',enterprise:'packed',credential:[],preview_sign:[],batch:null,omitted:[]};
+        write(saved,{session,...policy,digest:digest(policy)});
+        return;
+    }
     const {authenticatorGetInfo:info} = await api(8080,'metadata');
     const profile = select(status,info);
     assert.deepEqual(select(await api(8080,'status'),info),profile,'Configuration changed');
-    write(saved,{session,...profile});
+    write(saved,{session,...profile,digest:digest(profile)});
 }
 
 function select(status,info) {
@@ -31,7 +45,13 @@ function select(status,info) {
     const disabled = list => list.filter(x=>!flag(x.enabled)).map(x=>{
         assert(Number.isSafeInteger(x.alg)&&x.alg<0);return x.alg;
     });
-    assert.equal(info.options.ep,flag(a.enterprise_enabled));
+    const factory=a.factory_profile;
+    assert(['consumer','enterprise'].includes(factory));
+    if(factory==='consumer'){
+        assert.equal(a.enterprise_enabled,false);
+        assert(!('ep' in info.options));
+    }else assert.equal(info.options.ep,flag(a.enterprise_enabled));
+    assert.equal(info.authenticatorConfigCommands.includes(1),factory==='enterprise');
     assert.equal(info.options.clientPin,flag(a.pin_set));
     assert.equal(info.minPINLength,a.min_pin_length);
     assert(Number.isInteger(info.minPINLength)&&info.minPINLength>=4&&info.minPINLength<=63);
@@ -46,20 +66,26 @@ function select(status,info) {
         ['p256','p384','p521','rsa4096','mldsa65','mldsa87'].includes(packed.cert_sig)
         ? [packed.batch_key,packed.cert_sig] : null;
     if(!batch) omitted.push('Batch certificate uses the test issuer');
-    return {ep:a.enterprise_enabled,alwaysUv:info.options.alwaysUv,minPINLength:info.minPINLength,
+    return {factory,resetMinimum:resetMinimum(a),resetUv:flag(a.factory_always_uv),ep:a.enterprise_enabled,alwaysUv:info.options.alwaysUv,minPINLength:info.minPINLength,
         credential:disabled(status.algorithms.credential),preview_sign:disabled(status.algorithms.preview_sign),
         pq:format(trust.pq_default),enterprise:a.enterprise_enabled?format(trust.enterprise_default):'packed',
         batch,omitted};
 }
 
+function digest(profile){
+    return require('node:crypto').createHash('sha256').update(JSON.stringify(profile)).digest('hex');
+}
 function requested(){
     const p = read(saved);
     assert(p.session && p.session===process.env.FIDONT_SESSION && process.env.FIDONT_DASHBOARD_JOB==='1');
     assert.equal(fs.readFileSync(state+'dashboard-owner','utf8').trim(),p.session);
+    const {session,digest:hash,...config}=p;
+    assert.equal(hash,digest(config));
+    assert.equal(hash,process.env.FIDONT_CONFIG_DIGEST);
     return p;
 }
 
-async function apply(p) {
+async function apply(p,restore=false) {
     const get = path=>api(18088,path);
     const post = async path=>{
         const reply = await api(18088,path,true);
@@ -73,15 +99,17 @@ async function apply(p) {
         throw Error('Timed out applying profile');
     };
     for(const scope of ['credential','preview_sign'])
-        if(p[scope].length) await post('algorithms?scope='+scope+'&disabled='+p[scope].join(','));
-    if(p.batch) await post('attestation?batch_key='+p.batch[0]+'&cert_sig='+p.batch[1]);
+        if(!restore && p[scope].length) await post('algorithms?scope='+scope+'&disabled='+p[scope].join(','));
+    if(!restore && p.batch) await post('attestation?batch_key='+p.batch[0]+'&cert_sig='+p.batch[1]);
     if(p.ep) await post('attestation/enterprise?enabled=true');
     if(p.pq!=='packed') await post('attestation/pq-default?format='+p.pq);
     if(p.enterprise!=='packed') await post('attestation/enterprise-default?format='+p.enterprise);
     const status = await get('status');
     const live = await get('metadata');
+    assert.equal(status.attestation_trust.batch_mtc,true);
+    assert.equal(status.attestation_trust.enterprise_mtc,p.factory==='enterprise');
     const actual = select(status,live.authenticatorGetInfo);
-    for(const k of ['ep','alwaysUv','minPINLength','credential','preview_sign','pq','enterprise','batch'])
+    for(const k of ['factory','resetMinimum','resetUv','ep','alwaysUv','minPINLength','credential','preview_sign','pq','enterprise','batch'])
         assert.deepEqual(actual[k],p[k],'Profile mismatch '+k);
     assert.equal(status.authenticator.pin_set,false);
     return live;
@@ -89,10 +117,33 @@ async function apply(p) {
 
 // Compute claims from the reviewed factory statement and the allowlist.
 // The response under test must never become its own expected value.
-function expected(factory,p){
+// The checked VM seed contains both MTC roles. A classical issuer rotation
+// replaces cKey/cX5c only. Verify the provisioned roles independently at apply.
+function provision(factory) {
+    assert.equal(factory.mtcTrustAnchors.length,2);
+    assert.deepEqual(factory.attestationFormats,['mtc','packed']);
+    assert.equal(require('node:crypto').createHash('sha256').update(Buffer.from(
+        factory.attestationRootCertificates[0],'base64')).digest('hex'),
+        '5f468ea04120261ba2707989b83b8eaf40ce690a51f2a2ac13e28a988497c1f2');
+    return {batch:true,enterprise:true};
+}
+function supportsMtc(p,roles) {
+    return roles.batch || (p.ep && roles.enterprise);
+}
+function issuer(batch){
+    return require('node:child_process').execFileSync('./fidont-test',['profile-issuer',...batch],
+        {timeout:20000}).toString('base64');
+}
+function expected(factory,p,roles=provision(factory),root=issuer){
     const result = structuredClone(factory);
     const info = result.authenticatorGetInfo;
     Object.assign(info.options,{ep:p.ep,alwaysUv:p.alwaysUv,makeCredUvNotRqd:!p.alwaysUv});
+    if(p.factory==='consumer'){
+        assert(!p.ep);
+        delete info.options.ep;
+        info.authenticatorConfigCommands=info.authenticatorConfigCommands.filter(x=>x!==1);
+        roles={...roles,enterprise:false};
+    }
     if(p.alwaysUv)info.versions=info.versions.filter(v=>v!=='U2F_V2');
     info.minPINLength=p.minPINLength;
     const algs=info.algorithms;
@@ -101,30 +152,45 @@ function expected(factory,p){
     result.authenticationAlgorithms=result.authenticationAlgorithms.filter((_,i)=>!p.credential.includes(algs[i].alg));
     info.algorithms=algs.filter(x=>!p.credential.includes(x.alg));
     assert(info.algorithms.length);
-    if(p.batch && !p.ep){
+    if(!supportsMtc(p,roles)){
         info.attestationFormats=['packed'];
         info.extensions=info.extensions.filter(x=>x!=='mtc-debug');
     }
+    result.attestationFormats=[...info.attestationFormats];
+    const anchors=result.mtcTrustAnchors.filter((_,i)=>i===0?roles.batch:roles.enterprise);
+    if(supportsMtc(p,roles))result.mtcTrustAnchors=anchors;
+    else delete result.mtcTrustAnchors;
+    const [mtc,packed]=result.attestationRootCertificates;
+    result.attestationRootCertificates=[...(supportsMtc(p,roles)?[mtc]:[]),p.batch?root(p.batch):packed];
+    result.userVerificationDetails=result.userVerificationDetails.filter(group=>
+        !p.alwaysUv||group.some(method=>method.userVerificationMethod==='passcode_external'));
+    for(const method of result.userVerificationDetails.flat())
+        if(method.userVerificationMethod==='passcode_external')method.caDesc.minLength=p.minPINLength;
+    const label=p.batch?'Packed Batch: '+p.batch[0]+' / Root+Leaf: '+p.batch[1]:'External batch';
+    result.description='Fidont Post-Quantum Authenticator ('+label+', '+info.algorithms.length+' algorithms enabled)';
     return result;
 }
 
-function native(p){
-    return [Number(p.ep),Number(p.alwaysUv),p.minPINLength,Number(!p.batch||p.ep),p.credential.join(',')].join(':');
+function native(p,roles=provision(read("metadata.json"))){
+    return [Number(p.ep),Number(p.alwaysUv),p.minPINLength,Number(supportsMtc(p,roles)),p.credential.join(',')].join(':');
 }
 
 async function prepare(){
     const p=requested();
     const metadata=expected(read('metadata.json'),p);
-    const live=await apply(p);
+    const live=await apply(p,process.argv[2]==='restore');
     const info=structuredClone(live.authenticatorGetInfo);
     for(const key of ['remainingDiscoverableCredentials','encIdentifier','encCredStoreState'])delete info[key];
     assert.deepEqual(info,metadata.authenticatorGetInfo);
-    assert.deepEqual(live.authenticationAlgorithms,metadata.authenticationAlgorithms);
+    for(const key of ['authenticationAlgorithms','userVerificationDetails','attestationFormats',
+        'attestationRootCertificates','mtcTrustAnchors','attestationTypes'])
+        assert.deepEqual(live[key],metadata[key],'Profile metadata mismatch '+key);
+    write(state+'policy.json',p);
     write(state+'expected.json',metadata);
     write(state+'live.json',live);
     process.stdout.write(native(p));
 }
-module.exports={capture,select,expected,native};
+module.exports={capture,select,expected,native,provision};
 if(require.main===module && process.argv[2]==='policy'){
     const p=requested();
     process.stdout.write(p.minPINLength+' '+Number(p.alwaysUv)+'\n');

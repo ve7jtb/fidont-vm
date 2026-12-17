@@ -2024,6 +2024,15 @@ fn test_request(target: &str, headers: &str) -> Option<String> {
     Some(format!("{mode} {runner} {bus}\n"))
 }
 
+fn rust_tests_only() -> bool {
+    !std::path::Path::new("/usr/local/lib/fidont-tests/reference.cjs").is_file()
+}
+
+fn supported_test_job(job: &str, rust_only: bool) -> bool {
+    !rust_only || matches!(job.split_whitespace().collect::<Vec<_>>().as_slice(),
+        ["integrity" | "regression", "rust", "both" | "hid" | "ccid"])
+}
+
 fn vm_tests_enabled() -> bool {
     cfg!(target_os="linux")
         && std::path::Path::new("/etc/systemd/system/fidont-dashboard-tests.service").is_file()
@@ -2069,6 +2078,12 @@ fn start_tests(request: &str) -> std::io::Result<()> {
 
 #[test]
 fn dashboard_test_request_validation() {
+    assert!(supported_test_job("regression rust both", true));
+    assert!(supported_test_job("integrity rust ccid", true));
+    for job in ["regression both hid", "full reference both", "integrity reference hid", "full rust both"] {
+        assert!(!supported_test_job(job,true));
+    }
+    assert!(supported_test_job("full reference both", false));
     let h="POST / HTTP/1.1\r\nHost: vm:8080\r\nOrigin: http://vm:8080\r\nX-FIDOnt-Test: start\r\n\r\n";
     let full="/api/conformance?mode=full&runner=reference&bus=both";
     assert_eq!(test_request(full,h).as_deref(),Some("full reference both\n"));
@@ -2160,7 +2175,10 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
     }
     let (status, content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
+            let page = if rust_tests_only() {
+                INDEX_HTML.replace("const rustOnly=false;", "const rustOnly=true;")
+            } else { INDEX_HTML.to_string() };
+            ("200 OK", "text/html; charset=utf-8", page)
         }
         ("GET", "/api/conformance") => {
             let body = if !vm_tests_enabled() {
@@ -2176,7 +2194,9 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         }
         ("POST", "/api/conformance") => {
             let Some(job) = test_request(target,&req) else { return error(stream,"400 Bad Request"); };
-            if !vm_tests_enabled() { return error(stream,"403 Forbidden"); }
+            if !vm_tests_enabled() || !supported_test_job(&job, rust_tests_only()) {
+                return error(stream,"403 Forbidden");
+            }
             let Some(session) = test_session(&req) else {return error(stream,"400 Bad Request");};
             let profile = if target.ends_with("&profile=current") { " current" } else { "" };
             let job = format!("{} {session}{profile}\n",job.trim());
@@ -2865,8 +2885,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
       </select></label>
       <button class="btn-sec" onclick="runTests('integrity')">Run Integrity Tests</button>
       <button class="btn-test" onclick="runTests('regression')">Run Regression Tests</button>
-      <button class="btn-test" onclick="runTests('full')">Run Full Authenticator Suite</button>
-      <p>Full suite uses ECMAScript with HID for protocol tests and CCID for NFC APDUs regardless of the selectors above. Allow up to 55 minutes. Unsupported features and interactive cases are reported separately. This is a local test, not certification.</p>
+      <button id="testFull" class="btn-test" onclick="runTests('full')">Run Full Authenticator Suite</button>
+      <p id="testFullHelp">Full suite uses ECMAScript with HID for protocol tests and CCID for NFC APDUs regardless of the selectors above. Allow up to 55 minutes. Unsupported features and interactive cases are reported separately. This is a local test, not certification.</p>
     </fieldset>
     <p id="testScope"></p>
   </div>
@@ -3243,6 +3263,15 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
 <script>
 const testEl=id=>document.getElementById(id);
+const rustOnly=false;
+function configureRustTests(){
+  const runner=testEl('testRunner');
+  runner.replaceChildren(new Option('Rust','rust',true,true));
+  runner.disabled=true;
+  testEl('testFull').remove();
+  testEl('testFullHelp').textContent='Local Rust checks only. The full FIDO suite is available in the private image.';
+}
+if(rustOnly)configureRustTests();
 let testTimer, testEpoch=0, testResult;
 function showTests(open){
   testEl('authPanel').hidden=open;
@@ -3254,6 +3283,14 @@ function showTests(open){
   if(open){describeTests();pollTests()}
 }
 function describeTests(){
+  if(rustOnly){
+    testEl('testScope').textContent=(testEl('testProfile').value==='current'?
+      'Use the current configuration with isolated test keys and credentials. ':
+      'Use the factory reset settings. ')+
+      'Integrity checks GetInfo. Regression adds ES256 and FN-DSA registration and signature checks. '+
+      (testEl('testBus').value==='both'?'Signatures are checked across HID and CCID.':'Only the selected transport is exercised.');
+    return;
+  }
   testEl('testScope').textContent=(testEl('testProfile').value==='current'?
     'Use selected algorithms, enterprise and attestation settings, Always UV and minimum PIN length. Each full-suite group starts fresh. PIN, forced PIN changes, keys and credentials stay isolated. Tests requiring disabled algorithms or different UV settings can fail. ':
     'Use the reproducible factory settings. ')+
@@ -3290,7 +3327,7 @@ function renderTests(data){
   testEl('testDownloads').hidden=!done;
   const label=testEl('testState');
   label.dataset.state=state;
-  label.textContent=({unavailable:'Requires a VM image with the private conformance tools installed.',cancelled:'Cancelled',interrupted:'Interrupted',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
+  label.textContent=({unavailable:'Requires a VM image with the test tools installed.',cancelled:'Cancelled',interrupted:'Interrupted',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
   if(phase) label.textContent+=' · '+phase;
   const completed=rows.filter(r=>['passed','failed','skipped'].includes(r.status)).length;
   const bar=testEl('testProgress');
@@ -3310,7 +3347,7 @@ function renderTests(data){
   if(data.unverified?.length)text.push('No independent regression verifier for COSE '+data.unverified.join(', '));
   if(data.attestation)text.push(data.attestation.length+' attestation checks');
   if(data.session)text.push('Session '+data.session);
-  if(data.arch)text.push(data.arch,data.development?'Development build':'Clean build','VM '+data.vm,'OpenSK '+data.opensk,'Reference '+data.reference,'Source '+data.source,'Native SHA-256 '+data.nativeHash,'Reference SHA-256 '+data.referenceHash,data.sharedDriver);
+  if(data.arch)text.push(data.arch,data.development?'Development build':'Clean build','VM '+data.vm,'OpenSK '+data.opensk,'Source '+data.source,'Native SHA-256 '+data.nativeHash,...(data.reference?['Reference '+data.reference,'Reference SHA-256 '+data.referenceHash]:[]),data.sharedDriver);
   if(data.elapsed!=null)text.push(data.elapsed+' s');
   if(done&&data.fixture)text.push('Fixture '+data.fixture,'Cleanup '+(data.cleanup?'verified':'incomplete'),'Restoration '+(data.restored?'verified':'failed'),'Unexpected USB events '+data.usb,...data.diagnostics);
   if(data.mode==='full')text.push(...['passed','failed'].map(status=>rows.filter(r=>r.status===status).length+' '+status));
@@ -3365,6 +3402,7 @@ async function pollTests(){
   testTimer=setTimeout(pollTests,1200);
 }
 async function runTests(mode){
+  if(rustOnly&&mode==='full')return;
   if(!confirm('Pause VM USB sharing and run '+mode+' tests with temporary credentials?'))return;
   const epoch=++testEpoch;
   clearTimeout(testTimer);

@@ -4,9 +4,18 @@ Use a fresh disposable overlay of the matching FIDOnt VM on each architecture. T
 
 ## Conformance Tests in the VM dashboard
 
-Private dashboard images include the pinned Node runtime, CTAP suite, Rust runner,
-and a validated factory seed. Keep these images private. Standard images and
-physical devices show the tab as unavailable and reject test starts. The live
+Public v0.2.16 release VMs run Rust integrity and regression checks with
+a pinned Node runtime for orchestration. They support both configuration profiles
+and both transports. The two GetInfo checks and six signature cases run with
+factory settings and both transports selected. Private dashboard images add
+ECMAScript, credential lifecycle checks and the full CTAP suite. Keep these
+images private. Physical devices and images without a test service reject starts.
+
+To build public images, pass `--public-tests NODE_DIR` before the source archive
+to build-touchly2.sh. Supply the pinned Linux Node arm64 and x64 directories
+and their original .tar.xz archives for the license. The builder checks both
+runtime and license hashes. Never use a private dashboard image as a base.
+ The live
 authenticator's **FIDO Conformance Test Mode** preset is for external HID and
 CCID tools. Leave it off for built-in tests. It auto-approves user presence
 after 50 ms and permits CCID administration with optional secure messaging.

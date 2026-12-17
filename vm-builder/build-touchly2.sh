@@ -6,6 +6,7 @@ export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 builder=$(realpath "${BASH_SOURCE[0]}")
 root="$HOME/fidont-builds"
 keep_intermediates=false
+public_tests=
 deploy=false
 images=true
 native_only=false
@@ -13,6 +14,7 @@ allow_unverified_base=false
 base_verified=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --public-tests) public_tests=$(realpath "${2:?Node distribution directory required}"); shift 2 ;;
     --keep-intermediates) keep_intermediates=true ;;
     --deploy) deploy=true ;;
     --native-only) native_only=true; images=false ;;
@@ -24,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ $# != 1 || ! -f "$1" || $EUID == 0 ]]; then
-  echo "Usage: $0 [--deploy] [--keep-intermediates] [--native-only|--binaries-only] [--allow-unverified-base] SOURCE.tar.gz (as build user)" >&2
+  echo "Usage: $0 [--deploy] [--public-tests NODE_DIR] [--keep-intermediates] [--native-only|--binaries-only] [--allow-unverified-base] SOURCE.tar.gz (as build user)" >&2
   exit 2
 fi
 mkdir -p "$root"/{runs,cache,inputs}
@@ -243,6 +245,9 @@ for ARCH in arm64 amd64; do
   sudo ln -s /etc/machine-id "$stage/root/var/lib/dbus/machine-id"
   sudo install -d -m 0700 "$stage/root/var/lib/fidont"
   sudo install -m 0600 "$guest_store" "$MNT/var/lib/fidont/store.initialize" "$stage/root/var/lib/fidont/"
+  if [[ -n $public_tests ]]; then
+    bash ../vm-builder/qualification/install-rust-tests.sh "$run" "$stage/root" "$ARCH" "$public_tests"
+  fi
   sudo umount "$MNT"
   sudo losetup -d "$LOOP"
   LOOP=""

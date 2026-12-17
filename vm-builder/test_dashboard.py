@@ -176,6 +176,9 @@ async function run() {
   logStream='old';lastSeq=7;
   await pollLogs();await pollLogs();
   check(logRequests[1]==='/api/logs?since=0' && el('logBox').textContent==='new daemon','restarted log stream');
+  configureRustTests();
+  check(el('testRunner').options.length===1 && el('testRunner').value==='rust','public Rust only');
+  check(!el('testFull') && el('testFullHelp').textContent.includes('Local Rust'),'public suite scope');
   document.body.dataset.test='passed';
 }
 run().catch(e=>document.body.dataset.error=String(e));

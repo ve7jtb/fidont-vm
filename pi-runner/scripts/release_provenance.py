@@ -211,6 +211,11 @@ def verify_outputs(out, native_only, images, source, allow_unverified=False):
 
 
 BUILDERS = (
+    *("vm-builder/qualification/" + name for name in (
+        "install-rust-tests.sh", "fixture.sh", "usb-events.awk", "dashboard.cjs",
+        "profiles.cjs", "dashboard.sh", "fidont-dashboard-tests.service",
+        "expectations.json", "reference.lock.json",
+    )),
     "vm-builder/build-touchly2.sh", "vm-builder/build-vm-image.sh", "vm-builder/package-all.py",
     "pi-runner/package-bundle.sh", "pi-runner/install-pi5.sh", "pi-runner/utm/create-utm-vm.py",
     "pi-runner/scripts/deploy.sh", "pi-runner/scripts/deploy_state.py",

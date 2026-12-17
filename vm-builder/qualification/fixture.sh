@@ -310,14 +310,28 @@ for runner in $runners; do
     fi
     if [[ "$runner" == rust ]]; then
         timeout 300 ./fidont-test "$mode" > "$report/rust.json"
-        timeout 120 ./node reference.cjs check-rust "$metadata"
+        if [[ -f reference.cjs ]]; then
+            timeout 120 ./node reference.cjs check-rust "$metadata"
+        else
+            [[ $dashboard == 1 && $runners == rust && $mode != full && ! -e suite.json ]]
+            ./node -e 'const assert=require("node:assert/strict"),d=require("./dashboard.cjs");
+              assert(require("./build.json").rust_only);
+              const r=require("/run/fidont-qualification/rust.json");
+              const p=require("/run/fidont-test/policy.json");
+              assert.equal(p.digest,process.env.FIDONT_CONFIG_DIGEST);
+              assert.equal(r.configurationDigest,p.digest);
+              assert.equal(r.profile,process.env.FIDONT_TEST_PROFILE);
+              assert.equal(r.session,process.env.FIDONT_SESSION);
+              assert.equal(r.ok,true);
+              assert.deepEqual(r.cases,d.cases(process.env.FIDONT_TEST_BUS,r.mode,p));'
+        fi
     else
         timeout 360 ./node reference.cjs "$mode" "$metadata" > "$report/reference.json"
     fi
     grep -q '"ok":true' "$report/$runner.json"
     console_phase "$runner" passed
     cat "$report/$runner.json"
-    if [[ $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]] &&
+    if [[ -f reference.cjs && $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]] &&
         ./node -e 'const i=require(process.argv[1]).authenticatorGetInfo;process.exitCode=i.options.alwaysUv||!i.algorithms.some(x=>x.alg===-7)?1:0' "$(realpath "$metadata")"; then
         run_group "$runner-life" lifecycle "$metadata" "$runner"
         if [[ $runner == reference ]]; then run_group original original "$metadata"; fi

@@ -150,8 +150,8 @@ function summary(final,restored){
     const session=requested;
     const data={session,profile,runner,bus,mode,arch:build.arch,source:build.source_sha256,reference:build.reference,
         vm:build.fidont_commit,opensk:build.opensk_commit,referenceHash:build.files['reference.cjs'],
-        nativeHash:build.files['fidont-test'],development:build.source_dirty||build.reference_dirty,
-        sharedDriver:'Node coordinates lifecycle restarts, discovery and metadata comparisons',
+        nativeHash:build.files['fidont-test'],development:build.source_dirty||!!build.reference_dirty,
+        sharedDriver:build.rust_only?'Rust checks over simulated USB. Node coordinates the isolated fixture.':'Node coordinates lifecycle restarts, discovery and metadata comparisons',
         started:Number(read(saved+'.started'))*1000,
         state:'running',phase:'Preparing simulated USB',rows:[],console:consoleLines(session)};
     {
@@ -187,7 +187,7 @@ function summary(final,restored){
     if(mode==='full')complete=fullRows(data,final);
     else for(const name of names){
         const groups=[name];
-        if(mode==='regression'&&bus==='both'){
+        if(!build.rust_only&&mode==='regression'&&bus==='both'){
             if(limited){
                 data.rows.push({runner:name,id:'Credential lifecycle',status:'skipped',reason:'Requires ES256 without Always UV'});
                 if(name==='reference')data.rows.push({runner:name,id:'Original CTAP cases',status:'skipped',reason:'Requires ES256 without Always UV'});
@@ -258,6 +258,7 @@ async function check(){
 async function main(){
     switch(process.argv[2]){
     case 'check':
+        if(build.rust_only)assert(runner==='rust'&&['integrity','regression'].includes(mode));
         for(let attempt=0;attempt<3;attempt++){
             try{
                 await check();

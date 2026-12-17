@@ -1,5 +1,5 @@
 #!/bin/bash
-# Private VM image only. Never copy the installed store into the fixture.
+# VM images only. Never copy the installed store into the fixture.
 set -euo pipefail
 cd /usr/local/lib/fidont-tests
 umask 077
@@ -58,6 +58,9 @@ fi
 [[ -z $extra && $mode =~ ^(integrity|regression|full)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
 [[ $mode != full || ( $runner == reference && $bus == both ) ]]
 sha256sum -c --status SHA256SUMS
+if [[ ! -f reference.cjs ]]; then
+    [[ $runner == rust && $mode != full && ! -e suite.json ]]
+fi
 exec 8>>/run/fidont-install.lock
 flock -n 8
 exec 9>>/run/fidont-qualification.lock

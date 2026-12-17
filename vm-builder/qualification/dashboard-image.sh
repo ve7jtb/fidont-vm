@@ -32,10 +32,18 @@ sudo cat "$tmp/root/var/lib/fidont/store.bin" > "$tmp/factory"
 bash "$q/payload.sh" "$a" "$run/qualification/fidont-test-$a" "node-v24.22.0-linux-$node/bin/node" "$input" "$tmp/payload" "$tmp/factory" "$out/fidont-provision-store-linux-arm64" "$out/fidont-pi-$a"
 sudo mount -o loop,ro,nosuid,nodev,noexec "$tmp/payload" "$tmp/tests"
 lib="$tmp/root/usr/local/lib/fidont-tests"
-sudo test ! -e "$lib"
+# Replace the public runner only in this mounted private image copy.
+if sudo test -d "$lib"; then
+    sudo grep -q '"rust_only": true' "$lib/build.json"
+    sudo mv "$lib" "$tmp/original"
+    sudo chown -R "$(id -u):$(id -g)" "$tmp/original"
+fi
 sudo install -d -m 0700 "$lib"
 sudo cp -a "$tmp/tests/." "$lib/"
 sudo chmod 0700 "$lib"
+if sudo test -f "$tmp/original/NODE-LICENSE"; then
+    sudo install -m 644 "$tmp/original/NODE-LICENSE" "$lib/"
+fi
 sudo install -m 0600 "$q"/dashboard.{sh,cjs} "$q/profiles.cjs" "$q/expectations.json" "$lib/"
 sudo install -m 0644 "$q/fidont-dashboard-tests.service" "$tmp/root/etc/systemd/system/"
 sudo bash -ec 'cd "$1"; sha256sum --check --status SHA256SUMS; sha256sum dashboard.cjs profiles.cjs dashboard.sh expectations.json >> SHA256SUMS' _ "$lib"

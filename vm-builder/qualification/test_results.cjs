@@ -17,8 +17,9 @@ for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','
         [dir+'status']:'passed',[dir+'usb.log']:'disconnect=3\nunexpected=0',
         [dir+'cleanup.log']:'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\ntemporary=removed'};
     const context={exports:{}};
+    const build={arch:'arm64',files:{'metadata.json':'sha'},source_sha256:'src',reference:'ref'};
     const fake=name=>name==='node:fs'?{readFileSync:p=>files[p]||''}:name==='./build.json'?
-        {arch:'arm64',files:{'metadata.json':'sha'},source_sha256:'src',reference:'ref'}:require(name);
+        build:require(name);
     new Function('module','require','process',code)(context,fake,{env:{SERVICE_RESULT:'success'}});
     const {summary,formatEvent,consoleLines}=context.exports;
     const time='12:34:56.123Z ';
@@ -60,6 +61,16 @@ for(const runner of ['rust','reference','both'])for(const bus of ['hid','ccid','
         const old=files[dir+path];files[dir+path]=value;
         assert.equal(verdict(),'failed',path+' '+value);
         files[dir+path]=old;
+    }
+    if(mode==='regression'&&runner==='rust'&&bus==='both'){
+        build.rust_only=true;
+        const old=files[dir+'rust-life.json'];
+        delete files[dir+'rust-life.json'];
+        assert.equal(verdict(),'passed');
+        assert.equal(summary(true,true).rows.length,8);
+        build.rust_only=false;
+        assert.equal(verdict(),'failed');
+        files[dir+'rust-life.json']=old;
     }
     reject('usb.log','disconnect=1\nunexpected=01');
     reject('cleanup.log','store=preserved');

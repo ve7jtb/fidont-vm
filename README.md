@@ -346,8 +346,21 @@ Each invocation retains its archive, extracted source and outputs under
 `runs/<unique-id>/{source.tar.gz,source,out}`. Cargo reuses `cache/`.
 The default build updates copies of the two `inputs/fidont-ctap23-{arm64,amd64}.qcow2`
 base images and requires sudo for loop mounts. Successful verification removes
-only the current run's raw disks and reconstruction directories. Use
-`--keep-intermediates` for diagnostics. Failed runs keep those files.
+the current run's raw disks and reconstruction directories. Use
+`--keep-intermediates` for diagnostics. Failed builds retain their files.
+
+After a successful VM build, the builder keeps the two newest
+complete VM disk sets. It only retires older sets marked `.verified-vm`
+by this builder. It checks the recorded output hashes and compares base
+copies with the original inputs before deleting the ten generated disk
+files. The builder logs retired run IDs and leaves a `.retired-vm` marker.
+Create an empty `KEEP` file in a run directory to protect that set.
+
+Runs matching the installed ARM64 binary are protected. Native-only,
+binaries-only and diagnostic runs do not enter the rotation. Earlier unmarked runs stay untouched. Source archives,
+extracted sources, caches, binaries, manifests, credential stores and
+rollback backups are retained.
+
 Use `--binaries-only` to skip
 images or `--native-only` for ARM64 alone. Add `--deploy` before the archive
 only to install the ARM64 binaries and restart the local service. The legacy

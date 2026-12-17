@@ -380,4 +380,12 @@ if $deploy; then
   deploy_candidate "$out/fidont-pi-arm64" "$out/fidont-provision-store-linux-arm64"
 fi
 
+# Only successful VM builds participate in disk retention.
+# Keep the build lock through cleanup. A housekeeping failure must not
+# cause a caller to repeat an already successful deployment.
+if $images && ! $keep_intermediates; then
+  python3 -IB ../vm-builder/retain_builds.py "$run" ||
+    echo "WARNING: VM retention incomplete. Inspect $root/runs before the next image build." >&2
+fi
+
 echo "Build complete: $out"

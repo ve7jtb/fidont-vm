@@ -52,6 +52,7 @@ jobs:
           node vm-builder/qualification/test_profiles.cjs
           python3 -B vm-builder/qualification/check_reference.py --pins-only
           python3 vm-builder/test_release.py
+          python3 vm-builder/test_retention.py
           python3 vm-builder/test_recovery.py
           bash vm-builder/test_usb.sh
           bash -n vm-builder/test_images.sh

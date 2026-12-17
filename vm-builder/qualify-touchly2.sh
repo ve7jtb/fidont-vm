@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "${1:?Expected a completed build run directory}"
 run="$PWD"
+# Hold the run against retirement from first read through final restoration.
+exec 7<"$run"
+flock -s 7
+test ! -e "$run/.retiring-vm" && test ! -e "$run/.retired-vm" || exit 1
 candidate="$run/out/fidont-pi-arm64"
 test -x "$candidate"
 # Bootstrap from the saved source archive before importing any build-run code.
@@ -60,6 +64,7 @@ elif json.loads(saved.read_text())!=identity:
 }
 check_runtime before
 echo fresh > "$state/store.initialize"
+test ! -e "$run/active-test" || { echo "Previous qualification requires inspection" >&2; exit 1; }
 echo "$state" > "$run/active-test"
 sudo sha256sum /var/lib/fidont/{store.bin,scp_keys.bin} /etc/default/fidont-pi > "$state/before"
 session=$(tr -d '-' </proc/sys/kernel/random/uuid)
@@ -83,6 +88,9 @@ restore(){
  sudo sha256sum -c "$state/before" || result=1
  check_runtime after || result=1
  sudo "$PWD/scripts/fidont-usb-gadget.sh" verify-mode gadget composite || result=1
+ if (( result == 0 )); then
+   mv "$run/active-test" "$state/restored" || result=1
+ fi
  if (( result == 0 )); then echo "Original runtime and controller restored. Run host --check-composite."; fi
  if (( result )); then exit 1; fi
 }

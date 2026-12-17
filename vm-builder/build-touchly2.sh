@@ -32,6 +32,21 @@ fi
 mkdir -p "$root"/{runs,cache,inputs}
 exec 9>"$root/build.lock"
 flock 9
+# Reserve enough free space for scratch and output before creating a run.
+if $images; then
+  python3 -I - "$root" <<'SPACE'
+import os, shutil, sys
+free = shutil.disk_usage(sys.argv[1]).free / 2**30
+minimum = int(os.getenv("FIDONT_MIN_FREE_GIB", "10"))
+warning = int(os.getenv("FIDONT_WARN_FREE_GIB", "20"))
+if not 0 < minimum <= warning:
+    raise SystemExit("Expected 0 < FIDONT_MIN_FREE_GIB <= FIDONT_WARN_FREE_GIB")
+if free < minimum:
+    raise SystemExit(f"Insufficient VM build space: {free:.1f} GiB free, need {minimum} GiB")
+if free < warning:
+    print(f"WARNING: low VM build space ({free:.1f} GiB free)", file=sys.stderr)
+SPACE
+fi
 run=$(mktemp -d "$root/runs/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 echo "Build directory: $run"
 if $images; then
@@ -374,7 +389,9 @@ if $images && ! $keep_intermediates; then
   done
 fi
 
+install_flag=()
 if $deploy; then
+  install_flag=(--deployed)
   source scripts/deploy.sh
   lock_deployment
   deploy_candidate "$out/fidont-pi-arm64" "$out/fidont-provision-store-linux-arm64"
@@ -384,8 +401,11 @@ fi
 # Keep the build lock through cleanup. A housekeeping failure must not
 # cause a caller to repeat an already successful deployment.
 if $images && ! $keep_intermediates; then
-  python3 -IB ../vm-builder/retain_builds.py "$run" ||
+  python3 -IB ../vm-builder/retain_builds.py "$run" "${install_flag[@]}" ||
     echo "WARNING: VM retention incomplete. Inspect $root/runs before the next image build." >&2
+elif $deploy; then
+  python3 -IB ../vm-builder/retain_builds.py "$run" --deployed --install-only ||
+    echo "WARNING: failed to record deployment identity" >&2
 fi
 
 echo "Build complete: $out"

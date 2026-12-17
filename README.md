@@ -349,17 +349,34 @@ base images and requires sudo for loop mounts. Successful verification removes
 the current run's raw disks and reconstruction directories. Use
 `--keep-intermediates` for diagnostics. Failed builds retain their files.
 
-After a successful VM build, the builder keeps the two newest
-complete VM disk sets. It only retires older sets marked `.verified-vm`
-by this builder. It checks the recorded output hashes and compares base
-copies with the original inputs before deleting the ten generated disk
-files. The builder logs retired run IDs and leaves a `.retired-vm` marker.
-Create an empty `KEEP` file in a run directory to protect that set.
+A VM build checks available storage before creating its run. It warns below
+20 GiB and stops below 10 GiB. Set `FIDONT_WARN_FREE_GIB` and
+`FIDONT_MIN_FREE_GIB` to adjust the thresholds. Check the run's
+`retention.json` for retired and protected builds, skipped files, errors,
+disk usage and remaining space. A cleanup warning does not undo a successful
+build or deployment.
 
-Runs matching the installed ARM64 binary are protected. Native-only,
-binaries-only and diagnostic runs do not enter the rotation. Earlier unmarked runs stay untouched. Source archives,
-extracted sources, caches, binaries, manifests, credential stores and
-rollback backups are retained.
+After verification and any requested deployment, the builder retains the
+current VM set and the newest intact previous set. It rechecks both
+architectures, binaries, source archive and disk hashes. Each eligible run
+has a `.verified-vm` receipt bound to its output manifest. Before removing
+the eight output images and two independent base copies, it records
+`.retiring-vm`. A later successful build revalidates the remaining files
+before resuming an interrupted retirement. Completed runs have
+`.retired-vm`. Sources, binaries, manifests, caches, live state and backups
+remain in place. Native-only, binaries-only, failed, diagnostic and unmarked
+builds remain outside rotation.
+
+Keep a run indefinitely by creating `KEEP` in its directory before use.
+The qualification scripts hold shared locks and register overlays, including
+those outside the build tree. For manually managed external overlays, create
+`KEEP` before creating or moving the overlay and retain it until all dependent
+disks have been removed. The cleaner also looks for QCOW2 references inside
+`~/fidont-builds`. Successful physical qualification moves `active-test` to
+the test state directory as `restored`. Check recovery before clearing any
+leftover active marker. The builder records the deployed run in
+`deployed-build.json`. If that identity is unavailable it conservatively
+protects matches to the installed ARM64 binary.
 
 Use `--binaries-only` to skip
 images or `--native-only` for ARM64 alone. Add `--deploy` before the archive

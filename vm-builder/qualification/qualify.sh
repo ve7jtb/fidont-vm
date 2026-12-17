@@ -4,6 +4,10 @@ set -euo pipefail
 umask 077
 q=$(cd "$(dirname "$0")" && pwd)
 run=$(realpath "$1")
+# Hold the run against retirement from first read through final restoration.
+exec 7<"$run"
+flock -s 7
+test ! -e "$run/.retiring-vm" && test ! -e "$run/.retired-vm" || exit 1
 input=$(realpath "$2")
 out=$run/out
 export LD_LIBRARY_PATH="$PWD/tools/usr/lib/aarch64-linux-gnu" QEMU_MODULE_DIR="$PWD/tools/usr/lib/aarch64-linux-gnu/qemu"
@@ -66,6 +70,8 @@ qualify(){
     id=$(cat /proc/sys/kernel/random/uuid)
     echo "$id" > "$a.session"
     qemu-img check "$base"
+    reference=$(mktemp "$run/.overlay-XXXXXXXX")
+    printf "%s\n" "$(pwd -P)/$a.qcow2" > "$reference"
     qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$a.qcow2"
     qemu-img convert -f qcow2 -O raw "$base" "$a.raw"
     dd if="$a.raw" of="$a.rootvol" bs=1M skip=129 count=1024 status=none
@@ -90,6 +96,7 @@ qualify(){
     qemu-img check "$a.qcow2"
     qemu-img check "$base"
     rm "$a.vars" "$a.qcow2"
+    rm "$reference"
     python3 -B "$q/replay.py" "$a-evidence" "$a" "$a.json" "$id" > "$a-replay.json"
 }
 qualify arm64 arm64 >arm64.launch 2>&1 & arm=$!

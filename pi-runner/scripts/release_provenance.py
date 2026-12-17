@@ -216,7 +216,7 @@ BUILDERS = (
         "profiles.cjs", "dashboard.sh", "fidont-dashboard-tests.service",
         "expectations.json", "reference.lock.json",
     )),
-    "vm-builder/retain_builds.py", "vm-builder/build-touchly2.sh", "vm-builder/build-vm-image.sh", "vm-builder/package-all.py",
+    "vm-builder/qualify-touchly2.sh", "vm-builder/retain_builds.py", "vm-builder/build-touchly2.sh", "vm-builder/build-vm-image.sh", "vm-builder/package-all.py",
     "pi-runner/package-bundle.sh", "pi-runner/install-pi5.sh", "pi-runner/utm/create-utm-vm.py",
     "pi-runner/scripts/deploy.sh", "pi-runner/scripts/deploy_state.py",
     "pi-runner/scripts/release_provenance.py", "pi-runner/scripts/vm_metadata.py",

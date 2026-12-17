@@ -96,6 +96,8 @@ sync() { :; }
                          waiting_for_up=False, hid_connected=True, ccid_connected=True)
             script = """
 state=$1
+run=$1
+echo "$state" > "$run/active-test"
 unit=demo
 started=true
 sleep(){ :; }
@@ -115,6 +117,7 @@ restore
                 (Path(tmp)/"after").write_text(json.dumps(state | change))
                 proc = subprocess.run(["bash", "-c", script, "test", tmp, failure], capture_output=True)
                 self.assertEqual(proc.returncode, int(bool(change or failure)), proc.stderr)
+                self.assertEqual((Path(tmp) / "active-test").exists(), bool(change or failure))
 
     def test_pi4_overlay_does_not_satisfy_pi5(self):
         text = (Path(__file__).resolve().parents[1] / "pi-runner/install-pi5.sh").read_text()

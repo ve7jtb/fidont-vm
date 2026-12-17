@@ -4,6 +4,10 @@ set -euo pipefail
 umask 077
 q=$(cd "$(dirname "$0")" && pwd)
 run=$(realpath "${1:?build directory}")
+# Hold the run against retirement from first read through final restoration.
+exec 7<"$run"
+flock -s 7
+test ! -e "$run/.retiring-vm" && test ! -e "$run/.retired-vm" || exit 1
 suite=$(realpath "${2:?reference directory}")
 a=${3:?architecture}
 case "$a" in arm64) node=arm64;; amd64) node=x64;; *) exit 2;; esac
@@ -17,6 +21,8 @@ dd if="$a.raw" of="$a.rootvol" bs=1M skip=129 count=1024 status=none
 debugfs -R "dump /var/lib/fidont/store.bin $a.factory.bin" "$a.rootvol"
 rm "$a.raw" "$a.rootvol"
 bash "$q/payload.sh" "$a" "$run/qualification/fidont-test-$a" "node-v24.22.0-linux-$node/bin/node" "$suite" "$a.ext4" "$a.factory.bin" "$run/out/fidont-provision-store-linux-arm64" "$run/out/fidont-pi-$a"
+reference=$(mktemp "$run/.overlay-XXXXXXXX")
+printf "%s\n" "$(pwd -P)/$a.qcow2" > "$reference"
 qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$a.qcow2"
 bash "$q/offline.sh" "$a"
 poweroff(){
@@ -50,4 +56,5 @@ poweroff
 trap - EXIT
 qemu-img check "$a.qcow2"
 rm "$a.qcow2" "$a.vars"
+rm "$reference"
 wc -l "$a.evidence/"*.ndjson

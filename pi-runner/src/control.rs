@@ -1999,6 +1999,8 @@ fn test_request(target: &str, headers: &str) -> Option<String> {
         }
     }
     if !intent || origin? != format!("http://{}", host?) { return None; }
+    let target = target.strip_suffix("&profile=current")
+        .or_else(|| target.strip_suffix("&profile=factory")).unwrap_or(target);
     let mode = query_param(target,"mode")?;
     let runner = query_param(target,"runner")?;
     let bus = query_param(target,"bus")?;
@@ -2058,6 +2060,12 @@ fn dashboard_test_request_validation() {
     let h="POST / HTTP/1.1\r\nHost: vm:8080\r\nOrigin: http://vm:8080\r\nX-FIDOnt-Test: start\r\n\r\n";
     let full="/api/conformance?mode=full&runner=reference&bus=both";
     assert_eq!(test_request(full,h).as_deref(),Some("full reference both\n"));
+    for profile in ["factory", "current"] {
+        assert!(test_request(&format!("{full}&profile={profile}"),h).is_some());
+    }
+    for suffix in ["&profile=unknown", "&profile=current&profile=factory", "&profile="] {
+        assert!(test_request(&format!("{full}{suffix}"),h).is_none());
+    }
     for invalid in [full.replace("reference","rust"),full.replace("both","ccid")] {
         assert!(test_request(&invalid,h).is_none());
     }
@@ -2153,7 +2161,8 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
             let Some(job) = test_request(target,&req) else { return error(stream,"400 Bad Request"); };
             if !vm_tests_enabled() { return error(stream,"403 Forbidden"); }
             let Some(session) = test_session(&req) else {return error(stream,"400 Bad Request");};
-            let job = format!("{} {session}\n",job.trim());
+            let profile = if target.ends_with("&profile=current") { " current" } else { "" };
+            let job = format!("{} {session}{profile}\n",job.trim());
             if control.waiting_for_up.load(Ordering::Relaxed) || start_tests(&job).is_err() {
                 return error(stream,"409 Conflict");
             }
@@ -2827,6 +2836,9 @@ const INDEX_HTML: &str = r#"<!doctype html>
     <h2>Simulated USB</h2>
     <p>Leave external test mode off for built-in tests. USB sharing pauses while each runner uses a temporary authenticator. Your original credentials stay isolated.</p>
     <fieldset id="testOptions" disabled>
+      <label>Configuration<select id="testProfile" onchange="describeTests()">
+        <option value="factory">Factory conformance</option><option value="current">Current configuration</option>
+      </select></label>
       <label>Runner<select id="testRunner">
         <option value="both">Both runners</option><option value="rust">Rust</option><option value="reference">ECMAScript</option>
       </select></label>
@@ -3223,7 +3235,10 @@ function showTests(open){
   if(open){describeTests();pollTests()}
 }
 function describeTests(){
-  testEl('testScope').textContent='Integrity checks GetInfo. Regression adds ES256 and FN-DSA signature checks. '+
+  testEl('testScope').textContent=(testEl('testProfile').value==='current'?
+    'Use selected algorithms, enterprise and attestation settings, Always UV and minimum PIN length. Each full-suite group starts fresh. PIN, forced PIN changes, keys and credentials stay isolated. Tests requiring disabled algorithms or different UV settings can fail. ':
+    'Use the reproducible factory settings. ')+
+    'Integrity checks GetInfo. Regression adds ES256 and FN-DSA signature checks. '+
     (testEl('testBus').value==='both'?'Both transports enable cross-transport signatures and credential management.':'Only the selected transport is exercised. Choose HID + CCID for credential management.');
 }
 const testName=r=>({reference:'ECMAScript',rust:'Rust',both:'Both runners'})[r]||r;
@@ -3264,6 +3279,12 @@ function renderTests(data){
   if(rows.length){bar.max=rows.length;bar.value=completed}else bar.removeAttribute('value');
   const text=[];
   if(data.mode)text.push(data.mode,testName(data.runner),data.bus==='both'?'HID + CCID':data.bus.toUpperCase(),completed+' of '+rows.length+' complete');
+  if(data.profile)text.push(data.profile==='current'?'Current configuration':'Factory conformance');
+  const cfg=data.configuration;
+  if(cfg)text.push('Enterprise '+(cfg.ep?'enabled ('+cfg.enterprise+')':'disabled'),'PQ '+cfg.pq,
+    'Batch '+(cfg.batch?.join(' / ')||'test issuer'),'Always UV '+(cfg.alwaysUv?'on':'off'),
+    'Minimum PIN length '+cfg.minPINLength,'Disabled credential algorithms '+(cfg.credential.join(', ')||'none'),
+    'Disabled previewSign algorithms '+(cfg.preview_sign.join(', ')||'none'),...cfg.omitted);
   if(data.session)text.push('Session '+data.session);
   if(data.arch)text.push(data.arch,data.development?'Development build':'Clean build','VM '+data.vm,'OpenSK '+data.opensk,'Reference '+data.reference,'Source '+data.source,'Native SHA-256 '+data.nativeHash,'Reference SHA-256 '+data.referenceHash,data.sharedDriver);
   if(data.elapsed!=null)text.push(data.elapsed+' s');
@@ -3328,6 +3349,7 @@ async function runTests(mode){
   renderTests({state:'running',phase:'Starting'});
   const params=new URLSearchParams({mode,runner:mode==='full'?'reference':testEl('testRunner').value,bus:mode==='full'?'both':testEl('testBus').value});
   try{
+    params.set('profile',testEl('testProfile').value);
     const response=await fetch('/api/conformance?'+params,{method:'POST',signal:AbortSignal.timeout(8000),
       headers:{'X-FIDOnt-Test':'start','X-FIDOnt-Session':expectedSession}});
     if(epoch!==testEpoch)return;

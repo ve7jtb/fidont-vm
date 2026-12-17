@@ -132,7 +132,7 @@ async function run() {
   await runTests('regression');
   await new Promise(resolve=>setTimeout(resolve,10));
   const post=requests.find(x=>x[1].method==='POST');
-  check(post[0]==='/api/conformance?mode=regression&runner=reference&bus=hid'&&post[1].headers['X-FIDOnt-Test']==='start','job choices');
+  check(post[0]==='/api/conformance?mode=regression&runner=reference&bus=hid&profile=factory'&&post[1].headers['X-FIDOnt-Test']==='start','job choices');
   check(!el('testRows').querySelector('b')&&!el('testDownloads').hidden,'escaped result');
   URL.createObjectURL=b=>{downloads.push(b);return 'blob:test'};
   HTMLAnchorElement.prototype.click=()=>{};
@@ -141,10 +141,18 @@ async function run() {
   check((await downloads[2].text()).includes(final.console[0]),'text log download');
   check((await downloads[0].text()).includes('&lt;b&gt;info.hid'),'safe report');
   check(JSON.parse(await downloads[1].text()).rows[0].ms===17,'JSON report');
+  check(el('testProfile').value==='factory','factory profile default');
+  el('testProfile').value='current';
+  describeTests();
+  check(el('testScope').textContent.includes('isolated'),'profile scope');
+  renderTests({state:'passed',profile:'current',configuration:{ep:true,enterprise:'none',pq:'packed',
+    alwaysUv:false,minPINLength:6,credential:[-35],preview_sign:[],omitted:['PIN excluded']}});
+  const summary=el('testSummary').textContent;
+  check(summary.includes('Enterprise enabled (none)')&&summary.includes('PIN excluded')&&summary.includes('-35'),'profile result');
   el('testRunner').value='rust';
   await runTests('full');
   await new Promise(resolve=>setTimeout(resolve,10));
-  check(requests.some(([path,opts])=>opts.method==='POST'&&path==='/api/conformance?mode=full&runner=reference&bus=both'),'full suite routing');
+  check(requests.some(([path,opts])=>opts.method==='POST'&&path==='/api/conformance?mode=full&runner=reference&bus=both&profile=current'),'full suite routing');
   renderTests({state:'running',mode:'full',runner:'reference',bus:'both',rows:[row,{...row,status:'skipped'},{...row,status:'failed'}]});
   check(el('testProgress').value===3 && el('testSummary').textContent.includes('1 failed'),'full suite progress');
   const oldSession=final.session;

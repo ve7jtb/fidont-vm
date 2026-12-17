@@ -5,7 +5,7 @@ const assert=require('node:assert/strict');
 const dir='/run/fidont-qualification/';
 const saved='/run/fidont-dashboard-restore';
 const read=p=>{try{return fs.readFileSync(p,'utf8').trim()}catch{return ''}};
-const [mode,runner,bus,requested]=read('/run/fidont-dashboard-job').split(' ');
+const [mode,runner,bus,requested,profile='factory']=read('/run/fidont-dashboard-job').split(' ');
 const build=require('./build.json');
 const names=runner==='both'?['rust','reference']:[runner];
 function cases(bus,mode){
@@ -103,12 +103,16 @@ function fullRows(data,final){
 }
 function summary(final,restored){
     const session=requested;
-    const data={session,runner,bus,mode,arch:build.arch,source:build.source_sha256,reference:build.reference,
+    const data={session,profile,runner,bus,mode,arch:build.arch,source:build.source_sha256,reference:build.reference,
         vm:build.fidont_commit,opensk:build.opensk_commit,referenceHash:build.files['reference.cjs'],
         nativeHash:build.files['fidont-test'],development:build.source_dirty||build.reference_dirty,
         sharedDriver:'Node coordinates lifecycle restarts, discovery and metadata comparisons',
         started:Number(read(saved+'.started'))*1000,
         state:'running',phase:'Preparing simulated USB',rows:[],console:consoleLines(session)};
+    if(profile==='current'){
+        const config=read(saved+'.profile');
+        if(config && JSON.parse(config).session===session)data.configuration=JSON.parse(config);
+    }
     const cancelled=read(saved+'.cancel')===session;
     if(final){
         data.state='failed';
@@ -197,7 +201,11 @@ async function main(){
     switch(process.argv[2]){
     case 'check':
         for(let attempt=0;attempt<3;attempt++){
-            try{return await check()}catch(error){
+            try{
+                await check();
+                if(profile==='current')await require('./profiles.cjs').capture(requested);
+                return;
+            }catch(error){
                 if(error.name!=='TimeoutError'||attempt===2)throw error;
                 await new Promise(resolve=>setTimeout(resolve,500));
             }

@@ -1,5 +1,7 @@
 //! Black-box host diagnostics, separate from the authenticator daemon.
 extern crate alloc;
+#[path = "qualification/profile.rs"]
+mod settings;
 // A keepalive is not a completed response. Only poll the existing request.
 #[cfg(any(target_os = "linux", test))]
 fn ccid_payload(reply: &[u8], pollable: bool) -> Result<Option<&[u8]>, &'static str> {
@@ -85,6 +87,9 @@ fn factory_fields() -> Vec<(i64, Value)> {
     profile(false, false)
 }
 fn profile(pin: bool, filtered: bool) -> Vec<(i64, Value)> {
+    expected_fields(pin, filtered, settings::Policy::selected())
+}
+fn expected_fields(pin: bool, filtered: bool, policy: settings::Policy) -> Vec<(i64, Value)> {
     use sk_cbor::cbor_array;
     let mut fields = vec![
         (
@@ -108,7 +113,7 @@ fn profile(pin: bool, filtered: bool) -> Vec<(i64, Value)> {
         (9, cbor_array!["usb"]),
         (11, cbor_int!(2048)),
         (12, Value::bool_value(false)),
-        (13, cbor_int!(4)),
+        (13, cbor_int!(policy.minimum)),
         (15, cbor_int!(32)),
         (16, cbor_int!(8)),
         (22, cbor_array!["mtc", "packed"]),
@@ -121,7 +126,17 @@ fn profile(pin: bool, filtered: bool) -> Vec<(i64, Value)> {
             222, 173, 190, 239, 0, 0, 0, 0, 0, 0, 222, 173, 190, 239, 0, 0,
         ]),
     ));
-    fields.push((1, cbor_array!["U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]));
+    if !policy.mtc {
+        fields.retain(|(k, _)| !matches!(k, 2 | 22));
+        fields.push((2, cbor_array!["hmac-secret", "hmac-secret-mc", "credProtect",
+            "minPinLength", "credBlob", "largeBlobKey", "thirdPartyPayment", "previewSign", "previewSign7"]));
+        fields.push((22, cbor_array!["packed"]));
+    }
+    fields.push((1, if policy.always_uv {
+        cbor_array!["FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]
+    } else {
+        cbor_array!["U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]
+    }));
     let opts = [
         "rk",
         "up",
@@ -142,10 +157,12 @@ fn profile(pin: bool, filtered: bool) -> Vec<(i64, Value)> {
         .map(|s| {
             (
                 Value::text_string(s.to_string()),
-                Value::bool_value(if *s == "clientPin" {
-                    pin
-                } else {
-                    !matches!(*s, "alwaysUv" | "ep")
+                Value::bool_value(match *s {
+                    "clientPin" => pin,
+                    "alwaysUv" => policy.always_uv,
+                    "makeCredUvNotRqd" => !policy.always_uv,
+                    "ep" => policy.ep,
+                    _ => true,
                 }),
             )
         })
@@ -156,7 +173,7 @@ fn profile(pin: bool, filtered: bool) -> Vec<(i64, Value)> {
     ];
     let list = algs
         .into_iter()
-        .filter(|a| !filtered || *a != -59)
+        .filter(|a| (!filtered || *a != -59) && !policy.disabled.contains(a))
         .map(|a| sk_cbor::cbor_map! {"alg"=>cbor_int!(a),"type"=>"public-key"})
         .collect();
     fields.push((10, Value::array(list)));
@@ -409,6 +426,11 @@ fn main() {
         return attestation::run(bus);
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, minimum, always] = args.as_slice()
+        && mode == "seed-policy"
+    {
+        return settings::seed(minimum, always);
+    }
     if let [mode, action] = args.as_slice()
         && mode == "lifecycle"
     {

@@ -49,6 +49,7 @@ jobs:
           for script in vm-builder/qualification/*.sh; do bash -n "$script"; done
           for script in vm-builder/qualification/*.cjs; do node --check "$script"; done
           node vm-builder/qualification/test_results.cjs
+          node vm-builder/qualification/test_profiles.cjs
           python3 -B vm-builder/qualification/check_reference.py --pins-only
           python3 vm-builder/test_release.py
           python3 vm-builder/test_recovery.py

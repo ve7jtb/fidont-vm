@@ -7,7 +7,7 @@ job=/run/fidont-dashboard-job
 report=/run/fidont-qualification
 saved=/run/fidont-dashboard-restore
 result=/run/fidont-dashboard-result
-read -r mode runner bus session extra < "$job"
+read -r mode runner bus session profile extra < "$job"
 [[ $session =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 if [[ $1 == restore ]]; then
     # systemd calls this even after timeout, signal or failed startup.
@@ -49,11 +49,12 @@ if [[ $1 == restore ]]; then
         fi
         rm -f "$saved" "$saved.vh" "$saved.tmp" "$saved.ready" "$saved.session" "$saved.udc" "$saved.started" "$saved.cancel"
     fi
-    rm -f "$job"
+    rm -f "$saved.profile" "$job"
     [[ $ok == 1 ]]
     exit $?
 fi
 [[ $1 == run ]]
+[[ -z $profile || $profile == current ]]
 [[ -z $extra && $mode =~ ^(integrity|regression|full)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
 [[ $mode != full || ( $runner == reference && $bus == both ) ]]
 sha256sum -c --status SHA256SUMS
@@ -81,6 +82,7 @@ sha256sum "${files[@]}" > "$saved.tmp"
 mv "$saved.tmp" "$saved"
 mkdir -p "$report"
 rm -f "$report"/{events,phase,failure.txt,current}
+export FIDONT_TEST_PROFILE=${profile:-factory}
 export FIDONT_TEST_BUS=$bus FIDONT_TEST_RUNNER=$runner FIDONT_DASHBOARD_JOB=1
 
 ./node dashboard.cjs serve &

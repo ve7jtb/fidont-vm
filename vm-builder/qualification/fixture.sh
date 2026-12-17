@@ -32,12 +32,19 @@ export FIDONT_SESSION=${2:?session UUID required} FIDONT_FIXTURE=1
 [[ $FIDONT_SESSION =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 dashboard=${FIDONT_DASHBOARD_JOB:-0}
 runners="rust reference"
+suffix=
+case ${FIDONT_TEST_PROFILE:-factory} in
+    current) [[ $dashboard == 1 ]]; suffix=" current";;
+    factory) ;;
+    *) exit 2;;
+esac
+unset FIDONT_EXPECTED_PROFILE
 if [[ $mode == full ]]; then
     [[ $dashboard == 1 && $FIDONT_TEST_RUNNER == reference && $FIDONT_TEST_BUS == both ]]
 fi
 if [[ $dashboard == 1 ]]; then
     [[ $PWD == /usr/local/lib/fidont-tests && $mode != boot-* ]]
-    [[ $(cat /run/fidont-dashboard-job) == "$mode $FIDONT_TEST_RUNNER $FIDONT_TEST_BUS $FIDONT_SESSION" ]]
+    [[ $(cat /run/fidont-dashboard-job) == "$mode $FIDONT_TEST_RUNNER $FIDONT_TEST_BUS $FIDONT_SESSION$suffix" ]]
     case "$FIDONT_TEST_RUNNER" in both) ;; rust|reference) runners=$FIDONT_TEST_RUNNER;; *) exit 2;; esac
     case "$FIDONT_TEST_BUS" in both|hid|ccid) ;; *) exit 2;; esac
     [[ ! -e /sys/kernel/config/usb_gadget/fidont && ! -e /dev/hidg0 ]]
@@ -198,6 +205,23 @@ stop_candidate(){
     "$gadget" stop
     verify_stopped
 }
+start_profile(){
+    metadata=metadata.json
+    if [[ -n $suffix ]]; then
+        policy=$(./node profiles.cjs policy)
+        read -r minimum always <<< "$policy"
+        ./fidont-test seed-policy "$minimum" "$always" > "$state/store.bin"
+    else
+        install -m 600 factory.bin "$state/store.bin"
+    fi
+    echo seeded > "$state/store.initialize"
+    launch
+    if [[ -n $suffix ]]; then
+        FIDONT_EXPECTED_PROFILE=$(./node profiles.cjs)
+        export FIDONT_EXPECTED_PROFILE
+        metadata="$state/expected.json"
+    fi
+}
 run_group(){
     local name=$1
     phase=$name
@@ -211,10 +235,15 @@ run_group(){
     while kill -0 "$child" 2>/dev/null; do
         if [[ -e $state/restart ]]; then
             access=$(cat "$state/restart")
-            case "$access" in full|off|read-only) export FIDONT_CREDENTIAL_MANAGEMENT="$access";; *) exit 1;; esac
+            case "$access" in profile) [[ -n $suffix ]]; export FIDONT_CREDENTIAL_MANAGEMENT=full;; full|off|read-only) export FIDONT_CREDENTIAL_MANAGEMENT="$access";; *) exit 1;; esac
             stop_candidate
             "$gadget" local-test composite
-            launch
+            if [[ $access == profile ]]; then
+                rm -f "$state"/{store.bin,scp_keys.bin,packed_attestation.json}
+                start_profile
+            else
+                launch
+            fi
             rm "$state/restart"
         fi
         sleep .25
@@ -260,29 +289,27 @@ for runner in $runners; do
     console_phase "$runner" started
     "$gadget" local-test composite
     # Prevalidated release seed supplied on the read-only disk, never the active store.
-    install -m 600 factory.bin "$state/store.bin"
-    echo seeded > "$state/store.initialize"
-    launch
+    start_profile
     # HTTP supplies dashboard status, dynamic metadata and UI-only management actions.
     timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/qualification HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | grep -F '"state":"running"' >/dev/null
     timeout 20 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/metadata HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | sed '1,/^\r$/d' > "$state/live.json"
     if [[ $mode == full ]]; then
-        run_group full full metadata.json
+        run_group full full "$metadata"
         stop_candidate
         continue
     fi
     if [[ "$runner" == rust ]]; then
         timeout 300 ./fidont-test "$mode" > "$report/rust.json"
-        timeout 120 ./node reference.cjs check-rust metadata.json
+        timeout 120 ./node reference.cjs check-rust "$metadata"
     else
-        timeout 360 ./node reference.cjs "$mode" metadata.json > "$report/reference.json"
+        timeout 360 ./node reference.cjs "$mode" "$metadata" > "$report/reference.json"
     fi
     grep -q '"ok":true' "$report/$runner.json"
     console_phase "$runner" passed
     cat "$report/$runner.json"
     if [[ $mode == regression && ${FIDONT_TEST_BUS:-both} == both ]]; then
-        run_group "$runner-life" lifecycle metadata.json "$runner"
-        if [[ $runner == reference ]]; then run_group original original metadata.json; fi
+        run_group "$runner-life" lifecycle "$metadata" "$runner"
+        if [[ $runner == reference ]]; then run_group original original "$metadata"; fi
     fi
     # PC/SC claims the CCID interface. Only try it after all direct USB exchanges.
     if [[ $dashboard != 1 && $runner == reference ]] && command -v fidont-ccid-client >/dev/null && command -v pcscd >/dev/null; then

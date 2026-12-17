@@ -26,8 +26,29 @@ ECMAScript or both, and HID, CCID or both. Confirm the temporary interruption
 of USB sharing. Keep the page open for live results. If you reload during a
 run, the maintenance page returns to the dashboard once the service is back.
 
+The **Configuration** selector applies to all three actions.
+
+* **Factory conformance** is the default. It uses the reviewed factory metadata
+  and release seed even if the active dashboard settings have changed.
+* **Current configuration** snapshots the algorithm selections, Always UV,
+  minimum PIN length, enterprise enablement and attestation defaults at startup.
+  The fixture uses its own keys and test issuer. A generated batch profile
+  requests a new key and certificate with the selected algorithms. External
+  credentials, private keys, PINs, forced PIN changes and encrypted identifiers
+  are never imported. The dashboard lists omissions and the selected policy.
+  A mismatch during provisioning stops the run. Tests that require a disabled
+  algorithm, a shorter PIN or a different UV policy can fail.
+  Each full-suite group starts with a fresh instance of that configuration.
+  Cleanup is recorded before replacement. The two protocol 2 token groups
+  check for an existing PIN before their own Reset and SetPIN. Each receives
+  an independent random PIN over simulated HID for that precondition.
+  CTAP resets within a group still
+  have their normal effects. Only the temporary fixture is reset.
+  The optional API parameter is appended as `&profile=current` or
+  `&profile=factory` after the transport selector.
+
 * **Run Full Authenticator Suite** runs the original ECMAScript CTAP 2.3
-  authenticator inventory. It overrides the two selectors. Protocol cases
+  authenticator inventory. It overrides the runner and transport selectors. Protocol cases
   and shared setup use HID. The NFC file sends test APDUs over CCID.
   This profile registers 578 cases including 10 Bluetooth LE cases that
   skip on a USB-only guest. UpdateAndDelete F-3 and F-4 come from the
@@ -42,7 +63,7 @@ run, the maintenance page returns to the dashboard once the service is back.
   assertion, hook error, missing result, inventory mismatch or failed restoration
   prevents a pass. Check the downloaded JSON for hook errors. Allow up to
   55 minutes plus USB restoration. These local results are not certification.
-* **Run Integrity Tests** checks GetInfo against the factory profile and live
+* **Run Integrity Tests** checks GetInfo against the selected profile and live
   metadata of a temporary authenticator. It does not inspect your credentials.
 * **Run Regression Tests** adds ES256 and both FN-DSA signature checks.
   Selecting one bus keeps registration and assertion on that bus. Both buses

@@ -14,7 +14,7 @@ allow_unverified_base=false
 base_verified=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --public-tests) public_tests=$(realpath "${2:?Node distribution directory required}"); shift 2 ;;
+    --public-tests) public_tests=$(realpath "${2:?Node distribution directory required}"); shift ;;
     --keep-intermediates) keep_intermediates=true ;;
     --deploy) deploy=true ;;
     --native-only) native_only=true; images=false ;;

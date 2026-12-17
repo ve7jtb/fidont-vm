@@ -13,7 +13,7 @@ async function get(){
 }
 async function run(){
     const [mode,runner,bus]=process.argv.slice(2);
-    if(mode==='full')assert(runner==='reference'&&bus==='both');
+    if(mode==='full')assert(['rust','reference','both'].includes(runner)&&bus==='both');
     const job=new URLSearchParams({mode,runner,bus});
     const url=base+'/api/conformance?'+job;
     const previous=await get();
@@ -46,18 +46,25 @@ async function run(){
         assert.deepEqual(before,snapshot());
         await verifyInventory();
         if(mode==='full'){
-            const ids=data.rows.map(r=>r.id);
+            const names=runner==='both'?['rust','reference']:[runner];
+            assert.equal(data.rows.length,586*names.length);
+            for(const name of names){
+            const selected=data.rows.filter(r=>r.runner===name);
+            assert.equal(selected.length,586);
+            assert.equal(data.audits[name].length,53);
+            const ids=selected.slice(0,578).map(r=>r.id);
             assert.equal(ids.length,578);
             assert.equal(crypto.createHash('sha256').update(ids.join('\n')).digest('hex'),
                 JSON.parse(fs.readFileSync('expectations.json')).inventory);
-            assert.deepEqual(data.rows.filter(r=>r.id.startsWith('CredentialManagement-UpdateAndDelete '))
+            assert.deepEqual(selected.filter(r=>r.id.startsWith('CredentialManagement-UpdateAndDelete '))
                 .slice(-2).map(r=>[r.id.split(' ').pop(),r.status]),[['F-3','passed'],['F-4','passed']]);
             // These ARKG cases must execute, even if the suite permits optional skips.
             for(const id of ['previewSign #4 P-4','previewSign #18 F-11',
                 'previewSign7 #4 P-4','previewSign7 #13 P-13']){
-                assert.equal(data.rows.find(row=>row.id===id)?.status,'passed',id);
+                assert.equal(selected.find(row=>row.id===id)?.status,'passed',id);
             }
-            assert.equal(data.rows.filter(r=>r.reason==='BLE unavailable').length,10);
+            assert.equal(selected.filter(r=>r.reason==='BLE unavailable').length,10);
+            }
             assert(data.rows.every(r=>['passed','skipped','failed'].includes(r.status)));
             assert.deepEqual(data.hooks,[]);
         }

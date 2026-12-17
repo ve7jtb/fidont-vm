@@ -40,7 +40,7 @@ case ${FIDONT_TEST_PROFILE:-factory} in
 esac
 unset FIDONT_EXPECTED_PROFILE
 if [[ $mode == full ]]; then
-    [[ $dashboard == 1 && $FIDONT_TEST_RUNNER == reference && $FIDONT_TEST_BUS == both ]]
+    [[ $dashboard == 1 && $FIDONT_TEST_BUS == both ]]
 fi
 if [[ $dashboard == 1 ]]; then
     [[ $PWD == /usr/local/lib/fidont-tests && $mode != boot-* ]]
@@ -77,12 +77,16 @@ if [[ -e $state ]]; then
     exit 1
 fi
 mkdir -m 700 "$state"
+if [[ $dashboard == 1 && $mode == full ]]; then
+    [[ $(findmnt -n -o FSTYPE -T "$state") == tmpfs ]]
+    mount --bind "$state" "$state"
+fi
 if [[ $dashboard == 1 ]]; then echo "$FIDONT_SESSION" > "$state/dashboard-owner"; fi
 if [[ $dashboard == 1 ]]; then
     printf '%s\n' "$FIDONT_SESSION" > "$report/console"
 fi
 echo "$FIDONT_SESSION" > "$report/session"
-rm -f "$report"/{result.json,report.html,full.json,progress.json,pcsc.log,original.json,rust-life.json,reference-life.json}
+rm -f "$report"/{result.json,report.html,full.json,full-rust.json,full-reference.json,progress.json,pcsc.log,original.json,rust-life.json,reference-life.json}
 echo running > "$report/status"
 rm -f "$report/rust.json" "$report/reference.json"
 gadget=$PWD/gadget.sh
@@ -145,6 +149,7 @@ cleanup(){
     kill "$monitor" || result=1
     wait "$monitor" || :
     awk -v id="fidont-$FIDONT_SESSION" -f usb-events.awk "$state/usb-kmsg" > "$report/usb.log" || result=1
+    if [[ $dashboard == 1 && $mode == full ]];then umount "$state" || result=1;fi
     rm -rf -- "$state" || result=1
     [[ ! -e $state ]] || result=1
     if (( result == 0 )); then echo temporary=removed >> "$report/cleanup.log" || result=1; fi
@@ -239,13 +244,13 @@ run_group(){
     console_phase "$name" started
     shift
     local seconds=1500
-    if [[ $name == full ]]; then seconds=3300; export FIDONT_FULL_SUITE=1; fi
+    if [[ $name == full ]]; then seconds=7000; export FIDONT_FULL_SUITE=1; fi
     timeout "$seconds" ./node reference.cjs "$@" > "$report/$name.json" &
     child=$!
     while kill -0 "$child" 2>/dev/null; do
         if [[ -e $state/restart ]]; then
             access=$(cat "$state/restart")
-            case "$access" in profile) [[ -n $suffix ]]; export FIDONT_CREDENTIAL_MANAGEMENT=full;; full|off|read-only) export FIDONT_CREDENTIAL_MANAGEMENT="$access";; *) exit 1;; esac
+            case "$access" in profile) [[ -n $suffix || $mode == full ]]; export FIDONT_CREDENTIAL_MANAGEMENT=full;; full|off|read-only) export FIDONT_CREDENTIAL_MANAGEMENT="$access";; *) exit 1;; esac
             stop_candidate
             "$gadget" local-test composite
             if [[ $access == profile ]]; then
@@ -304,8 +309,11 @@ for runner in $runners; do
     timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/qualification HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | grep -F '"state":"running"' >/dev/null
     timeout 20 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/metadata HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | sed '1,/^\r$/d' > "$state/live.json"
     if [[ $mode == full ]]; then
+        export FIDONT_FULL_RUNNER="$runner"
         run_group full full "$metadata"
+        cp "$report/full.json" "$report/full-$runner.json"
         stop_candidate
+        rm -f "$state"/{store.bin,scp_keys.bin,packed_attestation.json}
         continue
     fi
     if [[ "$runner" == rust ]]; then

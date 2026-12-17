@@ -6,6 +6,6 @@ Type=exec
 WorkingDirectory=/usr/local/lib/fidont-tests
 ExecStart=/bin/bash dashboard.sh run
 ExecStopPost=/bin/bash dashboard.sh restore
-RuntimeMaxSec=3600
+RuntimeMaxSec=7500
 TimeoutStopSec=180
 UMask=0077

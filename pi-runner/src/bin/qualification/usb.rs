@@ -378,7 +378,9 @@ fn exchange_inner(bus: &str, request: &[u8], pair: bool) -> Vec<u8> {
             || (full && (apdus || matches!(request[0], 4 | 8 | 9 | 11 | 12 | 13 | 65))));
         if full {
             assert_eq!(text("/run/fidont-dashboard-job".into()),
-                format!("full reference both {}{}", std::env::var("FIDONT_SESSION").unwrap(),
+                format!("full {} both {}{}", match std::env::var("FIDONT_TEST_RUNNER").as_deref() {
+                        Ok("reference")=>"reference", Ok("both")=>"both", Ok("rust")=>"rust", _=>panic!("invalid dashboard runner"),
+                    },std::env::var("FIDONT_SESSION").unwrap(),
                     if super::settings::current() { " current" } else { "" }));
         }
         assert_eq!(std::env::var("FIDONT_FIXTURE").as_deref(), Ok("1"));

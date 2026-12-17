@@ -119,12 +119,45 @@ function auditGroups(data,r,ids){
     return required.every(id=>r.rows.some(row=>row.id===id&&row.status==='passed'));
 }
 function fullRows(data,final){
+    const reports=[];
+    for(const name of names){
+        const view={...data,rows:[],hooks:[]};
+        const complete=singleFull(view,final,name);
+        reports.push({name,view,complete});
+    }
+    data.rows=reports.flatMap(x=>x.view.rows);
+    data.hooks=reports.flatMap(x=>x.view.hooks);
+    data.audits=Object.fromEntries(reports.map(({name,view})=>[name,view.credentialCleanup]));
+    const active=reports.find(x=>!x.complete)||reports.at(-1);
+    for(const field of ['phase','credentialCleanup','profileChecks','attestationChecks'])
+        if(active.view[field]!=null)data[field]=active.view[field];
+    if(final&&build.files['fidont-native-cases']){
+        data.qualification={arch:build.arch,session:requested,configurationDigest:data.configurationDigest,
+          vm:build.fidont_commit,opensk:build.opensk_commit,suite:build.suite_content_sha256,
+          native:build.files['fidont-native-cases'],referenceHash:build.files['reference.cjs'],
+          encoding:build.files['encoding.bundle.cjs'],correlation:build.files['correlation.json'],
+          supplement:build.files['encoding-correlation.json'],results:{}};
+        for(const {name,view} of reports){
+            const raw=read(dir+'full-'+name+'.json');
+            data.qualification.results[name]=require('node:crypto').createHash('sha256').update(raw).digest('hex');
+            data.qualification.results[name+'Rows']=require('node:crypto').createHash('sha256').update(JSON.stringify(view.rows)).digest('hex');
+        }
+    }
+    if(runner==='both'){
+        const [a,b]=reports.map(x=>x.view.rows);
+        data.differences=a.filter((x,i)=>x.id!==b[i]?.id||x.status!==b[i]?.status||
+           (x.status==='skipped'&&x.reason!==b[i]?.reason)).map(x=>x.id);
+        if(data.differences.length)return false;
+    }
+    return reports.every(x=>x.complete);
+}
+function singleFull(data,final,name){
     const parse=p=>{try{return JSON.parse(read(p))}catch{return null}};
-    const receipt=parse(dir+'full.json');
+    const receipt=parse(dir+'full-'+name+'.json')||(!build.files['fidont-native-cases']&&name==='reference'?parse(dir+'full.json'):null);
     const r=receipt||parse(dir+'progress.json');
-    if(!r || r.session!==requested || r.runner!=='reference' || r.source!==build.reference ||
+    if(!r || r.session!==requested || r.runner!==name || r.source!==build.reference ||
        r.mode!=='full' || r.platform!==({arm64:'arm64',amd64:'x64'})[build.arch] ||
-       runner!=='reference'||bus!=='both'||!Array.isArray(r.rows)||r.rows.length!==578)return false;
+       bus!=='both'||!Array.isArray(r.rows)||r.rows.length!==578)return false;
     const ids=r.rows.map(x=>x?.id);
     if(ids.some(x=>typeof x!=='string'||x.includes('\n'))||
        require('node:crypto').createHash('sha256').update(ids.join('\n')).digest('hex')!==rules.inventory)return false;
@@ -138,11 +171,23 @@ function fullRows(data,final){
             !(typeof row.reason==='string'&&/^(APDU 0x[0-9a-f]{4}|CTAP 0x[0-9a-f]{2})$/.test(row.reason)))||
            (row.ms!==undefined&&(!Number.isSafeInteger(row.ms)||row.ms<0)))return false;
     }
-    data.rows=r.rows.map(({id,status,ms,reason})=>({runner:'reference',id,status,ms,reason}));
+    data.rows=r.rows.map(({id,status,ms,reason})=>({runner:name,id,status,ms,reason}));
     if(!final)data.phase=data.rows.find(x=>x.status==='running')?.id||'Full authenticator suite';
     if(!final&&Array.isArray(r.attestation)&&!r.offset&&data.rows.every(row=>row.status==='pending'))
         data.phase='Attestation checks completed · '+r.attestation.filter(x=>x?.verified===true).length;
     if(Array.isArray(r.hooks))data.hooks=r.hooks.filter(h=>ids.some(id=>id.split(' #')[0]===h));
+    if(receipt&&build.files['fidont-native-cases']){
+        if(!Array.isArray(r.encoding)||r.encoding.length!==16||!Array.isArray(r.coverageErrors)||r.coverageErrors.length)return false;
+        if(name==='rust'&&r.nativeRows?.length!==885)return false;
+        const expected=require('./encoding-correlation.json').records;
+        const byKey=new Map(r.encoding.map(x=>[x.transport+':'+x.key,x]));
+        for(const busName of ['hid','ccid'])for(const rec of expected){
+            const e=byKey.get(busName+':'+rec.key);
+            if(e?.partition!==(name==='rust'?'encoding-rust':'encoding-js')||e.status!=='passed'||
+               JSON.stringify(e.algorithms)!==JSON.stringify(rec.algorithms))return false;
+        }
+        data.rows.push(...expected.map(x=>({runner:name,id:x.key,status:'passed'})));
+    }
     return receipt?.ok===true && auditGroups(data,r,ids) && r.hooks?.length===0 && data.rows.some(x=>x.status==='passed') &&
         data.rows.every(x=>x.status==='passed'||(x.status==='skipped'&&['BLE unavailable','Suite precondition','Interactive selection'].includes(x.reason)));
 }
@@ -150,7 +195,7 @@ function summary(final,restored){
     const session=requested;
     const data={session,profile,runner,bus,mode,arch:build.arch,source:build.source_sha256,reference:build.reference,
         vm:build.fidont_commit,opensk:build.opensk_commit,referenceHash:build.files['reference.cjs'],
-        nativeHash:build.files['fidont-test'],development:build.source_dirty||!!build.reference_dirty,
+        nativeHash:mode==='full'&&build.files['fidont-native-cases']||build.files['fidont-test'],development:build.source_dirty||!!build.reference_dirty,
         sharedDriver:build.rust_only?'Rust checks over simulated USB. Node coordinates the isolated fixture.':'Node coordinates lifecycle restarts, discovery and metadata comparisons',
         started:Number(read(saved+'.started'))*1000,
         state:'running',phase:'Preparing simulated USB',rows:[],console:consoleLines(session)};
@@ -228,6 +273,7 @@ function summary(final,restored){
     if(final){
         data.fixture=read(dir+'status')==='passed'&&complete?'passed':'failed';
         data.cleanup=read(dir+'cleanup.log')===rules.cleanup.join('\n')&&/^disconnect=\d+\nunexpected=0$/.test(read(dir+'usb.log'));
+        if(data.qualification)Object.assign(data.qualification,{restored,cleanup:data.cleanup});
         data.usb=read(dir+'usb.log').match(/^unexpected=(\d+)$/m)?.[1]??'unknown';
         data.diagnostics=read(dir+'failure.txt').split('\n').filter(v=>/^(exit|daemon_errors)=\d+$/.test(v));
         if(cancelled&&restored){data.state='cancelled';data.phase='Cancelled · USB and original store verified';return data}

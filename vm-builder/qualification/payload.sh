@@ -23,11 +23,16 @@ install -m 755 "$root/vm-builder/qualification/guest.sh" "$root/vm-builder/quali
 cp "$root/pi-runner/src/bin/qualification/cases.txt" "$dir/"
 cp "$root/metadata/fidont_mds3_metadata.json" "$dir/metadata.json"
 cp "$suite"/{reference.cjs,suite.json} "$dir/"
+if [[ -d "$suite/native" ]];then
+    cp "$suite/native"/{encoding.bundle.cjs,correlation.json,encoding-correlation.json} "$dir/"
+    install -m 755 "$suite/native/fidont-native-cases-$arch" "$dir/fidont-native-cases"
+fi
 cp "$root/vm-builder/qualification/"{preflight,report}.cjs "$root/vm-builder/qualification/usb-events.awk" "$dir/"
 python3 - "$dir" "$arch" "$root/vm-builder/qualification/reference.lock.json" "$(dirname "$8")" "$suite/reference-build.json" <<'PY'
 import pathlib, sys, hashlib, json, re
 root, arch = pathlib.Path(sys.argv[1]), sys.argv[2]
-for name in ("node","fidont-test","fidont-pi"):
+native = (root/"fidont-native-cases").exists()
+for name in ["node","fidont-test","fidont-pi"] + (["fidont-native-cases"] if native else []):
     with (root/name).open("rb") as f:
         h = f.read(20)
     if h[:6]!=b"\x7fELF\x02\x01" or int.from_bytes(h[18:20],"little") != {"arm64":183,"amd64":62}[arch]:
@@ -39,6 +44,11 @@ build = json.loads(b'{"version":"'+identity[1].split(b'\0')[0])["build"]
 suite = json.loads((root/"suite.json").read_text())
 ref = suite.pop("commit")
 pins = json.loads(pathlib.Path(sys.argv[3]).read_text())
+if native:
+    for key, filename in [(arch,"fidont-native-cases"),("encoding","encoding.bundle.cjs"),
+                          ("correlation","correlation.json"),("supplement","encoding-correlation.json")]:
+        if hashlib.sha256((root/filename).read_bytes()).hexdigest() != pins["native"][key]:
+            raise ValueError("Unreviewed private component "+filename)
 if (hashlib.sha256((root/"reference.cjs").read_bytes()).hexdigest() != pins["reference_sha256"]
         or hashlib.sha256(json.dumps(suite,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         != pins["suite_content_sha256"]):
@@ -72,7 +82,10 @@ build.update(image_sha256=image_hash,source_dirty=prov["source_dirty"],node_vers
              provenance_sha256=hashlib.sha256((out/"BUILD_PROVENANCE.json").read_bytes()).hexdigest())
 (root/"build.json").write_text(json.dumps(build,sort_keys=True)+"\n")
 PY
-(cd "$dir"; sha256sum build.json usb-events.awk preflight.cjs report.cjs fidont-pi factory.bin gadget.sh node fidont-test guest.sh fixture.sh cases.txt metadata.json reference.cjs suite.json > SHA256SUMS)
+(cd "$dir"; sha256sum build.json usb-events.awk preflight.cjs report.cjs fidont-pi factory.bin gadget.sh node fidont-test guest.sh fixture.sh cases.txt metadata.json reference.cjs suite.json > SHA256SUMS
+ if [[ -f fidont-native-cases ]]; then
+    sha256sum fidont-native-cases encoding.bundle.cjs correlation.json encoding-correlation.json >> SHA256SUMS
+ fi)
 truncate -s 192M "$disk"
 mkfs.ext4 -q -L FIDONT-TEST -d "$dir" "$disk"
 cp "$dir/build.json" "$disk.json"

@@ -340,6 +340,7 @@ pub struct ControlState {
     saved_ccid_policy: AtomicU8,
     pub ccid_allow_admin: AtomicBool,
     pub auto_delay_ms: AtomicU64,
+    pub signature_test: crate::signature_test::SignatureTest,
     pub debug_enabled: AtomicBool,
     pub waiting_for_up: AtomicBool,
     pub winking: AtomicBool,
@@ -384,6 +385,7 @@ impl ControlState {
             saved_ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
             ccid_allow_admin: AtomicBool::new(false),
             auto_delay_ms: AtomicU64::new(auto_delay_ms),
+            signature_test: Default::default(),
             debug_enabled: AtomicBool::new(debug_enabled),
             waiting_for_up: AtomicBool::new(false),
             winking: AtomicBool::new(false),
@@ -1635,7 +1637,7 @@ impl ControlState {
         let build_json = build_info_object_json();
 
         format!(
-            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"attestation_trust\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"factory_profile\":\"{}\",\"factory_min_pin_length\":{},\"factory_always_uv\":{},\"signature_counter\":{}}}}}",
+            "{{\"version\":\"{}\",\"build\":{},\"credential_management\":\"{}\",\"factory_reset\":\"{}\",\"fndsa_backend\":\"{}\",\"fndsa_keygen_version\":{},\"fndsa_validation\":\"{}\",\"fndsa_float_profile\":\"{}\",\"fndsa_self_check\":{},\"hostname\":\"{}\",\"ip_addr\":\"{}\",\"gadget_capable\":{},\"daemon_status_known\":{},\"vh_running\":{},\"usbipd_running\":{},\"vhci_loopback\":{},\"signature_test\":\"{}\",\"conformance_mode\":{},\"up_mode\":\"{}\",\"auto_delay_ms\":{},\"debug_enabled\":{},\"waiting_for_up\":{},\"winking\":{},\"hid_connected\":{},\"ccid_connected\":{},\"ccid_host_enabled\":{},\"ccid_policy\":\"{}\",\"ccid_allow_admin\":{},\"active_scp\":\"{}\",\"usb_mode\":\"{}\",\"usb_profile\":\"{}\",\"usb_udc\":\"{}\",\"gpio_button\":\"{}\",\"uptime_sec\":{},\"last_event\":\"{}\",\"touchly\":{},\"algorithms\":{},\"packed_attestation\":{},\"attestation_trust\":{},\"authenticator\":{{\"aaguid\":\"{}\",\"firmware_version\":{},\"resident_keys\":{},\"max_resident_keys\":{},\"store_free_bytes\":{},\"remaining_credentials\":{},\"pin_set\":{},\"pin_retries_remaining\":{},\"max_pin_retries\":{},\"min_pin_length\":{},\"batch_cert_bytes\":{},\"enterprise_cert_bytes\":{},\"enterprise_enabled\":{},\"factory_profile\":\"{}\",\"factory_min_pin_length\":{},\"factory_always_uv\":{},\"signature_counter\":{}}}}}",
             BUILD_VERSION,
             build_json,
             self.credential_access.label(),
@@ -1652,6 +1654,7 @@ impl ControlState {
             vh_running,
             usbipd_running,
             vhci_loopback,
+            self.signature_test.status(),
             self.is_conformance_mode(),
             self.up_mode().as_str(),
             self.auto_delay_ms.load(Ordering::Relaxed),
@@ -1995,7 +1998,7 @@ const TEST_JOB: &str = "/run/fidont-dashboard-job";
 const TEST_RESULT: &str = "/run/fidont-dashboard-result";
 const TEST_UNIT: &str = "fidont-dashboard-tests.service";
 
-fn test_request(target: &str, headers: &str) -> Option<String> {
+fn dashboard_intent(headers: &str, expected: &str) -> Option<()> {
     // A browser must be on this dashboard origin to send a non-simple header.
     let mut host = None;
     let mut origin = None;
@@ -2005,18 +2008,24 @@ fn test_request(target: &str, headers: &str) -> Option<String> {
         match key.to_ascii_lowercase().as_str() {
             "host" if host.is_none() => host = Some(value.trim()),
             "origin" if origin.is_none() => origin = Some(value.trim()),
-            "x-fidont-test" if value.trim() == "start" => intent = true,
+            "x-fidont-test" if !intent && value.trim() == expected => intent = true,
+            "x-fidont-test" => return None,
             "host" | "origin" => return None,
             _ => {}
         }
     }
     if !intent || origin? != format!("http://{}", host?) { return None; }
+    Some(())
+}
+
+fn test_request(target: &str, headers: &str) -> Option<String> {
+    dashboard_intent(headers, "start")?;
     let target = target.strip_suffix("&profile=current")
         .or_else(|| target.strip_suffix("&profile=factory")).unwrap_or(target);
     let mode = query_param(target,"mode")?;
     let runner = query_param(target,"runner")?;
     let bus = query_param(target,"bus")?;
-    if !matches!(mode,"integrity"|"regression"|"full") || (mode=="full" && (runner!="reference" || bus!="both")) || !matches!(runner,"both"|"rust"|"reference")
+    if !matches!(mode,"integrity"|"regression"|"full") || (mode=="full" && bus!="both") || !matches!(runner,"both"|"rust"|"reference")
         || !matches!(bus,"both"|"hid"|"ccid")
         || target != format!("/api/conformance?mode={mode}&runner={runner}&bus={bus}") {
         return None;
@@ -2093,7 +2102,9 @@ fn dashboard_test_request_validation() {
     for suffix in ["&profile=unknown", "&profile=current&profile=factory", "&profile="] {
         assert!(test_request(&format!("{full}{suffix}"),h).is_none());
     }
-    for invalid in [full.replace("reference","rust"),full.replace("both","ccid")] {
+    assert!(test_request(&full.replace("reference","rust"),h).is_some());
+    assert!(test_request(&full.replace("reference","both"),h).is_some());
+    for invalid in [full.replace("reference","unknown"),full.replace("both","ccid")] {
         assert!(test_request(&invalid,h).is_none());
     }
     let url="/api/conformance?mode=regression&runner=both&bus=hid";
@@ -2174,6 +2185,20 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         return error(stream, "409 Conflict");
     }
     let (status, content_type, body) = match (method, path) {
+        ("POST", "/api/signature-test") => {
+            if dashboard_intent(&req, "signature").is_none() {
+                return error(stream, "403 Forbidden");
+            }
+            let mut rp = req.lines().skip(1).take_while(|l| !l.is_empty()).filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("X-FIDOnt-RP").then(|| value.trim())
+            });
+            let name = rp.next();
+            if rp.next().is_some() || !control.signature_test.set(target, name) {
+                return error(stream, "400 Bad Request");
+            }
+            ("200 OK", "application/json", "{}".into())
+        }
         ("GET", "/") | ("GET", "/index.html") => {
             let page = if rust_tests_only() {
                 INDEX_HTML.replace("const rustOnly=false;", "const rustOnly=true;")
@@ -2849,6 +2874,9 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </style>
 </head>
 <body>
+<div id="sigBanner" hidden role="alert" style="position:sticky;top:0;z-index:999;background:#842b14;padding:12px;color:white">
+  <strong id="sigWarning"></strong> <button onclick="setSignatureTest('der')">Restore DER</button>
+</div>
 <div class="header">
   <h1 id="hdrTitle">FIDOn't Authenticator</h1>
   <div class="badges">
@@ -2886,7 +2914,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <button class="btn-sec" onclick="runTests('integrity')">Run Integrity Tests</button>
       <button class="btn-test" onclick="runTests('regression')">Run Regression Tests</button>
       <button id="testFull" class="btn-test" onclick="runTests('full')">Run Full Authenticator Suite</button>
-      <p id="testFullHelp">Full suite uses ECMAScript with HID for protocol tests and CCID for NFC APDUs regardless of the selectors above. Allow up to 55 minutes. Unsupported features and interactive cases are reported separately. This is a local test, not certification.</p>
+      <p id="testFullHelp">Full suite uses the selected runner on simulated HID and CCID. Select both to compare results. Allow up to two hours. Unsupported features and interactive cases are reported separately. This is a local test, not certification.</p>
     </fieldset>
     <p id="testScope"></p>
   </div>
@@ -2916,6 +2944,16 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </section>
 <div class="grid" id="authPanel">
   <div>
+    <div class="card" id="sigCard" hidden>
+      <h2>ECDSA encoding · Server testing</h2>
+      <p>Default DER. Raw r || s intentionally breaks WebAuthn encoding. Use only with a test server. Restarting the authenticator restores DER.</p>
+      <div class="row">
+        <input id="sigRP" aria-label="Test RP ID" placeholder="RP ID (example.org)" maxlength="253" autocomplete="off">
+        <button onclick="setSignatureTest('once')">Raw for next assertion (2 min)</button>
+      </div>
+      <p>Continuous mode affects every RP, including assertions, attestations and the ECDSA part of composite signatures.</p>
+      <button onclick="setSignatureTest('all')">All ECDSA raw until disabled</button>
+    </div>
     <div class="card">
       <h2>FIDO Conformance Test Mode · External tools</h2>
       <p style="font-size:.84rem;color:#cbd5e1;line-height:1.5">Use only with external HID or CCID tools on a dedicated test device. They can change the live PIN and credentials. Leave this off for the built-in tests.</p>
@@ -3409,7 +3447,7 @@ async function runTests(mode){
   expectedSession=newTestSession();
   retryUntil=Date.now()+30000;
   renderTests({state:'running',phase:'Starting'});
-  const params=new URLSearchParams({mode,runner:mode==='full'?'reference':testEl('testRunner').value,bus:mode==='full'?'both':testEl('testBus').value});
+  const params=new URLSearchParams({mode,runner:testEl('testRunner').value,bus:mode==='full'?'both':testEl('testBus').value});
   try{
     params.set('profile',testEl('testProfile').value);
     const response=await fetch('/api/conformance?'+params,{method:'POST',signal:AbortSignal.timeout(8000),
@@ -3471,6 +3509,30 @@ function colorizeLine(text) {
   return span;
 }
 
+function showSignatureTest(mode) {
+  const active = mode === 'once' || mode === 'all';
+  document.getElementById('sigCard').hidden = !active && mode !== 'der';
+  document.getElementById('sigBanner').hidden = !active;
+  document.getElementById('sigWarning').textContent = mode === 'once'
+    ? 'Raw ECDSA armed for the next matching assertion'
+    : 'Raw ECDSA active for all RPs';
+}
+async function setSignatureTest(mode) {
+  const headers = {'X-FIDOnt-Test':'signature'};
+  if (mode === 'once') {
+    const rp = document.getElementById('sigRP').value.trim();
+    if (!rp) return alert('Enter the test RP ID without a URL scheme or path.');
+    headers['X-FIDOnt-RP'] = rp;
+  }
+  if (mode === 'all' && !confirm('Send raw ECDSA for every RP until disabled or restarted?')) return;
+  try {
+    const response = await fetch('/api/signature-test?mode='+mode, {method:'POST', headers});
+    if (!response.ok) throw Error(response.status === 400 ? 'Check the test RP ID.' : 'Request failed ('+response.status+').');
+    showSignatureTest(mode);
+  } catch (e) { alert(e.message); }
+  pollStatus();
+}
+
 async function pollStatus() {
   try {
     const r = await fetch('/api/status');
@@ -3485,6 +3547,7 @@ async function pollStatus() {
       }).catch(() => {});
     }
     const s = await r.json();
+    showSignatureTest(s.signature_test);
     const access = s.credential_management || 'off';
     const snapshot = s.authenticator;
     credSpace = snapshot ? snapshot.remaining_credentials + ' estimated new · ' +

@@ -1535,3 +1535,68 @@ fn metadata_matches_hid_ccid_and_offline_store_after_restart() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn dashboard_signature_encoding_across_transports() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let mut rig = TestRig::new(UpMode::Auto);
+    rig.power_on();
+    assert_eq!(rig.select_aid(aid::FIDO2).1, sw::SUCCESS);
+    let ca = rig.mat.ca_cert_exp_kem768.clone();
+    let mut channel = rig.open_scp(ScpSuite::ExpGpKem768, tlv::KEY_LEN_AES256, Some(&ca));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = fidont_pi::control::serve_dashboard(listener, rig.control.clone()).unwrap();
+    let post = |mode: &str, headers: &str, expected: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        write!(socket, "POST /api/signature-test?mode={mode} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\n{headers}\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(expected), "{response}");
+    };
+    let sig = |data: &[u8]| {
+        assert_eq!(data[0], 0);
+        let fields = extract_map(opensk::ctap::cbor_read(&data[1..]).unwrap()).unwrap();
+        let (_, sig) = fields.into_iter().find(|(k, _)| *k == cbor_int!(3)).unwrap();
+        extract_byte_string(sig).unwrap()
+    };
+    let intent = "X-FIDOnt-Test: signature\r\n";
+    let attestation = |data: &[u8]| {
+        assert_eq!(data[0], 0);
+        let fields = extract_map(opensk::ctap::cbor_read(&data[1..]).unwrap()).unwrap();
+        let (_, stmt) = fields.into_iter().find(|(k, _)| *k == cbor_int!(3)).unwrap();
+        let (_, sig) = extract_map(stmt).unwrap().into_iter()
+            .find(|(k, _)| *k == cbor_text!("sig")).unwrap();
+        extract_byte_string(sig).unwrap()
+    };
+    post("all", "", "HTTP/1.1 403");
+    post("once", intent, "HTTP/1.1 400");
+    let rp = "encoding.example";
+    for (alg, prefix, width) in [
+        (-7, 0, 32), (-35, 0, 48), (-36, 0, 66), (-47, 0, 32),
+        (-267, 0, 48), (-268, 0, 64), (-56, 3309, 48), (-57, 4627, 48),
+    ] {
+        post("once", &format!("{intent}X-FIDOnt-RP: {rp}\r\n"), "HTTP/1.1 200");
+        let mc = rig.send_encrypted_ctap(&mut channel, &build_make_cred(rp, alg));
+        assert_eq!(mc[0], 0, "MakeCredential {alg}");
+        if alg == -7 {
+            assert_eq!(attestation(&mc)[0], 0x30);
+        }
+        let cmd = build_get_assertion(rp, &extract_cred_id(&mc[1..]));
+        let hid = || sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &cmd));
+        assert_eq!(hid().len(), prefix + 2 * width, "once {alg}");
+        assert_eq!(hid()[prefix], 0x30);
+        post("all", intent, "HTTP/1.1 200");
+        assert_eq!(hid().len(), prefix + 2 * width);
+        if alg == -7 {
+            let mc = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, alg));
+            assert_eq!(attestation(&mc).len(), 64);
+        }
+        assert_eq!(sig(&rig.send_encrypted_ctap(&mut channel, &cmd)).len(), prefix + 2 * width);
+        post("der", intent, "HTTP/1.1 200");
+        assert_eq!(sig(&rig.send_encrypted_ctap(&mut channel, &cmd))[prefix], 0x30);
+    }
+    rig.control.shutdown.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}

@@ -77,6 +77,16 @@ Scriptable REST endpoints:
 
 ---
 
+### ECDSA encoding for server testing
+
+Open the authenticator dashboard and find **ECDSA encoding · Server testing**. Use an isolated test device and RP. Normal operation uses DER.
+
+* Enter an ASCII RP ID such as `example.org` and choose **Raw for next assertion**. This converts the next matching ECDSA assertion to fixed-width `r || s`. Registration, other RPs and non-ECDSA assertions leave it armed. It expires after two minutes.
+* Choose **All ECDSA raw until disabled** and confirm to affect every RP, including ECDSA attestation and assertion responses. For ML-DSA-65/ES384 and ML-DSA-87/ES384, the ML-DSA prefix stays intact and the ES384 component becomes 96 bytes.
+* Choose **Restore DER** in the warning banner to stop either mode. Both clear on authenticator service restart, including a reboot. Closing the browser leaves the authenticator running.
+
+These controls leave presence checks, credential storage, certificate signatures and secure channel cryptography unchanged. Use DER for normal conformance runs. To check a test server, compare a successful DER assertion with a raw assertion from the same credential, then restore DER and confirm another ordinary assertion succeeds.
+
 ## Stored credentials
 
 Adapted from [Tim Cappalli’s PR #1](https://github.com/ve7jtb/fidont-vm/pull/1).

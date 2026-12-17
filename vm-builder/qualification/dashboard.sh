@@ -56,7 +56,7 @@ fi
 [[ $1 == run ]]
 [[ -z $profile || $profile == current ]]
 [[ -z $extra && $mode =~ ^(integrity|regression|full)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
-[[ $mode != full || ( $runner == reference && $bus == both ) ]]
+[[ $mode != full || $bus == both ]]
 sha256sum -c --status SHA256SUMS
 if [[ ! -f reference.cjs ]]; then
     [[ $runner == rust && $mode != full && ! -e suite.json ]]

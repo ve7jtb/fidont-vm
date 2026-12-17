@@ -925,6 +925,10 @@ impl HidConnection for PiEnv {
 impl key_store::Helper for PiEnv {}
 
 impl Env for PiEnv {
+    fn response_signature(&self, algorithm: i64, assertion_rp: Option<&[u8]>, signature: Vec<u8>) -> Vec<u8> {
+        self.control.signature_test.encode(algorithm, assertion_rp, signature)
+    }
+
     fn attestation_default(
         &self,
         enterprise: bool,

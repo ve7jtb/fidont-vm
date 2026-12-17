@@ -1,9 +1,16 @@
 {
-  "reference_sha256": "7286456582769c7e3553ba88ac975bf0b17cd2dcf456aed4f58a9ec7b8ea6dcf",
-  "suite_content_sha256": "15f74bba20aa4d81e2417eb2931e9a2169dac633480a36a126f99a1d1e8ccea9",
+  "reference_sha256": "cf1ac52572c57ff8ea9d6885218f66c38f5642dde0ae937c843c74457207a443",
+  "suite_content_sha256": "91e357eb3207dd1416cd8393816d49ecacbec97b87593ec90dfd394358f6f47f",
   "node_version": "v24.22.0",
   "node": {
     "arm64": "719a43d185f3b6a59d8fcbba1ff06b93c75f76fb0bb9916f81d33921615d4cb5",
     "amd64": "67ca5783febb8bf85736c79fcdd92c8d6d465a0eb2a082672bcdfa76a506751c"
+  },
+  "native": {
+    "arm64": "36185ab66495c8172d067bb0ab710067e59ea73233b5ed5cb04e6552b099bf06",
+    "amd64": "53438995e8824159c0547800b6c7cf1b5a4df5f1d9cfc7615f35b5ae8c780d41",
+    "encoding": "978a7e7f180b29bb5b923d61cf4bfacbf677eb0ef401da7a33fb95b38f4f93c2",
+    "correlation": "44eebb2d5d49550d296f7ed3b9a16ff0fc43a421e1e8909f11ecf14fea65404e",
+    "supplement": "7525fac9237fd4a38d37bca4533dee68216f09dee206e85eecb040c07d26bda0"
   }
 }

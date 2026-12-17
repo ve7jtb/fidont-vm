@@ -6,6 +6,7 @@ q=$(cd "$(dirname "$0")" && pwd)
 run=$(realpath "$1")
 input=$(realpath "$2")
 a=$3
+[[ -f "$input/native/fidont-native-cases-$a" ]] || { echo "Missing private native suite" >&2; exit 1; }
 case "$a" in arm64) node=arm64;; amd64) node=x64;; *) exit 2;; esac
 out=$run/out
 base=$out/fidont-ctap23-$a.qcow2

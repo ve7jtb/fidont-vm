@@ -503,13 +503,14 @@ fn pace_hid(fixture: bool, reports: usize, index: usize) -> bool {
 }
 
 fn main() {
-    let args = parse_args();
+    let mut args = parse_args();
     let control = Arc::new(ControlState::new(
         args.up_mode,
         args.auto_delay_ms,
         args.debug_ctap,
         args.gadget_script.clone(),
     ).with_credential_access(fidont_pi::credentials::Access::configured()));
+    fidont_pi::negative::external_startup(&mut args.store_path,&mut args.scp_keys_path,&control.negative);
     if let Some(ref td) = args.touchly_dir {
         control.set_touchly_dir(Some(td.clone()));
     }
@@ -824,9 +825,9 @@ fn main() {
                     }
                     let mut out_packets: Vec<[u8; 64]> =
                         hid.with_processing(&packet, &control.waiting_for_up, || {
-                            ctap.process_hid_packet(&packet, Transport::MainHid)
-                                .collect()
+                            fidont_pi::negative::on_bus("hid", || ctap.process_hid_packet(&packet, Transport::MainHid).collect())
                         });
+                    control.negative.hid(&packet,&mut out_packets);
                     control.bind_qualification(None);
                     if out_packets.first().is_some_and(|p| p[4] == 0x83) {
                         if matches!(decision, Some(UpDecision::Decline | UpDecision::Cancel)) {

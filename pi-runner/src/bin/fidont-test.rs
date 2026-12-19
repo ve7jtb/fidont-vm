@@ -303,6 +303,13 @@ fn cross(from: &str, to: &str, alg: i64, rejection: Option<u8>) {
     assert!(message.len() >= 37 && message.starts_with(&hash) && message[32] & 1 == 1);
     message.extend(challenge);
     let mut sig = bytes(&assertion, 3);
+    if std::env::args().nth(1).as_deref()==Some("negative-raw") {
+        assert_eq!(alg,-7);
+        assert!(!verify(alg,&key,&message,&sig));
+        let parsed=p256::ecdsa::Signature::from_slice(&sig).expect("expected raw ES256");
+        assert!(verify(alg,&key,&message,parsed.to_der().as_bytes()));
+        return;
+    }
     assert!(verify(alg, &key, &message, &sig), "invalid signature");
     *sig.last_mut().unwrap() ^= 1;
     assert!(
@@ -520,6 +527,26 @@ fn main() {
             })
             .unwrap();
         return;
+    }
+    if let [mode,bus] = args.as_slice() && mode.starts_with("negative-"){
+        assert!(matches!(bus.as_str(),"hid"|"ccid"));
+        match mode.as_str(){
+            "negative-raw"|"negative-clean"=>cross(bus,bus,-7,None),
+            "negative-versions"|"negative-aaguid"|"negative-info"=>{
+                let info=request(bus,&[4]);
+                if mode=="negative-info"{check_info(&info)}else{
+                    let field=if mode=="negative-versions"{1}else{3};
+                    assert_eq!(validate_info(&info),Err(field));
+                    let mut fields=info.extract_map().unwrap();
+                    assert!(!fields.iter().any(|(k,_)|k.clone().extract_unsigned()==Some(field as u64)));
+                    fields.push(profile(false,false).into_iter().find(|(k,_)|*k==field).map(|(_,v)|(cbor_int!(field),v)).unwrap());
+                    check_info(&Value::map(fields));
+                }
+            }
+            _=>panic!("unknown negative scenario")
+        }
+        println!("verified");
+        return
     }
     assert!(args.len() == 1 && matches!(args[0].as_str(), "integrity" | "regression"));
     let transport = std::env::var("FIDONT_TEST_BUS").unwrap_or_else(|_| "both".into());

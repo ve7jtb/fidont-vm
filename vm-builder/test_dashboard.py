@@ -117,6 +117,31 @@ async function run() {
     if(opts.method==='POST')final.session=opts.headers['X-FIDOnt-Session'];
     return result(opts.method==='POST'?{state:'running',session:final.session}:final);
   };
+  const ordinaryFetch=window.fetch;
+  const negativeRequests=[];
+  window.fetch=async(url,opts)=>{
+    negativeRequests.push([url,opts]);
+    return result({external:true,armed:'raw hid once',history:['<b>response</b>'],count:1});
+  };
+  showNegative();
+  await negRefresh();
+  check(!el('negativePanel').hidden && el('testPanel').hidden && el('authPanel').hidden,'negative navigation');
+  check(negativeRequests.every(([url,o])=>url==='/api/negative'&&!o.method),'navigation never arms a fault');
+  check(!el('negLive').hidden&&el('negAll').disabled&&el('negOne').disabled,'exclusive external session');
+  check(!el('negHistory').querySelector('b')&&!el('negBanner').hidden,'redacted activity text');
+  el('negFault').value='raw';negFields();
+  check(!el('negRaw').hidden,'signature filters');
+  el('negRP').value='example.test';el('negAlg').value='es256';el('negBus').value='ccid';
+  await negPost('once');
+  const [route,options]=negativeRequests.find(([,o])=>o.method==='POST');
+  check(route==='/api/negative?raw&ccid&once&es256'&&options.headers['X-FIDOnt-RP']==='example.test'
+      &&options.headers['X-FIDOnt-Test']==='negative','one-shot request');
+  el('negFault').value='versions';negFields();
+  check(el('negRaw').hidden,'hide irrelevant filters');
+  await negPost('repeat');
+  const last=negativeRequests.filter(([,o])=>o.method==='POST').pop();
+  check(last[0]==='/api/negative?versions&ccid&repeat&any'&&!last[1].headers['X-FIDOnt-RP'],'clear stale filters');
+  window.fetch=ordinaryFetch;
   showTests(true);
   await new Promise(resolve=>setTimeout(resolve,10));
   check(el('authPanel').hidden&&!el('testPanel').hidden,'test navigation');

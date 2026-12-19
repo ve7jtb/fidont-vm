@@ -152,3 +152,26 @@ console.log('All 18 combinations, malformed receipts, interruptions and cancella
     assert.equal(mod.exports.summary(true,true).rows.length,0);
     console.log('Full suite inventory, session, redaction, hook and incomplete result checks passed');
 }
+
+// Only an exact ordered receipt from the requested session can earn detection.
+for(const mode of ['negative','negversions','negaaguid','negraw']){
+    const session='50000000-0000-4000-8000-000000000001';
+    const files={'/run/fidont-dashboard-job':[mode,'both','both',session].join(' '),
+        '/run/fidont-dashboard-restore.session':session,[dir+'session']:session,
+        [dir+'status']:'passed',[dir+'usb.log']:'disconnect=3\nunexpected=0',
+        [dir+'cleanup.log']:'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\ntemporary=removed'};
+    const context={exports:{}};
+    const fake=n=>n==='node:fs'?{readFileSync:p=>files[p]||''}:n==='./build.json'?{arch:'arm64',files:{}}:require(n);
+    new Function('module','require','process',code)(context,fake,{env:{SERVICE_RESULT:'success'}});
+    const records=[];
+    for(const runner of ['rust','reference'])for(const bus of ['hid','ccid'])
+        for(const fault of mode==='negative'?['versions','aaguid','raw']:[mode.slice(3)])
+            for(const phase of ['baseline','injected','recovery'])records.push([session,runner,bus,fault,phase].join(' '));
+    const run=(lines,restored=true)=>{files[dir+'negative']=lines.join('\n');return context.exports.summary(true,restored)};
+    assert.equal(run(records).state,'passed');
+    assert.equal(run(records).rows.length,records.length/3);
+    assert.equal(run(records,false).state,'failed');
+    for(const bad of [[],records.slice(1),records.slice(0,-1),records.toReversed(),records.concat(records),
+        records.map(x=>x.replace(session,'stale')),records.filter(x=>!x.endsWith('injected'))])
+        assert.equal(run(bad).state,'failed');
+}

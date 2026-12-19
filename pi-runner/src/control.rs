@@ -340,6 +340,7 @@ pub struct ControlState {
     saved_ccid_policy: AtomicU8,
     pub ccid_allow_admin: AtomicBool,
     pub auto_delay_ms: AtomicU64,
+    pub negative: crate::negative::Negative,
     pub signature_test: crate::signature_test::SignatureTest,
     pub debug_enabled: AtomicBool,
     pub waiting_for_up: AtomicBool,
@@ -385,6 +386,7 @@ impl ControlState {
             saved_ccid_policy: AtomicU8::new(CcidSecurityPolicy::Optional as u8),
             ccid_allow_admin: AtomicBool::new(false),
             auto_delay_ms: AtomicU64::new(auto_delay_ms),
+            negative: Default::default(),
             signature_test: Default::default(),
             debug_enabled: AtomicBool::new(debug_enabled),
             waiting_for_up: AtomicBool::new(false),
@@ -2025,7 +2027,7 @@ fn test_request(target: &str, headers: &str) -> Option<String> {
     let mode = query_param(target,"mode")?;
     let runner = query_param(target,"runner")?;
     let bus = query_param(target,"bus")?;
-    if !matches!(mode,"integrity"|"regression"|"full") || (mode=="full" && bus!="both") || !matches!(runner,"both"|"rust"|"reference")
+    if !matches!(mode,"integrity"|"regression"|"full"|"negative"|"negraw"|"negversions"|"negaaguid") || (mode=="full" && bus!="both") || !matches!(runner,"both"|"rust"|"reference")
         || !matches!(bus,"both"|"hid"|"ccid")
         || target != format!("/api/conformance?mode={mode}&runner={runner}&bus={bus}") {
         return None;
@@ -2039,7 +2041,7 @@ fn rust_tests_only() -> bool {
 
 fn supported_test_job(job: &str, rust_only: bool) -> bool {
     !rust_only || matches!(job.split_whitespace().collect::<Vec<_>>().as_slice(),
-        ["integrity" | "regression", "rust", "both" | "hid" | "ccid"])
+        ["integrity" | "regression" | "negative" | "negraw" | "negversions" | "negaaguid", "rust", "both" | "hid" | "ccid"])
 }
 
 fn vm_tests_enabled() -> bool {
@@ -2179,13 +2181,32 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         return;
     }
 
+    let _transition = (method=="POST" && matches!(path,"/api/negative"|"/api/conformance"|"/api/signature-test"))
+        .then(||control.negative.transition.lock().unwrap());
     // The job marker is created exclusively before the profile is sampled.
     // The isolated daemon runs from a different path and must accept setup.
     if method == "POST" && vm_tests_enabled() && std::path::Path::new(TEST_JOB).exists() {
         return error(stream, "409 Conflict");
     }
     let (status, content_type, body) = match (method, path) {
+        ("GET","/api/negative") => ("200 OK","application/json",control.negative.status()),
+        ("POST","/api/negative") => {
+            if dashboard_intent(&req,"negative").is_none(){return error(stream,"403 Forbidden")}
+            let start=target=="/api/negative?start";
+            if start || target=="/api/negative?stop" {
+                if control.negative.external()==start || control.qualifying() || control.waiting_for_up.load(Ordering::Relaxed)
+                    || (start && control.signature_test.status()!="der") || crate::negative::switch(start).is_err(){
+                    return error(stream,"409 Conflict")
+                }
+            } else {
+                let mut rps=req.lines().skip(1).take_while(|l|!l.is_empty()).filter_map(|l|l.split_once(':')).filter(|(k,_)|k.eq_ignore_ascii_case("X-FIDOnt-RP"));
+                let rp=rps.next().map_or("",|(_,v)|v.trim());
+                if rps.next().is_some() || control.signature_test.status()!="der" || !control.negative.arm(target,rp){return error(stream,"400 Bad Request")}
+            }
+            ("200 OK","application/json",control.negative.status())
+        }
         ("POST", "/api/signature-test") => {
+            if control.negative.enabled() && target!="/api/signature-test?mode=der"{return error(stream,"409 Conflict")}
             if dashboard_intent(&req, "signature").is_none() {
                 return error(stream, "403 Forbidden");
             }
@@ -2219,6 +2240,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         }
         ("POST", "/api/conformance") => {
             let Some(job) = test_request(target,&req) else { return error(stream,"400 Bad Request"); };
+            if control.negative.enabled() || control.signature_test.status()!="der" || (job.starts_with("neg") && target.ends_with("&profile=current")){return error(stream,"409 Conflict")}
             if !vm_tests_enabled() || !supported_test_job(&job, rust_tests_only()) {
                 return error(stream,"403 Forbidden");
             }
@@ -2871,6 +2893,10 @@ const INDEX_HTML: &str = r#"<!doctype html>
   #testRows td,#testRows th {padding:10px 5px;border-top:1px solid #27354b}
   #testPanel [data-state=passed] {color:#6ee7b7}
   #testPanel [data-state=failed] {color:#fda4af}
+  #negativePanel select {padding:9px;background:#0b1120;color:#f8fafc;border:1px solid #475569;border-radius:8px}
+  #negativePanel fieldset {border:0;padding:0;min-width:0}
+  #negativePanel p {font-size:.9rem;line-height:1.6;color:#cbd5e1}
+  #negativePanel [hidden],#negativePanel[hidden],#authPanel[hidden] {display:none!important}
 </style>
 </head>
 <body>
@@ -2896,7 +2922,65 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <nav class="test-nav" aria-label="Dashboard">
   <button class="btn-sec" id="authTab" aria-pressed="true" onclick="showTests(false)">Authenticator</button>
   <button class="btn-sec" id="testTab" aria-pressed="false" onclick="showTests(true)">Conformance Tests</button>
+  <button class="btn-sec" id="negTab" aria-pressed="false" onclick="showNegative()">Negative Tests</button>
 </nav>
+<div id="negBanner" role="alert" hidden style="background:#842b14;padding:12px"></div>
+<section id="negativePanel" hidden>
+  <div class="card">
+    <h2>Negative Tests</h2>
+    <p>Check that a client detects an invalid response. These results are separate from conformance qualification.</p>
+    <div class="row">
+      <label>Fault <select id="negFault" onchange="negFields()">
+        <option value="versions">GetInfo · omit versions</option><option value="aaguid">GetInfo · omit AAGUID</option>
+        <option value="raw">GetAssertion · raw ECDSA</option>
+      </select></label>
+      <label>Transport <select id="negBus"><option value="both">HID + CCID</option><option value="hid">HID</option><option value="ccid">CCID</option></select></label>
+    </div>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h2>External USB client</h2>
+      <p>Disconnect clients before switching. Starting restarts the authenticator with a temporary store and fresh test keys. Reconnect using physical USB, VirtualHere or USB/IP. Register new test credentials here. Stop discards temporary data and restores the original store. Reboot also restores the original store.</p>
+      <button id="negStart" onclick="negPost('start')">Start disposable session</button>
+      <fieldset id="negLive" hidden>
+        <div id="negRaw" hidden>
+          <label>Algorithm <select id="negAlg"><option value="any">All supported ECDSA including composites</option><option value="es256">ES256</option><option value="es384">ES384</option><option value="es512">ES512</option></select></label>
+          <input id="negRP" aria-label="RP filter" placeholder="Optional RP ID" maxlength="253">
+        </div>
+        <div class="row">
+          <button onclick="negPost('once')">Next match · 2 min</button>
+          <button onclick="negPost('repeat')">Repeat until cleared</button>
+          <button class="btn-sec" onclick="negPost('clear')">Clear fault</button>
+        </div>
+        <p>Response changes are recorded before USB delivery. The external client must confirm rejection.</p>
+        <pre id="negHistory"></pre>
+        <button class="btn-sec" onclick="negPost('stop')">Stop and restore original store</button>
+      </fieldset>
+      <p id="negMessage" role="status"></p>
+    </div>
+    <div class="card">
+      <h2>Verify the runners</h2>
+      <p>VM only. USB sharing pauses. Each runner checks a factory baseline, the precise rejection and clean recovery on separate temporary stores. Raw assertions use ES256.</p>
+      <label>Runner <select id="negRunner"><option value="both">Both runners</option><option value="rust">Rust</option><option value="reference">ECMAScript</option></select></label>
+      <div class="row">
+        <button id="negOne" onclick="runNegative('neg'+testEl('negFault').value)">Verify selected fault</button>
+        <button id="negAll" onclick="runNegative('negative')">Verify all three</button>
+      </div>
+      <p>Results and downloadable reports appear in Conformance Tests.</p>
+    </div>
+  </div>
+      <div class="card" id="sigCard" hidden>
+      <h2>Live server testing · Original store</h2>
+      <p>Default DER. Raw r || s intentionally breaks WebAuthn encoding. Use only with a test server. Restarting the authenticator restores DER.</p>
+      <div class="row">
+        <input id="sigRP" aria-label="Test RP ID" placeholder="RP ID (example.org)" maxlength="253" autocomplete="off">
+        <button onclick="setSignatureTest('once')">Raw for next assertion (2 min)</button>
+      </div>
+      <p>Continuous mode affects every RP, including assertions, attestations and the ECDSA part of composite signatures.</p>
+      <button onclick="setSignatureTest('all')">All ECDSA raw until disabled</button>
+    </div>
+
+</section>
 <section id="testPanel" hidden>
   <div class="card">
     <h2>Simulated USB</h2>
@@ -2944,16 +3028,6 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </section>
 <div class="grid" id="authPanel">
   <div>
-    <div class="card" id="sigCard" hidden>
-      <h2>ECDSA encoding · Server testing</h2>
-      <p>Default DER. Raw r || s intentionally breaks WebAuthn encoding. Use only with a test server. Restarting the authenticator restores DER.</p>
-      <div class="row">
-        <input id="sigRP" aria-label="Test RP ID" placeholder="RP ID (example.org)" maxlength="253" autocomplete="off">
-        <button onclick="setSignatureTest('once')">Raw for next assertion (2 min)</button>
-      </div>
-      <p>Continuous mode affects every RP, including assertions, attestations and the ECDSA part of composite signatures.</p>
-      <button onclick="setSignatureTest('all')">All ECDSA raw until disabled</button>
-    </div>
     <div class="card">
       <h2>FIDO Conformance Test Mode · External tools</h2>
       <p style="font-size:.84rem;color:#cbd5e1;line-height:1.5">Use only with external HID or CCID tools on a dedicated test device. They can change the live PIN and credentials. Leave this off for the built-in tests.</p>
@@ -3311,7 +3385,61 @@ function configureRustTests(){
 }
 if(rustOnly)configureRustTests();
 let testTimer, testEpoch=0, testResult;
+function negFields(){testEl('negRaw').hidden=testEl('negFault').value!=='raw'}
+function showNegative(){
+  showTests(false);
+  testEl('authPanel').hidden=true;
+  testEl('authTab').setAttribute('aria-pressed','false');
+  testEl('negTab').setAttribute('aria-pressed','true');
+  testEl('negativePanel').hidden=false;
+  if(rustOnly){testEl('negRunner').value='rust';testEl('negRunner').disabled=true}
+  negFields();negRefresh();
+}
+function runNegative(mode){
+  testEl('testBus').value=testEl('negBus').value;
+  testEl('testRunner').value=testEl('negRunner').value;
+  testEl('testProfile').value='factory';
+  showTests(true);
+  runTests(mode);
+}
+async function negRefresh(){
+  try{
+    const d=await fetch('/api/negative',{cache:'no-store'}).then(r=>r.json());
+    testEl('negBanner').hidden=!d.external;
+    testEl('negBanner').textContent='Disposable USB session · '+(d.armed||'no fault armed')+' · '+d.count+' responses modified';
+    testEl('negHistory').textContent=d.history.join('\n');
+    testEl('negStart').hidden=d.external;
+    testEl('negLive').hidden=!d.external;
+    testEl('negOne').disabled=testEl('negAll').disabled=d.external;
+    testEl('sigCard').hidden=d.external;
+    return d;
+  }catch{}
+}
+async function negPost(action){
+  const switching=['start','stop'].includes(action);
+  const msg=testEl('negMessage');
+  const headers={'X-FIDOnt-Test':'negative'};
+  const fault=testEl('negFault').value;
+  let query=action;
+  if(['once','repeat'].includes(action)){
+    query=[fault,testEl('negBus').value,action,fault==='raw'?testEl('negAlg').value:'any'].join('&');
+    if(fault==='raw'&&testEl('negRP').value.trim())headers['X-FIDOnt-RP']=testEl('negRP').value.trim();
+  }
+  msg.textContent=switching?'Switching stores. Keep clients disconnected.':'Applying…';
+  try{
+    const res=await fetch('/api/negative?'+query,{method:'POST',headers});
+    if(!res.ok){msg.textContent='Request refused. Check session, DER mode and RP ID.';return}
+  }catch{if(!switching){msg.textContent='Connection lost. Verify the fault status.';return}}
+  for(let i=0;i<(switching?30:1);i++){
+    if(switching)await new Promise(r=>setTimeout(r,1000));
+    const d=await negRefresh();
+    if(d&&(!switching||d.external===(action==='start'))){msg.textContent=d.external?'Disposable session active':'Original store active';return}
+  }
+  msg.textContent='Unable to confirm state. Keep clients disconnected.';
+}
 function showTests(open){
+  testEl('negativePanel').hidden=true;
+  testEl('negTab').setAttribute('aria-pressed','false');
   testEl('authPanel').hidden=open;
   testEl('testPanel').hidden=!open;
   testEl('authTab').setAttribute('aria-pressed',String(!open));
@@ -3366,6 +3494,7 @@ function renderTests(data){
   const label=testEl('testState');
   label.dataset.state=state;
   label.textContent=({unavailable:'Requires a VM image with the test tools installed.',cancelled:'Cancelled',interrupted:'Interrupted',idle:'Ready to test',running:'Running',passed:'Passed',failed:'Failed'})[state]||'Checking availability';
+  if(data.negative&&state==='passed')label.textContent='Negative checks passed';
   if(phase) label.textContent+=' · '+phase;
   const completed=rows.filter(r=>['passed','failed','skipped'].includes(r.status)).length;
   const bar=testEl('testProgress');
@@ -3441,7 +3570,7 @@ async function pollTests(){
 }
 async function runTests(mode){
   if(rustOnly&&mode==='full')return;
-  if(!confirm('Pause VM USB sharing and run '+mode+' tests with temporary credentials?'))return;
+  if(!mode.startsWith('neg')&&!confirm('Pause VM USB sharing and run '+mode+' tests with temporary credentials?'))return;
   const epoch=++testEpoch;
   clearTimeout(testTimer);
   expectedSession=newTestSession();
@@ -3548,6 +3677,7 @@ async function pollStatus() {
     }
     const s = await r.json();
     showSignatureTest(s.signature_test);
+    negRefresh();
     const access = s.credential_management || 'off';
     const snapshot = s.authenticator;
     credSpace = snapshot ? snapshot.remaining_credentials + ' estimated new · ' +

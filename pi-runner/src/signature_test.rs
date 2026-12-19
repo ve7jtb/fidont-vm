@@ -1,5 +1,5 @@
 //! Volatile negative testing of relying-party signature decoders.
-use der::{asn1::UintRef, Decode, Reader, SliceReader};
+use der::{Decode, Reader, SliceReader, asn1::UintRef};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -63,26 +63,33 @@ impl SignatureTest {
             Mode::Once(hash, _) if assertion_rp != Some(hash.as_slice()) => return sig,
             _ => {}
         }
-        // ML-DSA prefixes have fixed lengths. Only the trailing ES384 is DER.
-        let (offset, width) = match alg {
-            -7 | -9 | -47 | -300 | -70009 | -65539 => (0, 32),
-            -35 | -51 | -267 | -301 | -65540 => (0, 48),
-            -36 | -52 | -302 | -65541 => (0, 66),
-            -268 => (0, 64),
-            -56 => (3309, 48),
-            -57 => (4627, 48),
-            _ => return sig,
-        };
-        let Some(raw) = sig.get(offset..).and_then(|bytes| p1363(bytes, width)) else {
+        let Some(out) = raw(alg, &sig) else {
             return sig;
         };
-        sig.truncate(offset);
-        sig.extend(raw);
+        sig = out;
         if matches!(*mode, Mode::Once(..)) {
             *mode = Mode::Der;
         }
         sig
     }
+}
+
+pub(crate) fn raw(alg: i64, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut sig = bytes.to_vec();
+    // ML-DSA prefixes have fixed lengths. Only the trailing ES384 is DER.
+    let (offset, width) = match alg {
+        -7 | -9 | -47 | -300 | -70009 | -65539 => (0, 32),
+        -35 | -51 | -267 | -301 | -65540 => (0, 48),
+        -36 | -52 | -302 | -65541 => (0, 66),
+        -268 => (0, 64),
+        -56 => (3309, 48),
+        -57 => (4627, 48),
+        _ => return None,
+    };
+    let raw = p1363(sig.get(offset..)?, width)?;
+    sig.truncate(offset);
+    sig.extend(raw);
+    Some(sig)
 }
 
 fn p1363(bytes: &[u8], width: usize) -> Option<Vec<u8>> {

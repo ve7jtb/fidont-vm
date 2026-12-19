@@ -8,6 +8,7 @@ pub mod attestation_rsa4096_root;
 pub mod ccid;
 pub mod control;
 pub mod signature_test;
+pub mod negative;
 pub mod credentials;
 pub mod env;
 pub mod gpio;

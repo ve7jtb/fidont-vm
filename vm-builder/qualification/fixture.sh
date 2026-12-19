@@ -27,7 +27,7 @@ fixture_hid(){
 }
 if [[ ${1:-} == probe-hid ]]; then fixture_hid "$2";exit;fi
 mode=${1:-integrity}
-case "$mode" in integrity|regression|full|boot-save|boot-check) ;; *) exit 2;; esac
+case "$mode" in integrity|regression|full|negative|negversions|negaaguid|negraw|boot-save|boot-check) ;; *) exit 2;; esac
 export FIDONT_SESSION=${2:?session UUID required} FIDONT_FIXTURE=1
 [[ $FIDONT_SESSION =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 dashboard=${FIDONT_DASHBOARD_JOB:-0}
@@ -298,6 +298,34 @@ if [[ $mode == boot-* ]]; then
     mode=regression
     rm -f "$state"/{scp_keys.bin,store.bin}
 fi
+if [[ $mode == neg* ]]; then
+    [[ $dashboard == 1 && -z $suffix ]]
+    export FIDONT_NEGATIVE_FIXTURE=1
+    buses="hid ccid"
+    if [[ $FIDONT_TEST_BUS != both ]]; then buses=$FIDONT_TEST_BUS; fi
+    faults="versions aaguid raw"
+    if [[ $mode != negative ]]; then faults=${mode#neg}; fi
+    : > "$report/negative"
+    for runner in $runners; do
+        for bus in $buses; do
+            for fault in $faults; do
+                for attempt in baseline injected recovery; do
+                    phase="$runner $bus $fault $attempt"
+                    echo "$phase" > "$report/phase"
+                    console_phase "$runner" "$bus $fault $attempt"
+                    "$gadget" local-test composite
+                    start_profile
+                    timeout 120 ./node dashboard.cjs negative-step "$runner" "$bus" "$fault" "$attempt" "$metadata"
+                    stop_candidate
+                    rm -f "$state"/{pid,scp_keys.bin,store.bin,packed_attestation.json}
+                    echo "$FIDONT_SESSION $phase" >> "$report/negative"
+                done
+            done
+        done
+    done
+    exit 0
+fi
+
 for runner in $runners; do
     phase=$runner
     echo "$runner" > "$report/phase"

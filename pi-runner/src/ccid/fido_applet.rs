@@ -97,7 +97,8 @@ impl CtapSmartCardDispatcher {
             use sha2::Digest;
             control.bind_qualification(Some((PresenceOwner::Ccid(id), sha2::Sha256::digest(&data).into())));
         }
-        let response = guard.process_apdu_cbor(data);
+        let mut response = crate::negative::on_bus("ccid", || guard.process_apdu_cbor(data));
+        if data == [4] { control.negative.info("ccid",&mut response); }
         control.bind_qualification(None);
         guard.env().user_presence().owner = PresenceOwner::Hid;
         control.finish_ccid(id);

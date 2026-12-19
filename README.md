@@ -460,6 +460,10 @@ the same ARM64 seed. Full guest OS boot tests remain separate.
 
 Open [Conformance Tests](vm-builder/qualification/README.md#conformance-tests-in-the-vm-dashboard) on a public v0.2.16 VM to run Rust integrity or regression checks over simulated USB HID and CCID. Choose factory or current configuration. USB sharing pauses while the tests use temporary credentials. Download the report before rebooting. The private image also includes the ECMAScript runner, credential lifecycle and full authenticator suite.
 
+### Negative Tests
+
+Use [Negative Tests](vm-builder/qualification/negative-testing.md) to check client handling of missing GetInfo fields or raw ECDSA assertions. Run automated checks on the VM or start a disposable session for an external HID or CCID client. Disconnect external clients before switching stores.
+
 ### Live hardware
 
 On macOS with Python `fido2` installed and the hardware attached, the following

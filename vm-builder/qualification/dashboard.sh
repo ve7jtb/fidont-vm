@@ -55,7 +55,8 @@ if [[ $1 == restore ]]; then
 fi
 [[ $1 == run ]]
 [[ -z $profile || $profile == current ]]
-[[ -z $extra && $mode =~ ^(integrity|regression|full)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
+[[ -z $extra && $mode =~ ^(integrity|regression|full|negative|negversions|negaaguid|negraw)$ && $runner =~ ^(both|rust|reference)$ && $bus =~ ^(both|hid|ccid)$ ]]
+[[ $mode != neg* || -z $profile ]]
 [[ $mode != full || $bus == both ]]
 sha256sum -c --status SHA256SUMS
 if [[ ! -f reference.cjs ]]; then

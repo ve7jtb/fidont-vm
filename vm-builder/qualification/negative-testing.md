@@ -1,12 +1,32 @@
-# Proposal for a Negative Tests panel
+# Negative Tests
 
-Keep the standard Conformance Tests tab and its release gate unchanged. Add a separate **Negative Tests** tab for checking whether a test detects a known fault. Show a clear distinction between the target of a live relying-party test and the disposable authenticator used by the built-in runners.
+Choose **Negative Tests** in the dashboard. These controls test client rejection of a deliberately incorrect authenticator response. They run in the FIDOnt Linux daemon and use the existing OpenSK response callback. Nordic firmware needs no change.
 
-## Suggested controls
+| Control | Target | Evidence for a built-in detection |
+|---|---|---|
+| Omit versions | GetInfo field 1 | The validator rejects the missing field and accepts the response after restoring only that field |
+| Omit AAGUID | GetInfo field 3 | The validator identifies the missing AAGUID and the remaining fields match |
+| Raw ECDSA | GetAssertion | Strict ES256 verification rejects the encoding and the same signature verifies as a raw pair |
 
-- **Server behavior** would host the current ECDSA encoding controls from `pi-runner/src/control.rs`. Keep DER as the startup default, the RP-specific next-assertion option, the confirmed all-RP option, the expiry and restart behavior, and the global **Restore DER** warning. Display which signatures are affected, including the ECDSA component of composite signatures. Keep certificate and secure-channel signatures unchanged. A browser tab change must never silently arm a fault.
-- **Runner verification** would let the operator select a reviewed scenario, inspect the affected cases and supported profiles, choose the runner and transport, and run a baseline, a faulted attempt and a clean recovery check. Use new disposable state for each phase. Show the original verdict, the detection verdict and a redacted event timeline. Disable this action during another dashboard job or when a live signature override is armed. Automated jobs should run without dialog prompts and should never arm a live override.
-- **Results** would summarize detected, missed, wrong failure, blocked and invalid runs. Allow filtering by runner, fault, bus and case. Color a detected fault as a negative-test success only. Show the actual failing assertion next to it. Keep normal suite pass counts and release qualifications separate.
+## Built-in checks
+
+Select a VM runner and transport and choose **Verify selected fault** or **Verify all three**. Public images offer Rust. Private images also offer ECMAScript. The dashboard temporarily pauses USB sharing. Each scenario uses separate factory stores for the baseline, injected attempt and recovery. Use the Conformance Tests view to monitor progress and download the report. Each successful row records the original rejection and the clean checks around it. A missing, unexpected or out-of-order phase, helper error, failed cleanup or failed restoration prevents a successful session. These targeted checks have their own modes and do not change the full suite or count toward release qualification.
+
+For unattended use, the existing conformance endpoint accepts the modes `negative`, `negversions`, `negaaguid` and `negraw` with the usual dashboard origin, start intent, unique session, runner, bus and factory profile. A normal conformance run and an external disposable session are mutually exclusive.
+
+## External USB
+
+1. Disconnect other clients. Keep the desired physical gadget, VirtualHere or USB/IP transport selected. Choose **Start disposable session** and wait for the disposable-session banner before connecting a test client. Switching stores restarts the service and may interrupt the HTTP connection.
+2. Establish a clean baseline. Register temporary credentials in this session for assertion tests. The original credentials and PIN are unavailable here. The panel leaves presence settings alone.
+3. Choose the fault and transport. Raw assertions also support an algorithm and optional RP ID filter. **Next match** expires after two minutes. **Repeat until cleared** covers automatic retries. A one-shot trigger shared by both transports is consumed by the first matching response.
+4. Inspect the response history and the client's own verdict. The history records mutations before transmission and cannot establish delivery or client rejection. Clear the fault and verify a clean response.
+5. Disconnect the client. Choose **Stop and restore original store** and wait for confirmation. Faults clear on daemon restart. The temporary store remains isolated across a daemon restart and is discarded on explicit stop or reboot. A reboot restores the original store, so disconnect external clients first.
+
+The separate live server controls retain the original DER and raw settings on the original store. The disposable controls do not copy credentials or change OpenSK, GPIO configuration, certificate signatures or secure-channel keys. USB mode changes are independent system configuration changes.
+
+## Further design work
+
+The following original proposal describes additional scenarios and evidence that are outside the three implemented checks.
 
 ## Where to introduce faults
 

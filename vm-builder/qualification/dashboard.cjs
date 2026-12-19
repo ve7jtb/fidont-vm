@@ -229,7 +229,28 @@ function summary(final,restored){
     data.elapsed=Math.max(0,Math.floor((Date.now()-data.started)/1000));
     if(!final&&cancelled)data.phase='Cancelling and restoring USB';
     let complete=true;
-    if(mode==='full')complete=fullRows(data,final);
+    if(mode.startsWith('neg')){
+        const lines=read(dir+'negative').split('\n').filter(Boolean);
+        const expected=[];
+        const faults=mode==='negative'?['versions','aaguid','raw']:[mode.slice(3)];
+        data.negative=true;
+        for(const name of names)for(const b of bus==='both'?['hid','ccid']:[bus])for(const fault of faults){
+            const id=b+' · '+({versions:'Missing versions',aaguid:'Missing AAGUID',raw:'Raw ES256 assertion'})[fault];
+            const phases=['baseline','injected','recovery'];
+            const attempts=phases.map(step=>{
+                const line=[session,name,b,fault,step].join(' ');
+                expected.push(line);
+                return lines[expected.length-1]===line;
+            });
+            const ok=attempts.every(Boolean);
+            const failed=phase.startsWith([name,b,fault].join(' ')+' ')&&final&&!ok;
+            data.rows.push({runner:name,id,status:ok?'passed':failed?'failed':'pending',
+                reason:ok?'Detected · clean recovery':failed?'Invalid or missed at '+phase.split(' ').at(-1):'',
+                baseline:attempts[0]?'passed':'unverified',injected:attempts[1]?'rejected as expected':'unverified',
+                recovery:attempts[2]?'passed':'unverified'});
+        }
+        complete=expected.length>0&&expected.length===lines.length&&expected.every((line,i)=>line===lines[i]);
+    }else if(mode==='full')complete=fullRows(data,final);
     else for(const name of names){
         const groups=[name];
         if(!build.rust_only&&mode==='regression'&&bus==='both'){
@@ -281,7 +302,7 @@ function summary(final,restored){
     if(final&&restored){
         if(process.env.SERVICE_RESULT==='success'&&data.fixture==='passed'&&data.cleanup){
             data.state='passed';
-            data.phase='USB restored · Original store verified';
+            data.phase=(data.negative?'Negative controls detected · ':'')+'USB restored · Original store verified';
         } else data.phase='Failed during '+(phase||'setup')+' · Original store verified';
     }
     return data;
@@ -303,8 +324,36 @@ async function check(){
 }
 async function main(){
     switch(process.argv[2]){
+    case 'negative-step': {
+        const [name,b,fault,attempt,metadata]=process.argv.slice(3);
+        assert(mode.startsWith('neg')&&names.includes(name)&&['hid','ccid'].includes(b));
+        assert(['raw','versions','aaguid'].includes(fault)&&['baseline','injected','recovery'].includes(attempt));
+        const base='http://127.0.0.1:18088';
+        const api=async(path,method='GET')=>{
+            const r=await fetch(base+'/api/'+path,{method,headers:{Origin:base,'X-FIDOnt-Test':'negative'},signal:AbortSignal.timeout(12000)});
+            assert.equal(r.status,200);
+            return r.json();
+        };
+        const injected=attempt==='injected';
+        const clean=await api('negative');
+        assert(!clean.external&&!clean.armed&&clean.count===0);
+        fs.writeFileSync('/run/fidont-test/live.json',JSON.stringify(await api('metadata')));
+        if(injected)assert((await api('negative?'+fault+'&'+b+'&once&'+(fault==='raw'?'es256':'any'),'POST')).armed);
+        const probe=injected?fault:fault==='raw'?'clean':'info';
+        const exec=require('node:child_process').execFileSync;
+        const options={encoding:'utf8',timeout:90000};
+        if(name==='rust')assert.equal(exec('./fidont-test',['negative-'+probe,b],options).trim(),'verified');
+        else {
+            const r=JSON.parse(exec('./node',['reference.cjs','negative',metadata,b,probe],options));
+            assert(r.ok&&r.probe===probe&&r.session===requested);
+        }
+        const after=await api('negative');
+        assert(!after.armed&&after.count===Number(injected));
+        assert.deepEqual(after.history,injected?['1 '+b+' '+fault]:[]);
+        return;
+    }
     case 'check':
-        if(build.rust_only)assert(runner==='rust'&&['integrity','regression'].includes(mode));
+        if(build.rust_only)assert(runner==='rust'&&['integrity','regression','negative','negraw','negversions','negaaguid'].includes(mode));
         for(let attempt=0;attempt<3;attempt++){
             try{
                 await check();

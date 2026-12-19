@@ -926,6 +926,8 @@ impl key_store::Helper for PiEnv {}
 
 impl Env for PiEnv {
     fn response_signature(&self, algorithm: i64, assertion_rp: Option<&[u8]>, signature: Vec<u8>) -> Vec<u8> {
+        let mut signature=signature;
+        self.control.negative.signature(algorithm,assertion_rp,&mut signature);
         self.control.signature_test.encode(algorithm, assertion_rp, signature)
     }
 

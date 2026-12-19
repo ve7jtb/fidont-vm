@@ -2,7 +2,7 @@
 use rand::RngCore;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -72,19 +72,6 @@ fn endpoint(hid: bool) -> File {
         f
     }
 }
-fn next_sequence(seq: u8) -> u8 {
-    (seq + 1) & 0x7f
-}
-
-#[test]
-fn large_attestation_sequence_wraps() {
-    let mut seq = 0;
-    for index in 0..1110 {
-        assert_eq!(seq as usize, index % 128);
-        seq = next_sequence(seq);
-    }
-}
-
 fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
     assert!(data.len() <= 7609);
     let mut packet = [0u8; 65];
@@ -100,47 +87,7 @@ fn hid_msg(f: &mut File, cid: &[u8], cmd: u8, data: &[u8]) -> Vec<u8> {
         packet[6..6 + part.len()].copy_from_slice(part);
         assert_eq!(f.write(&packet).unwrap(), 65);
     }
-    let end = Instant::now() + Duration::from_secs(45);
-    let mut frame = || {
-        let mut p = libc::pollfd {
-            fd: f.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = end.saturating_duration_since(Instant::now()).as_millis() as i32;
-        assert!(
-            ms > 0 && unsafe { libc::poll(&mut p, 1, ms) } == 1,
-            "HID deadline"
-        );
-        let mut r = [0u8; 64];
-        assert_eq!(f.read(&mut r).unwrap(), 64);
-        assert!(r.starts_with(cid));
-        r
-    };
-    let first = loop {
-        let r = frame();
-        if r[4] != 0xbb {
-            break r;
-        }
-        assert!(
-            r[5..7] == [0, 1] && matches!(r[7], 1 | 2),
-            "invalid keepalive"
-        );
-    };
-    assert_eq!(first[4], cmd, "HID command");
-    let length = u16::from_be_bytes([first[5], first[6]]) as usize;
-    // The two-byte response length is authoritative. The FIDOnt sender
-    // wraps continuation numbers at 128, including for large PQ certificates.
-    let mut result = first[7..].to_vec();
-    let mut seq = 0;
-    while result.len() < length {
-        let r = frame();
-        assert_eq!(r[4], seq);
-        seq = next_sequence(seq);
-        result.extend_from_slice(&r[5..]);
-    }
-    result.truncate(length);
-    result
+    super::hid_rx::receive(f, cid, cmd)
 }
 // Record only transport metadata. No APDU, CBOR, credential or PIN bytes.
 fn trace_command(bus: &str, data: &[u8], send: impl FnOnce() -> Vec<u8>) -> Vec<u8> {

@@ -495,6 +495,13 @@ fn cold_boot_failed(control: &ControlState, err: std::io::Error) -> ! {
     std::process::exit(1)
 }
 
+// hidraw can queue 63 unread reports. Only the disposable simulated
+// authenticator paces long replies, leaving room for a 90 ms reader stall.
+// Sleeping between sends avoids catch-up bursts when the VM is descheduled.
+fn pace_hid(fixture: bool, reports: usize, index: usize) -> bool {
+    fixture && reports > 63 && index > 0
+}
+
 fn main() {
     let args = parse_args();
     let control = Arc::new(ControlState::new(
@@ -650,6 +657,8 @@ fn main() {
     }
     let mut qualification = LegacyFrame::default();
     let mut legacy = LegacyFrame::default();
+    let fixture_hid = std::env::var("FIDONT_FIXTURE").as_deref() == Ok("1")
+        && args.store_path == std::path::Path::new("/run/fidont-test/store.bin");
     let mut had_connected = hid.is_connected();
     let mut rebind = HidRebind::default();
     control.push_log(format!(
@@ -838,7 +847,11 @@ fn main() {
                     if !out_packets.is_empty() {
                         control.publish_authenticator(&mut ctap, None);
                     }
-                    for send_packet in out_packets {
+                    let report_count = out_packets.len();
+                    for (index, send_packet) in out_packets.into_iter().enumerate() {
+                        if pace_hid(fixture_hid, report_count, index) {
+                            thread::sleep(Duration::from_millis(2));
+                        }
                         if first_resp.is_none() {
                             first_resp = Some(send_packet);
                         }
@@ -2021,4 +2034,13 @@ fn interrupted_initialization_reuses_identity_and_preserves_failed_marker() {
     assert!(initialize_state(&path, &seeds).is_err());
     assert!(marker.exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_large_simulated_hid_transfers_are_paced() {
+    assert!(!pace_hid(false, 1111, 1));
+    assert!(!pace_hid(true, 63, 1));
+    assert!(!pace_hid(true, 158, 0));
+    assert!(pace_hid(true, 64, 1));
+    assert!(pace_hid(true, 158, 157));
 }

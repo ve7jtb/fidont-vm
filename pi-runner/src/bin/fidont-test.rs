@@ -43,6 +43,9 @@ fn short_apdu_continuation() {
     assert!(std::panic::catch_unwind(|| apdu_reply(vec![0], |_| unreachable!())).is_err());
     assert!(std::panic::catch_unwind(|| apdu_reply(vec![0x61, 0], |_| vec![0x61, 0])).is_err());
 }
+#[cfg(any(target_os = "linux", test))]
+#[path = "qualification/hid_rx.rs"]
+mod hid_rx;
 #[cfg(target_os = "linux")]
 #[path = "qualification/usb.rs"]
 mod usb;

@@ -149,10 +149,15 @@ async function run() {
     alwaysUv:false,minPINLength:6,credential:[-35],preview_sign:[],omitted:['PIN excluded']}});
   const summary=el('testSummary').textContent;
   check(summary.includes('Enterprise enabled (none)')&&summary.includes('PIN excluded')&&summary.includes('-35'),'profile result');
-  el('testRunner').value='rust';
-  await runTests('full');
-  await new Promise(resolve=>setTimeout(resolve,10));
-  check(requests.some(([path,opts])=>opts.method==='POST'&&path==='/api/conformance?mode=full&runner=reference&bus=both&profile=current'),'full suite routing');
+  for (const selected of ['rust','reference','both']) {
+    el('testRunner').value=selected;
+    el('testBus').value='hid';
+    const before=requests.length;
+    await runTests('full');
+    await new Promise(resolve=>setTimeout(resolve,10));
+    const starts=requests.slice(before).filter(([,opts])=>opts.method==='POST');
+    check(starts.length===1 && starts[0][0]==='/api/conformance?mode=full&runner='+selected+'&bus=both&profile=current','full suite routing '+selected);
+  }
   renderTests({state:'running',mode:'full',runner:'reference',bus:'both',rows:[row,{...row,status:'skipped'},{...row,status:'failed'}]});
   check(el('testProgress').value===3 && el('testSummary').textContent.includes('1 failed'),'full suite progress');
   const oldSession=final.session;

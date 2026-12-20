@@ -455,7 +455,12 @@ where
                                 engine.handle_ccid_message(&frame, &mut card_handler)
                             };
 
-                            if link_broken || write_bulk_in(&mut eps.ep_in, &reply).is_err() {
+                            let failed=link_broken || write_bulk_in(&mut eps.ep_in, &reply).is_err();
+                            let final_block=msg_type==PC_TO_RDR_XFR_BLOCK && matches!(reply.get(9),Some(0|2));
+                            if failed || (final_block && !reply.get(reply.len().saturating_sub(2)).is_some_and(|&sw|sw==0x61)){
+                                control.negative.written("ccid",!failed && reply.ends_with(&[0x90,0]));
+                            }
+                            if failed {
                                 // USB reset/disable or Bulk IN failure: clear all transaction & session state
                                 // while keeping ep0 (FunctionFS descriptors) open.
                                 reset_usb_session(&mut ep_enabled, &mut accum, &mut engine, &mut card_handler);

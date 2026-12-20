@@ -11,6 +11,7 @@ use std::{
 pub const ROOT: &str = "/run/fidont-negative";
 #[derive(Default)]
 pub struct Negative {
+    session: std::sync::OnceLock<String>,
     pub external: AtomicBool,
     pub fixture: AtomicBool,
     state: Mutex<State>,
@@ -20,7 +21,15 @@ pub struct Negative {
 struct State {
     plan: Option<Plan>,
     count: u64,
+    deliveries: std::collections::VecDeque<Delivery>,
     recent: std::collections::VecDeque<String>,
+}
+struct Delivery {
+    id: u64,
+    bus: String,
+    command: u8,
+    transaction: u64,
+    state: &'static str,
 }
 struct Plan {
     fault: String,
@@ -39,6 +48,10 @@ pub fn on_bus<T>(bus: &'static str, f: impl FnOnce() -> T) -> T {
     })
 }
 impl Negative {
+    pub fn session(&self) -> &str {
+        self.session
+            .get_or_init(|| format!("{:032x}", rand::random::<u128>()))
+    }
     pub fn external(&self) -> bool {
         self.external.load(Ordering::Relaxed)
     }
@@ -109,6 +122,40 @@ impl Negative {
         }
         s
     }
+    pub fn count(&self) -> u64 {
+        self.state().count
+    }
+    pub fn associate(&self, before: u64, bus: &str, transaction: u64) {
+        let mut s = self.state();
+        if let Some(d) = s
+            .deliveries
+            .back_mut()
+            .filter(|d| d.id > before && d.bus == bus && d.state == "generated")
+        {
+            d.transaction = transaction;
+            d.state = if bus == "hid" { "writing" } else { "pending" };
+        }
+    }
+    pub fn ccid_result(&self, id: u64, ready: bool) {
+        for d in &mut self.state().deliveries {
+            if d.bus == "ccid" && d.transaction == id && d.state == "pending" {
+                d.state = if ready { "writing" } else { "cancelled" }
+            }
+        }
+    }
+    pub fn written(&self, bus: &str, ok: bool) {
+        for d in &mut self.state().deliveries {
+            if d.bus == bus && d.state == "writing" {
+                d.state = if ok { "written" } else { "failed" }
+            }
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.state()
+            .deliveries
+            .iter()
+            .any(|d| matches!(d.state, "pending" | "writing" | "generated"))
+    }
     pub fn status(&self) -> String {
         let s = self.state();
         let plan = s
@@ -124,11 +171,27 @@ impl Negative {
             })
             .unwrap_or_default();
         format!(
-            r#"{{"external":{},"armed":"{}","count":{},"history":[{}]}}"#,
+            r#"{{"session":"{}","state":"{}","external":{},"armed":"{}","count":{},"history":[{}],"events":[{}]}}"#,
+            self.session(),
+            if self.external() {
+                "disposable"
+            } else if self.enabled() {
+                "fixture"
+            } else {
+                "original"
+            },
             self.external(),
             plan,
             s.count,
-            s.recent.iter().cloned().collect::<Vec<_>>().join(",")
+            s.recent.iter().cloned().collect::<Vec<_>>().join(","),
+            s.deliveries
+                .iter()
+                .map(|d| format!(
+                    r#"{{"id":{},"bus":"{}","command":{},"transaction":{},"state":"{}"}}"#,
+                    d.id, d.bus, d.command, d.transaction, d.state
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
         )
     }
     fn apply(&self, bus: &str, mut f: impl FnMut(&Plan) -> bool) {
@@ -142,6 +205,17 @@ impl Negative {
         }
         let once = p.until.is_some();
         let event = format!(r#""{} {} {}""#, s.count + 1, bus, p.fault);
+        let entry = Delivery {
+            id: s.count + 1,
+            bus: bus.into(),
+            command: if p.fault == "raw" { 2 } else { 4 },
+            transaction: 0,
+            state: "generated",
+        };
+        if s.deliveries.len() == 20 {
+            s.deliveries.pop_front();
+        }
+        s.deliveries.push_back(entry);
         s.count += 1;
         if s.recent.len() == 20 {
             s.recent.pop_front();
@@ -239,12 +313,60 @@ impl Negative {
     }
 }
 
+fn snapshot(dir: &std::path::Path, config: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut hash = Sha256::new();
+    for path in [
+        dir.join("store.bin"),
+        dir.join("scp_keys.bin"),
+        dir.join("packed_attestation.json"),
+        config.to_owned(),
+    ] {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                hash.update([1]);
+                hash.update(Sha256::digest(bytes));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.ends_with("store.bin") => {
+                hash.update([0])
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hash.finalize().to_vec())
+}
+fn original() -> std::io::Result<Vec<u8>> {
+    snapshot(
+        std::path::Path::new("/var/lib/fidont"),
+        std::path::Path::new("/etc/default/fidont-pi"),
+    )
+}
+fn verify(dir: &std::path::Path, current: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(dir.join("original.sha256"))? != current {
+        return Err(std::io::Error::other("original state changed"));
+    }
+    Ok(())
+}
+
 pub fn external_startup(
     store: &mut std::path::PathBuf,
     scp: &mut Option<std::path::PathBuf>,
     negative: &Negative,
 ) {
     let root = std::path::Path::new(ROOT);
+    if store == std::path::Path::new("/var/lib/fidont/store.bin") {
+        let restoring = root.with_extension("restoring");
+        if restoring.try_exists().expect("check restoration") {
+            assert!(!root.exists() && restoring.symlink_metadata().unwrap().is_dir());
+            verify(&restoring, &original().unwrap()).expect("verify original before restore");
+            std::fs::rename(&restoring, root.with_extension("retired")).expect("finish restore");
+        }
+        for suffix in ["retired", "starting"] {
+            let path = root.with_extension(suffix);
+            if path.try_exists().unwrap() {
+                std::fs::remove_dir_all(path).expect("discard temporary state")
+            }
+        }
+    }
     if store == std::path::Path::new("/var/lib/fidont/store.bin")
         && root.try_exists().expect("check negative session")
     {
@@ -271,17 +393,17 @@ pub fn switch(start: bool) -> std::io::Result<()> {
     {
         return Err(std::io::Error::other("installed service required"));
     }
-    let staging = root.with_extension(format!("transition-{}", std::process::id()));
+    let staging = root.with_extension("starting");
     if start {
         fs::DirBuilder::new().mode(0o700).create(&staging)?;
+        fs::write(staging.join("original.sha256"), original()?)?;
         fs::write(staging.join("store.initialize"), "fresh\n")?;
         fs::rename(staging, root)?;
     } else {
-        fs::rename(root, &staging)?;
-        fs::remove_dir_all(staging)?;
+        verify(root, &original()?)?;
+        fs::rename(root, root.with_extension("restoring"))?;
     }
-    // Restart=always. Exit before another client can operate on the previous store.
-    std::process::exit(0)
+    Ok(())
 }
 #[cfg(not(target_os = "linux"))]
 pub fn switch(_: bool) -> std::io::Result<()> {
@@ -291,6 +413,82 @@ pub fn switch(_: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_stable() {
+        let n = fixture();
+        assert_eq!(n.session(), n.session());
+    }
+    #[test]
+    fn restart_rotates() {
+        assert_ne!(fixture().session(), fixture().session());
+    }
+    #[test]
+    fn original_required() {
+        assert!(
+            snapshot(
+                std::path::Path::new("/nonexistent"),
+                std::path::Path::new("/nonexistent")
+            )
+            .is_err()
+        )
+    }
+    #[test]
+    fn restore_detects_drift() {
+        let dir = std::env::temp_dir().join(fixture().session());
+        std::fs::create_dir(&dir).unwrap();
+        let config = dir.join("config");
+        std::fs::write(dir.join("store.bin"), b"test").unwrap();
+        let before = snapshot(&dir, &config).unwrap();
+        std::fs::write(dir.join("original.sha256"), &before).unwrap();
+        verify(&dir, &before).unwrap();
+        for file in [
+            "store.bin",
+            "config",
+            "scp_keys.bin",
+            "packed_attestation.json",
+        ] {
+            let old = snapshot(&dir, &config).unwrap();
+            std::fs::write(dir.join(file), b"changed").unwrap();
+            let after = snapshot(&dir, &config).unwrap();
+            assert_ne!(old, after);
+            assert!(verify(&dir, &after).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn delivery(bus: &str) -> Negative {
+        let n = fixture();
+        assert!(n.arm("/api/negative?versions&both&once&any", ""));
+        n.info(bus, &mut info());
+        n.associate(0, bus, 9);
+        assert!(n.busy());
+        n
+    }
+    #[test]
+    fn failed_write() {
+        let n = delivery("hid");
+        n.written("hid", false);
+        assert!(n.status().contains("failed"));
+        assert!(!n.busy())
+    }
+    #[test]
+    fn cancelled_ccid() {
+        let n = delivery("ccid");
+        n.ccid_result(9, false);
+        n.written("ccid", true);
+        assert!(n.status().contains("cancelled"))
+    }
+    #[test]
+    fn only_final_matching_write() {
+        let n = delivery("ccid");
+        n.ccid_result(8, true);
+        n.written("ccid", true);
+        assert!(n.busy());
+        n.ccid_result(9, true);
+        n.written("hid", true);
+        assert!(n.busy());
+        n.written("ccid", true);
+        assert!(!n.busy())
+    }
     fn fixture() -> Negative {
         let n = Negative::default();
         n.fixture.store(true, Ordering::Relaxed);

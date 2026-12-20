@@ -6,6 +6,66 @@ extern crate alloc;
 pub mod attestation;
 pub mod attestation_rsa4096_root;
 pub mod ccid;
+pub mod ccid_trace {
+    //! Opt-in digest comparison for disposable dashboard USB fixtures only.
+    use sha2::{Digest, Sha256};
+
+    fn record(stage: &str, request: &[u8], response: &[u8]) -> Option<String> {
+        let op = *request.first()?;
+        if !matches!(op, 1 | 2) || !matches!(stage, "opensk" | "applet" | "helper") {
+            return None;
+        }
+        Some(format!(
+            "ccid-digest {stage} {op} {:x} {:x} {}",
+            Sha256::digest(request),
+            Sha256::digest(response),
+            response.len()
+        ))
+    }
+
+    pub fn trace(stage: &str, request: &[u8], response: &[u8]) {
+        if [
+            "FIDONT_CCID_TRACE",
+            "FIDONT_FIXTURE",
+            "FIDONT_DASHBOARD_JOB",
+        ]
+        .iter()
+        .all(|name| std::env::var(name).as_deref() == Ok("1"))
+            && let Some(line) = record(stage, request, response)
+        {
+            eprintln!("{line}");
+        }
+    }
+    #[test]
+    fn trace_has_only_digests_and_framing() {
+        let request = b"\x02test-credential";
+        let response = b"\0test-signature";
+        let a = record("opensk", request, response).unwrap();
+        let b = record("helper", request, response).unwrap();
+        assert_eq!(a.replace("opensk", "helper"), b);
+        assert!(!a.contains("test-"));
+        let fields: Vec<_> = a.split_whitespace().collect();
+        assert_eq!(fields.len(), 6);
+        assert_eq!(fields[2], "2");
+        assert_eq!(fields[3].len(), 64);
+        assert_eq!(fields[4].len(), 64);
+        assert_eq!(fields[5], response.len().to_string());
+        assert_ne!(
+            Some(a.clone()),
+            record("opensk", request, b"\0test-signaturr")
+        );
+        assert_ne!(Some(a), record("opensk", b"\x02test-credentiaL", response));
+    }
+
+    #[test]
+    fn exclude_pin_management_and_unknown_operations() {
+        assert!(record("helper", &[], &[]).is_none());
+        assert!(record("other", &[2], &[]).is_none());
+        for op in 0..=255 {
+            assert_eq!(record("applet", &[op], &[]).is_some(), matches!(op, 1 | 2));
+        }
+    }
+}
 pub mod control;
 pub mod signature_test;
 pub mod negative;

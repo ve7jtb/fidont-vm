@@ -2,12 +2,13 @@
 set -eEuo pipefail
 export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-# Run as the build user. Only image mounting and optional deployment use sudo.
+# Run as the build user on Touchly2 or an ARM64 Linux UTM guest. Only image mounting and optional deployment use sudo.
 builder=$(realpath "${BASH_SOURCE[0]}")
 root="$HOME/fidont-builds"
 keep_intermediates=false
 public_tests=
 deploy=false
+mac_utm=false
 images=true
 native_only=false
 allow_unverified_base=false
@@ -16,6 +17,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --public-tests) public_tests=$(realpath "${2:?Node distribution directory required}"); shift ;;
     --keep-intermediates) keep_intermediates=true ;;
+    --mac-utm) mac_utm=true ;;
     --deploy) deploy=true ;;
     --native-only) native_only=true; images=false ;;
     --binaries-only) images=false ;;
@@ -25,9 +27,41 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+# Keep host selection independent of the target architecture.
+if $mac_utm; then
+  if $deploy || $allow_unverified_base; then
+    echo "Mac UTM builds require verified inputs and cannot deploy" >&2
+    exit 2
+  fi
+  if [[ $(uname -sm) != "Linux aarch64" ]]; then
+    echo "Run --mac-utm inside an ARM64 Linux guest" >&2
+    exit 2
+  fi
+  if $images && [[ -z $public_tests ]]; then
+    public_tests="$root/runtime"
+  fi
+fi
 if [[ $# != 1 || ! -f "$1" || $EUID == 0 ]]; then
-  echo "Usage: $0 [--deploy] [--public-tests NODE_DIR] [--keep-intermediates] [--native-only|--binaries-only] [--allow-unverified-base] SOURCE.tar.gz (as build user)" >&2
+  echo "Usage: $0 [--deploy | --mac-utm] [--public-tests NODE_DIR] [--keep-intermediates] [--native-only|--binaries-only] [--allow-unverified-base] SOURCE.tar.gz (as build user)" >&2
   exit 2
+fi
+if $mac_utm; then
+  umask 077
+  tools=(rustup cargo gcc strip)
+  if ! $native_only; then tools+=(x86_64-linux-gnu-gcc x86_64-linux-gnu-strip); fi
+  if $images; then
+    tools+=(losetup qemu-img sfdisk mcopy mkfs.vfat mke2fs xz)
+    for cpu in arm64 x64; do
+      runtime="$public_tests/node-v24.22.0-linux-$cpu"
+      if [[ ! -x "$runtime/bin/node" || ! -s "$runtime.tar.xz" ]]; then
+        echo "Missing Linux Node runtime or license archive: $runtime" >&2
+        exit 1
+      fi
+    done
+  fi
+  for tool in "${tools[@]}"; do
+    command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
+  done
 fi
 mkdir -p "$root"/{runs,cache,inputs}
 exec 9>"$root/build.lock"

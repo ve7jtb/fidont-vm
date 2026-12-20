@@ -657,6 +657,8 @@ fn main() {
         });
     }
     let mut qualification = LegacyFrame::default();
+    let mut negative_frame=LegacyFrame::default();
+    let mut negative_opcode=0;
     let mut legacy = LegacyFrame::default();
     let fixture_hid = std::env::var("FIDONT_FIXTURE").as_deref() == Ok("1")
         && args.store_path == std::path::Path::new("/run/fidont-test/store.bin");
@@ -755,6 +757,7 @@ fn main() {
             }
             control.disconnect_legacy_hid();
             qualification = LegacyFrame::default();
+            negative_frame=LegacyFrame::default();
             legacy = LegacyFrame::default();
             control.hid_connected.store(false, Ordering::Relaxed);
             match hid.reconnect() {
@@ -823,11 +826,17 @@ fn main() {
                     if control.qualifying() && qualification.complete_for(&packet, true) {
                         control.bind_qualification(Some((PresenceOwner::Hid, qualification.digest())));
                     }
+                    let negative=&control.negative;
+                    let before=negative.count();
+                    if packet[4]&0x80!=0 {negative_opcode=packet[7];}
+                    let assertion=negative.enabled() && negative_frame.complete_for(&packet,true) && negative_opcode==2;
                     let mut out_packets: Vec<[u8; 64]> =
                         hid.with_processing(&packet, &control.waiting_for_up, || {
-                            fidont_pi::negative::on_bus("hid", || ctap.process_hid_packet(&packet, Transport::MainHid).collect())
+                            fidont_pi::negative::on_bus(if assertion{"hid"}else{""}, || ctap.process_hid_packet(&packet, Transport::MainHid).collect())
                         });
-                    control.negative.hid(&packet,&mut out_packets);
+                    negative.hid(&packet,&mut out_packets);
+                    negative.associate(before,"hid",u32::from_be_bytes(packet[..4].try_into().unwrap()) as u64);
+                    let mut sent=false;
                     control.bind_qualification(None);
                     if out_packets.first().is_some_and(|p| p[4] == 0x83) {
                         if matches!(decision, Some(UpDecision::Decline | UpDecision::Cancel)) {
@@ -863,9 +872,12 @@ fn main() {
                             .is_err()
                         {
                             control.push_log("[fidont-pi] HID send error; will reconnect");
+                            sent=false;
                             break;
                         }
+                        sent=true;
                     }
+                    negative.written("hid",sent);
                 }
 
                 if let Some(resp0) = first_resp {

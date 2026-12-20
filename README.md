@@ -323,6 +323,28 @@ cd fidont-tools
 
 ---
 
+## Building in an ARM64 Linux UTM guest on a Mac
+
+Keep the UTM disk on persistent storage. The Linux user owns
+`~/fidont-builds` inside that disk. Use separate directories for public
+outputs and private test images. Keep hardware credentials out of both.
+
+Install the pinned Rust toolchain and both GNU Linux targets from
+`pi-runner/rust-toolchain.toml`. Ubuntu also needs build-essential, Python
+3.11 or newer, gcc-x86-64-linux-gnu, libc6-dev-amd64-cross, qemu-utils,
+mtools, dosfstools, e2fsprogs, fdisk, util-linux and xz-utils.
+Place both trusted qcow2 base images and BASE_IMAGES.sha256 in inputs/.
+Put the Linux arm64 and x64 Node 24.22.0 archives and their extracted
+directories in runtime/. Use the matching builder and source bundle as below.
+
+```bash
+cd ~/fidont-builds
+bin/build-touchly2.sh --mac-utm inputs/fidont-pi-bundle.tar.gz
+```
+
+The UTM option includes public Rust tests by default, requires verified
+base images and rejects deployment. The ordinary Touchly2 invocation is unchanged.
+
 ## Building on Touchly2
 
 Run the persistent builder as the build user on Touchly2. Pass the new vendored

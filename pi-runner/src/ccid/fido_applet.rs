@@ -97,8 +97,12 @@ impl CtapSmartCardDispatcher {
             use sha2::Digest;
             control.bind_qualification(Some((PresenceOwner::Ccid(id), sha2::Sha256::digest(&data).into())));
         }
-        let mut response = crate::negative::on_bus("ccid", || guard.process_apdu_cbor(data));
+        let before=control.negative.count();
+        let mut response = crate::negative::on_bus(if data.first()==Some(&2){"ccid"}else{""}, || guard.process_apdu_cbor(data));
+        crate::ccid_trace::trace("opensk", data, &response);
         if data == [4] { control.negative.info("ccid",&mut response); }
+        control.negative.associate(before,"ccid",id);
+        crate::ccid_trace::trace("applet", data, &response);
         control.bind_qualification(None);
         guard.env().user_presence().owner = PresenceOwner::Hid;
         control.finish_ccid(id);
@@ -110,6 +114,7 @@ impl CtapSmartCardDispatcher {
     fn poll_request(&mut self, request: PendingRequest, timeout: Duration) -> (Vec<u8>, u16) {
         match request.response.recv_timeout(timeout) {
             Ok(resp) => {
+                self.control.negative.ccid_result(request.id,true);
                 self.finish_ctap_log(
                     &request.label,
                     &resp,
@@ -134,11 +139,13 @@ impl CtapSmartCardDispatcher {
     }
 
     fn cancel_pending_async(&mut self) {
+        self.control.negative.written("ccid",false);
         if let Some(request) = self.pending_async.take() {
             self.control.finish_ccid(request.id);
             // The session is gone. Allow a touch wait to unwind, but never
             // hold USB reset indefinitely for work already past approval.
             let _ = request.response.recv_timeout(Duration::from_millis(150));
+            self.control.negative.ccid_result(request.id,false);
         }
         self.control.end_up_wait(PresenceOwner::CcidU2f);
     }
@@ -317,7 +324,7 @@ impl CtapSmartCardDispatcher {
                     let result = Self::run_cbor(&ctap, &control, id, &data);
                     // Completion permits an immediate drop and reopen of the store.
                     drop(ctap);
-                    let _ = tx.send(result);
+                    if tx.send(result).is_err(){control.negative.ccid_result(id,false);}
                 });
                 return self.poll_request(
                     PendingRequest {
@@ -331,6 +338,7 @@ impl CtapSmartCardDispatcher {
             }
 
             let resp = Self::run_cbor(&self.ctap, &self.control, id, &data);
+            self.control.negative.ccid_result(id,true);
             self.finish_ctap_log(&label, &resp, started.elapsed().as_secs_f64() * 1000.0);
             return (resp, sw::SUCCESS);
         }

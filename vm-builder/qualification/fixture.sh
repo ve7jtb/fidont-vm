@@ -299,7 +299,7 @@ if [[ $mode == boot-* ]]; then
     rm -f "$state"/{scp_keys.bin,store.bin}
 fi
 if [[ $mode == neg* ]]; then
-    [[ $dashboard == 1 && -z $suffix ]]
+    [[ $dashboard == 1 ]]
     export FIDONT_NEGATIVE_FIXTURE=1
     buses="hid ccid"
     if [[ $FIDONT_TEST_BUS != both ]]; then buses=$FIDONT_TEST_BUS; fi
@@ -309,17 +309,22 @@ if [[ $mode == neg* ]]; then
     for runner in $runners; do
         for bus in $buses; do
             for fault in $faults; do
-                for attempt in baseline injected recovery; do
+                "$gadget" local-test composite
+                start_profile
+                for attempt in baseline injected automatic repeat repeated clear restart; do
+                    if [[ $attempt == restart ]]; then
+                        stop_candidate
+                        "$gadget" local-test composite
+                        launch
+                    fi
                     phase="$runner $bus $fault $attempt"
                     echo "$phase" > "$report/phase"
                     console_phase "$runner" "$bus $fault $attempt"
-                    "$gadget" local-test composite
-                    start_profile
-                    timeout 120 ./node dashboard.cjs negative-step "$runner" "$bus" "$fault" "$attempt" "$metadata"
-                    stop_candidate
-                    rm -f "$state"/{pid,scp_keys.bin,store.bin,packed_attestation.json}
-                    echo "$FIDONT_SESSION $phase" >> "$report/negative"
+                    result=$(timeout 120 ./node dashboard.cjs negative-step "$runner" "$bus" "$fault" "$attempt" "$metadata")
+                    if [[ $result == blocked ]]; then console_phase "$runner" "$bus $fault blocked"; break; fi
                 done
+                stop_candidate
+                rm -f "$state"/{pid,scp_keys.bin,store.bin,packed_attestation.json}
             done
         done
     done

@@ -121,7 +121,7 @@ async function run() {
   const negativeRequests=[];
   window.fetch=async(url,opts)=>{
     negativeRequests.push([url,opts]);
-    return result({external:true,armed:'raw hid once',history:['<b>response</b>'],count:1});
+    return result({session:'a'.repeat(32),external:true,armed:'raw hid once',history:['<b>response</b>'],count:1});
   };
   showNegative();
   await negRefresh();
@@ -141,6 +141,15 @@ async function run() {
   await negPost('repeat');
   const last=negativeRequests.filter(([,o])=>o.method==='POST').pop();
   check(last[0]==='/api/negative?versions&ccid&repeat&any'&&!last[1].headers['X-FIDOnt-RP'],'clear stale filters');
+  check(options.headers['X-FIDOnt-Session']==='a'.repeat(32),'session token');
+  window.fetch=()=>new Promise(resolve=>finish=resolve);
+  const stale=negRefresh();
+  window.fetch=async()=>{throw Error('offline')};
+  await negRefresh();
+  check(el('negStart').hidden&&el('negLive').hidden&&el('negAll').disabled,'unknown status');
+  finish(result({session:'b'.repeat(32),external:true,history:[]}));
+  await stale;
+  check(el('negLive').hidden&&!negSession,'ignore late response');
   window.fetch=ordinaryFetch;
   showTests(true);
   await new Promise(resolve=>setTimeout(resolve,10));

@@ -58,6 +58,8 @@ function consoleLines(session){
     return records.slice(0,8192).map(formatEvent).filter(Boolean);
 }
 function formatEvent(record){
+    const neg=/^(\d\d:\d\d:\d\d\.\d{3}Z) runner (rust|reference) (hid|ccid) (raw|versions|aaguid) (baseline|injected|automatic|repeat|repeated|clear|restart|blocked)$/.exec(record);
+    if(neg)return neg[1]+' [negative] '+neg.slice(2).join(' · ');
     const daemon={ready:'Authenticator ready',presence:'User presence auto-approved',declined:'Presence declined',
         cancelled:'Presence cancelled','hid-error':'HID send error',reconnected:'USB reconnected'};
     const m=/^(\d\d:\d\d:\d\d\.\d{3}Z) daemon (ready|presence|declined|cancelled|hid-error|reconnected)$/.exec(record);
@@ -164,7 +166,7 @@ function singleFull(data,final,name){
     const partial=parse('/run/fidont-test/partial');
     if(!receipt&&Array.isArray(partial)&&Number.isInteger(r.offset)&&r.offset>=0&&
         partial.every((x,i)=>x&&x.id===ids[r.offset+i]))r.rows.splice(r.offset,partial.length,...partial);
-    const reasons=['BLE unavailable','Suite precondition','Interactive selection','Assertion','Execution','Missing runtime binding','Type error','Incomplete group','Group timeout','Group interrupted'];
+    const reasons=['BLE unavailable','Suite precondition','Interactive selection','Assertion','Execution','Missing runtime binding','Type error','Incomplete group','Group timeout','Group interrupted','Retry invalidates qualification'];
     for(const row of r.rows){
         if(!['passed','failed','running','pending','skipped'].includes(row.status)||
            (row.reason!==undefined&&!reasons.includes(row.reason)&&
@@ -191,11 +193,30 @@ function singleFull(data,final,name){
     return receipt?.ok===true && auditGroups(data,r,ids) && r.hooks?.length===0 && data.rows.some(x=>x.status==='passed') &&
         data.rows.every(x=>x.status==='passed'||(x.status==='skipped'&&['BLE unavailable','Suite precondition','Interactive selection'].includes(x.reason)));
 }
+const stages=['baseline','injected','automatic','repeat','repeated','clear','restart'];
+function scenario(fault){
+    if(build.rust_only)return {version:1,id:'public-'+fault};
+    const map=require('./correlation.json');
+    const ref=map.negative.scenarios[fault];
+    assert.equal(map.negative.version,1);
+    const source=map.records.find(r=>r.rustId===ref.rustId);
+    for(const k of ['id','definition','handlerHash','operation'])assert.equal(source[k],ref[k]);
+    assert.equal(ref.operation,fault==='raw'?'Op::AssertionResponse(4)':'Op::Extra("Metadata-Stmt-1",32)');
+    return {version:1,...ref};
+}
+function expectedStep(session,name,b,fault,step,daemon,transaction=null){
+    const i=stages.indexOf(step);
+    const injected=[1,3,4].includes(i);
+    return {session,name,b,fault,step,daemon,transaction,scenario:scenario(fault),
+        count:[0,1,1,2,3,3,0][i],command:fault==='raw'?2:4,
+        verdict:injected?'rejected':'accepted',reason:injected?({raw:'ES256 encoding',aaguid:'missing AAGUID',versions:'missing versions'})[fault]:'clean',
+        helper:'ok',delivery:injected?'written':'unchanged'};
+}
 function summary(final,restored){
     const session=requested;
     const data={session,profile,runner,bus,mode,arch:build.arch,source:build.source_sha256,reference:build.reference,
         vm:build.fidont_commit,opensk:build.opensk_commit,referenceHash:build.files['reference.cjs'],
-        nativeHash:mode==='full'&&build.files['fidont-native-cases']||build.files['fidont-test'],development:build.source_dirty||!!build.reference_dirty,
+        nativeHash:(mode==='full'||mode.startsWith('neg'))&&build.files['fidont-native-cases']||build.files['fidont-test'],development:build.source_dirty||!!build.reference_dirty,
         sharedDriver:build.rust_only?'Rust checks over simulated USB. Node coordinates the isolated fixture.':'Node coordinates lifecycle restarts, discovery and metadata comparisons',
         started:Number(read(saved+'.started'))*1000,
         state:'running',phase:'Preparing simulated USB',rows:[],console:consoleLines(session)};
@@ -231,25 +252,41 @@ function summary(final,restored){
     let complete=true;
     if(mode.startsWith('neg')){
         const lines=read(dir+'negative').split('\n').filter(Boolean);
-        const expected=[];
+        let cursor=0;
         const faults=mode==='negative'?['versions','aaguid','raw']:[mode.slice(3)];
         data.negative=true;
+        const seen=new Set();
         for(const name of names)for(const b of bus==='both'?['hid','ccid']:[bus])for(const fault of faults){
             const id=b+' · '+({versions:'Missing versions',aaguid:'Missing AAGUID',raw:'Raw ES256 assertion'})[fault];
-            const phases=['baseline','injected','recovery'];
-            const attempts=phases.map(step=>{
-                const line=[session,name,b,fault,step].join(' ');
-                expected.push(line);
-                return lines[expected.length-1]===line;
-            });
-            const ok=attempts.every(Boolean);
-            const failed=phase.startsWith([name,b,fault].join(' ')+' ')&&final&&!ok;
-            data.rows.push({runner:name,id,status:ok?'passed':failed?'failed':'pending',
-                reason:ok?'Detected · clean recovery':failed?'Invalid or missed at '+phase.split(' ').at(-1):'',
-                baseline:attempts[0]?'passed':'unverified',injected:attempts[1]?'rejected as expected':'unverified',
-                recovery:attempts[2]?'passed':'unverified'});
+            const blocked=fault==='raw'&&limited;
+            let reason=blocked?'BLOCKED · ES256 disabled or UV required':'',first;
+            const receipts=[];
+            if(!blocked)for(const step of stages){
+                let record;
+                try{
+                    record=JSON.parse(lines[cursor++]);
+                    const token=record.daemon;
+                    assert(/^[0-9a-f]{32}$/.test(token));
+                    if(step==='baseline'||step==='restart'){
+                        assert(!seen.has(token));seen.add(token);
+                        if(!first)first=token;
+                    }else assert.equal(token,first);
+                    const expected=expectedStep(session,name,b,fault,step,token,record.transaction);
+                    if(expected.verdict==='rejected')assert(Number.isSafeInteger(record.transaction)&&record.transaction>=0);
+                    else assert.equal(record.transaction,null);
+                    assert.deepEqual(record,expected);
+                    receipts.push(expected);
+                }catch{
+                    const category=['MISSED','WRONG FAILURE','RECOVERY FAILED'].includes(record?.outcome)?record.outcome:'INVALID';
+                    if(!reason&&final)reason=category+' · '+step;
+                }
+            }
+            const ok=receipts.length===stages.length;
+            if(!ok)complete=false;
+            data.rows.push({runner:name,id,status:ok?'passed':blocked?'skipped':final?'failed':'pending',
+                reason:ok?'DETECTED · clean recovery':reason,receipts});
         }
-        complete=expected.length>0&&expected.length===lines.length&&expected.every((line,i)=>line===lines[i]);
+        complete=complete&&cursor>0&&cursor===lines.length;
     }else if(mode==='full')complete=fullRows(data,final);
     else for(const name of names){
         const groups=[name];
@@ -300,7 +337,9 @@ function summary(final,restored){
         if(cancelled&&restored){data.state='cancelled';data.phase='Cancelled · USB and original store verified';return data}
     }
     if(final&&restored){
-        if(process.env.SERVICE_RESULT==='success'&&data.fixture==='passed'&&data.cleanup){
+        if(data.negative&&data.cleanup&&data.rows.some(r=>r.status==='skipped')&&data.rows.every(r=>r.status!=='failed')){
+            data.phase='BLOCKED · Some controls require ES256 without mandatory UV · Original store verified';
+        }else if(process.env.SERVICE_RESULT==='success'&&data.fixture==='passed'&&data.cleanup){
             data.state='passed';
             data.phase=(data.negative?'Negative controls detected · ':'')+'USB restored · Original store verified';
         } else data.phase='Failed during '+(phase||'setup')+' · Original store verified';
@@ -327,29 +366,63 @@ async function main(){
     case 'negative-step': {
         const [name,b,fault,attempt,metadata]=process.argv.slice(3);
         assert(mode.startsWith('neg')&&names.includes(name)&&['hid','ccid'].includes(b));
-        assert(['raw','versions','aaguid'].includes(fault)&&['baseline','injected','recovery'].includes(attempt));
+        assert(['raw','versions','aaguid'].includes(fault)&&stages.includes(attempt));
+        const config=JSON.parse(read(saved+'.profile'));
+        assert.equal(config.session,requested);
+        if(fault==='raw'&&(config.alwaysUv||config.credential.includes(-7))){console.log('blocked');return}
         const base='http://127.0.0.1:18088';
         const api=async(path,method='GET')=>{
             const r=await fetch(base+'/api/'+path,{method,headers:{Origin:base,'X-FIDOnt-Test':'negative'},signal:AbortSignal.timeout(12000)});
             assert.equal(r.status,200);
             return r.json();
         };
-        const injected=attempt==='injected';
         const clean=await api('negative');
-        assert(!clean.external&&!clean.armed&&clean.count===0);
-        fs.writeFileSync('/run/fidont-test/live.json',JSON.stringify(await api('metadata')));
-        if(injected)assert((await api('negative?'+fault+'&'+b+'&once&'+(fault==='raw'?'es256':'any'),'POST')).armed);
-        const probe=injected?fault:fault==='raw'?'clean':'info';
-        const exec=require('node:child_process').execFileSync;
-        const options={encoding:'utf8',timeout:90000};
-        if(name==='rust')assert.equal(exec('./fidont-test',['negative-'+probe,b],options).trim(),'verified');
-        else {
-            const r=JSON.parse(exec('./node',['reference.cjs','negative',metadata,b,probe],options));
-            assert(r.ok&&r.probe===probe&&r.session===requested);
+        const receipt=expectedStep(requested,name,b,fault,attempt,clean.session);
+        const injected=receipt.verdict==='rejected';
+        const repeat=fault+' '+b+' repeat';
+        let outcome='INVALID';
+        try{
+            assert.equal(clean.state,'fixture');
+            assert.equal(clean.count,receipt.count-Number(injected));
+            assert.equal(clean.armed,['repeated','clear'].includes(attempt)?repeat:'');
+            fs.writeFileSync('/run/fidont-test/live.json',JSON.stringify(await api('metadata')));
+            if(['injected','repeat'].includes(attempt)){
+                const kind=attempt==='repeat'?'repeat':'once';
+                assert.equal((await api('negative?'+fault+'&'+b+'&'+kind+'&'+(fault==='raw'?'es256':'any'),'POST')).armed,fault+' '+b+' '+kind);
+            }
+            if(attempt==='clear')assert.equal((await api('negative?clear','POST')).armed,'');
+            const probe=injected?fault:fault==='raw'?'clean':'info';
+            const rust=name==='rust';
+            const args=rust?['negative-'+probe,b]:['reference.cjs','negative',metadata,b,probe];
+            const env={...process.env};
+            if(rust&&!build.rust_only)env.FIDONT_NATIVE_PROBE='1';
+            const child=require('node:child_process').spawnSync(rust?'./fidont-test':'./node',args,{encoding:'utf8',timeout:90000,env});
+            const after=await api('negative');
+            assert.equal(after.session,clean.session);
+            assert(!child.error&&!child.signal);
+            if(child.status!==0){
+                if(child.status===20)outcome=injected?'MISSED':'RECOVERY FAILED';
+                if(child.status===21)outcome=injected?'WRONG FAILURE':attempt==='baseline'?'INVALID':'RECOVERY FAILED';
+                throw Error('probe failed');
+            }
+            if(rust)assert.equal(child.stdout.trim(),'verified');
+            else {
+                const r=JSON.parse(child.stdout);
+                assert(r.ok&&r.probe===probe&&r.session===requested);
+            }
+            assert.equal(after.armed,['repeat','repeated'].includes(attempt)?repeat:'');
+            assert.equal(after.count,receipt.count);
+            assert.equal(after.events.length,receipt.count);
+            for(const [i,e] of after.events.entries()){
+                assert(e.id===i+1&&e.bus===b&&e.command===receipt.command&&e.state==='written');
+                assert.equal(after.history[i],[i+1,b,fault].join(' '));
+            }
+            if(injected)receipt.transaction=after.events.at(-1).transaction;
+            fs.appendFileSync(dir+'negative',JSON.stringify(receipt)+'\n');
+        }catch{
+            fs.appendFileSync(dir+'negative',JSON.stringify({session:requested,name,b,fault,step:attempt,outcome})+'\n');
+            throw Error('negative step '+outcome);
         }
-        const after=await api('negative');
-        assert(!after.armed&&after.count===Number(injected));
-        assert.deepEqual(after.history,injected?['1 '+b+' '+fault]:[]);
         return;
     }
     case 'check':
@@ -408,4 +481,4 @@ async function main(){
     }
 }
 if(require.main===module) main().catch(e=>{console.error(e);process.exitCode=1});
-module.exports={verifyMatrix,cases,summary,formatEvent,consoleLines};
+module.exports={expectedStep,stages,scenario,verifyMatrix,cases,summary,formatEvent,consoleLines};

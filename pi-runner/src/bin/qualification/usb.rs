@@ -99,6 +99,9 @@ fn trace_command(bus: &str, data: &[u8], send: impl FnOnce() -> Vec<u8>) -> Vec<
     test_console(&format!("{bus} tx {command} {}", data.len()));
     let start = Instant::now();
     let reply = send();
+    if bus == "CCID" {
+        fidont_pi::ccid_trace::trace("helper", data, &reply);
+    }
     let status = reply.first().copied().map(u16::from).unwrap_or(256);
     test_console(&format!("{bus} rx {command} {status} {} {}", reply.len(), start.elapsed().as_millis()));
     reply
@@ -140,22 +143,31 @@ struct Bulk {
     timeout: u32,
     buf: *mut u8,
 }
-fn bulk(f: &File, ep: u32, b: &mut [u8], end: Instant) -> usize {
+fn bulk(
+    f: &File,
+    ep: u32,
+    b: &mut [u8],
+    deadline: &super::ccid_time::Deadline,
+    seq: u8,
+    received: usize,
+) -> usize {
+    let phase = if ep == 7 { "write" } else { "read" };
     let mut req = Bulk {
         ep,
         len: b.len() as u32,
-        timeout: end
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .clamp(1, 45000) as u32,
+        timeout: deadline.timeout(phase, seq, received),
         buf: b.as_mut_ptr(),
     };
     // USBDEVFS_BULK. The slice remains live for the synchronous ioctl.
     let n = unsafe { libc::ioctl(f.as_raw_fd(), 0xc0185502 as libc::c_ulong, &mut req) };
-    assert!(
-        n >= 0,
-        "CCID bulk ep {ep:#x}: {}",
-        std::io::Error::last_os_error()
+    if n < 0 {
+        let error = std::io::Error::last_os_error();
+        deadline.fail(phase, seq, received, &format!("bulk error {error}"));
+    }
+    deadline.timeout(
+        if ep == 7 { "written" } else { "received" },
+        seq,
+        received + n as usize,
     );
     n as usize
 }
@@ -219,9 +231,9 @@ fn fragments() {
 }
 fn ccid_exchange(f: &File, data: &[u8], pair: bool, apdus: bool) -> Vec<u8> {
     let mut seq = 0u8;
-    let end = Instant::now() + Duration::from_secs(45);
+    let deadline = super::ccid_time::Deadline::new();
     let mut transfer = |cmd: u8, data: &[u8]| {
-        assert!(Instant::now() < end, "CCID exchange deadline");
+        deadline.timeout("before-transfer", seq.wrapping_add(1), 0);
         seq = seq.wrapping_add(1);
         let mut b = vec![cmd];
         b.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -229,13 +241,12 @@ fn ccid_exchange(f: &File, data: &[u8], pair: bool, apdus: bool) -> Vec<u8> {
         b.extend_from_slice(data);
         let start = Instant::now();
 
-        assert_eq!(bulk(f, 7, &mut b, end), b.len());
+        assert_eq!(bulk(f, 7, &mut b, &deadline, seq, 0), b.len());
         b.resize(65548, 0);
         loop {
             let mut n = 0;
             loop {
-                assert!(Instant::now() < end, "CCID deadline seq={seq} read={n}");
-                let received = bulk(f, 0x86, &mut b[n..], end);
+                let received = bulk(f, 0x86, &mut b[n..], &deadline, seq, n);
                 assert!(received > 0, "empty CCID fragment");
                 n += received;
                 if complete(&b[..n], seq) {

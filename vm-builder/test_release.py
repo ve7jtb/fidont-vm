@@ -19,6 +19,37 @@ spec.loader.exec_module(pkg)
 from release_provenance import source_digest, source_files, verify_algorithms, PROFILE, bundle_inventory, file_record
 
 
+class CcidTraceTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("compare", ROOT / "vm-builder/qualification/compare.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.check = module.compare_ccid
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.daemon = self.directory / "daemon.hashes"
+        self.host = self.directory / "helper.hashes"
+        self.records = [f"ccid-digest {{}} {i} {'a'*64} {str(i)*64} 566\n" for i in (1, 2)]
+        self.daemon.write_text("".join(r.format(s) for r in self.records for s in ("opensk", "applet")))
+        self.host.write_text("".join(r.format(s) for r in self.records for s in ("helper", "runner")))
+
+    def test_complete_comparison(self):
+        self.assertEqual(self.check(self.directory, 2), {"exchanges": 2, "runner": 2})
+
+    def test_same_length_corruption(self):
+        self.host.write_text(self.host.read_text().replace("1"*64, "b"*64, 1))
+        with self.assertRaisesRegex(ValueError, "helper"):
+            self.check(self.directory, 2)
+
+    def test_missing_or_reordered(self):
+        lines = self.host.read_text().splitlines(keepends=True)
+        for variant in (lines[:-1], lines[2:] + lines[:2], [], lines + lines):
+            self.host.write_text("".join(variant))
+            with self.assertRaises(ValueError):
+                self.check(self.directory, 2)
+
+
 class ReleaseTests(unittest.TestCase):
     def test_single_image_builder(self):
         self.assertFalse((ROOT / "pi-runner/utm/build-utm-image.sh").exists())

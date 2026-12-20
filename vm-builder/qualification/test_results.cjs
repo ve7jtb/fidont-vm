@@ -161,17 +161,32 @@ for(const mode of ['negative','negversions','negaaguid','negraw']){
         [dir+'status']:'passed',[dir+'usb.log']:'disconnect=3\nunexpected=0',
         [dir+'cleanup.log']:'daemon=stopped\ngadget=removed\nfunctionfs=unmounted\nstore=preserved\ntemporary=removed'};
     const context={exports:{}};
-    const fake=n=>n==='node:fs'?{readFileSync:p=>files[p]||''}:n==='./build.json'?{arch:'arm64',files:{}}:require(n);
+    const fake=n=>n==='node:fs'?{readFileSync:p=>files[p]||''}:n==='./build.json'?{arch:'arm64',files:{},rust_only:true}:require(n);
     new Function('module','require','process',code)(context,fake,{env:{SERVICE_RESULT:'success'}});
     const records=[];
     for(const runner of ['rust','reference'])for(const bus of ['hid','ccid'])
         for(const fault of mode==='negative'?['versions','aaguid','raw']:[mode.slice(3)])
-            for(const phase of ['baseline','injected','recovery'])records.push([session,runner,bus,fault,phase].join(' '));
+            for(const step of context.exports.stages){
+                const daemon=(Math.floor(records.length/7)*2+Number(step==='restart')).toString(16).padStart(32,'0');
+                records.push(JSON.stringify(context.exports.expectedStep(session,runner,bus,fault,step,daemon,["injected","repeat","repeated"].includes(step)?42:null)));
+            }
     const run=(lines,restored=true)=>{files[dir+'negative']=lines.join('\n');return context.exports.summary(true,restored)};
     assert.equal(run(records).state,'passed');
-    assert.equal(run(records).rows.length,records.length/3);
+    assert.equal(run(records).rows.length,records.length/7);
     assert.equal(run(records,false).state,'failed');
+    for(const [at,field,bad] of [[1,'daemon','f'.repeat(32)],[6,'daemon','0'.repeat(32)],[4,'count',2],
+            [1,'transaction',null],[1,'helper','retry'],[1,'delivery','generated'],[2,'verdict','rejected'],[1,'scenario',{}],[1,'reason','other']]){
+        const altered=records.slice();
+        altered[at]=JSON.stringify({...JSON.parse(records[at]),[field]:bad});
+        assert.equal(run(altered).state,'failed');
+    }
+    const event='01:23:45.678Z runner rust ccid raw repeat';
+    assert(context.exports.formatEvent(event).includes('repeat'));
+    assert.equal(context.exports.formatEvent(event+' secret'),null);
+    files['/run/fidont-dashboard-restore.profile']=JSON.stringify({session,alwaysUv:true,credential:[]});
+    if(['negative','negraw'].includes(mode))assert(run(records).rows.some(r=>r.reason.startsWith('BLOCKED')));
+    delete files['/run/fidont-dashboard-restore.profile'];
     for(const bad of [[],records.slice(1),records.slice(0,-1),records.toReversed(),records.concat(records),
-        records.map(x=>x.replace(session,'stale')),records.filter(x=>!x.endsWith('injected'))])
+        records.map(x=>x.replace(session,'stale')),records.filter(x=>!x.includes('injected'))])
         assert.equal(run(bad).state,'failed');
 }

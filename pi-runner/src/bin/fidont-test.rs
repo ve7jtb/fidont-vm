@@ -2,6 +2,108 @@
 extern crate alloc;
 #[path = "qualification/profile.rs"]
 mod settings;
+// One budget covers activation, selection, keepalives, fragments and continuations.
+// Never replay a credential operation after an ambiguous USB timeout.
+#[cfg(any(target_os = "linux", test))]
+mod ccid_time {
+    use std::time::{Duration, Instant, SystemTime};
+
+    pub const LIMIT: Duration = Duration::from_secs(45);
+    pub struct Deadline {
+        start: Instant,
+        wall: SystemTime,
+    }
+    impl Deadline {
+        pub fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                wall: SystemTime::now(),
+            }
+        }
+
+        fn remaining(&self, now: Instant) -> Option<Duration> {
+            let elapsed = now.checked_duration_since(self.start)?;
+            LIMIT.checked_sub(elapsed).filter(|left| !left.is_zero())
+        }
+
+        fn millis(left: Duration) -> u32 {
+            // USBDEVFS_BULK treats zero as unlimited.
+            left.as_nanos().div_ceil(1_000_000) as u32
+        }
+
+        pub fn timeout(&self, phase: &str, seq: u8, received: usize) -> u32 {
+            match self.remaining(Instant::now()) {
+                Some(left) => Self::millis(left),
+                None => self.fail(phase, seq, received, "deadline"),
+            }
+        }
+
+        pub fn fail(&self, phase: &str, seq: u8, received: usize, reason: &str) -> ! {
+            eprintln!(
+                "CCID {reason} phase={phase} seq={seq} received={received} elapsed_ms={} wall_ms={:?} limit_ms={}",
+                self.start.elapsed().as_millis(),
+                self.wall.elapsed().ok().map(|d| d.as_millis()),
+                LIMIT.as_millis()
+            );
+            // This is the standalone guest helper. Never emit a partial CTAP result.
+            std::process::exit(1)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keepalives_do_not_reset_budget() {
+            let budget = Deadline::new();
+            for (elapsed, remaining) in [(0, 45000), (35, 44965), (95, 44905), (44999, 1)] {
+                let now = budget.start + Duration::from_millis(elapsed);
+                assert_eq!(Deadline::millis(budget.remaining(now).unwrap()), remaining);
+            }
+        }
+
+        #[test]
+        fn never_round_up_an_expired_transfer() {
+            let budget = Deadline::new();
+            let end = budget.start + LIMIT;
+            assert_eq!(
+                Deadline::millis(budget.remaining(end - Duration::from_nanos(1)).unwrap()),
+                1
+            );
+            assert!(budget.remaining(end).is_none());
+            assert!(budget.remaining(end + Duration::from_millis(1)).is_none());
+            assert!(
+                budget
+                    .remaining(budget.start - Duration::from_nanos(1))
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn late_response_fails_without_emitting_ctap_or_panicking() {
+            const FLAG: &str = "FIDONT_TEST_CCID_EXPIRED_CHILD";
+            if std::env::var_os(FLAG).is_some() {
+                let mut deadline = Deadline::new();
+                deadline.start -= LIMIT;
+                deadline.timeout("received", 5, 566);
+                panic!("late CCID response accepted");
+            }
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ccid_time::tests::late_response_fails_without_emitting_ctap_or_panicking",
+                    "--nocapture",
+                ])
+                .env(FLAG, "1")
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            let log = String::from_utf8(result.stderr).unwrap();
+            assert!(log.contains("CCID deadline phase=received seq=5 received=566"));
+            assert!(log.contains("limit_ms=45000") && !log.contains("panicked"));
+        }
+    }
+}
 // A keepalive is not a completed response. Only poll the existing request.
 #[cfg(any(target_os = "linux", test))]
 fn ccid_payload(reply: &[u8], pollable: bool) -> Result<Option<&[u8]>, &'static str> {
@@ -241,6 +343,16 @@ fn command(bus: &str, cmd: u8, v: Value) -> Value {
     sk_cbor::write(v, &mut request_bytes).unwrap();
     request(bus, &request_bytes)
 }
+fn native_probe(input:Value){
+    if std::env::var_os("FIDONT_NATIVE_PROBE").is_none(){return}
+    use std::{process::{Command,Stdio},io::Write};
+    let mode=std::env::args().nth(1).unwrap();
+    let mut child=Command::new("./fidont-native-cases").args(["--negative",mode.strip_prefix("negative-").unwrap()]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut bytes=Vec::new();
+    sk_cbor::write(input,&mut bytes).unwrap();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    assert!(child.wait().unwrap().success(),"native probe failed");
+}
 fn verify(alg: i64, key: &Value, message: &[u8], signature: &[u8]) -> bool {
     use fn_dsa::{DomainContext, HASH_ID_RAW, VerifyingKey, VerifyingKeyStandard};
     use p256::ecdsa::{Signature, VerifyingKey as EcKey, signature::Verifier};
@@ -303,12 +415,18 @@ fn cross(from: &str, to: &str, alg: i64, rejection: Option<u8>) {
     assert!(message.len() >= 37 && message.starts_with(&hash) && message[32] & 1 == 1);
     message.extend(challenge);
     let mut sig = bytes(&assertion, 3);
+    let native=||native_probe(cbor_map!{1=>key.clone(),2=>cbor_bytes!(message.clone()),3=>cbor_bytes!(sig.clone())});
     if std::env::args().nth(1).as_deref()==Some("negative-raw") {
         assert_eq!(alg,-7);
-        assert!(!verify(alg,&key,&message,&sig));
-        let parsed=p256::ecdsa::Signature::from_slice(&sig).expect("expected raw ES256");
-        assert!(verify(alg,&key,&message,parsed.to_der().as_bytes()));
+        if verify(alg,&key,&message,&sig){std::process::exit(20)}
+        let Ok(parsed)=p256::ecdsa::Signature::from_slice(&sig) else{std::process::exit(21)};
+        if !verify(alg,&key,&message,parsed.to_der().as_bytes()){std::process::exit(21)}
+        native();
         return;
+    }
+    if std::env::args().nth(1).as_deref()==Some("negative-clean"){
+        if !verify(alg,&key,&message,&sig){std::process::exit(21)}
+        native();
     }
     assert!(verify(alg, &key, &message, &sig), "invalid signature");
     *sig.last_mut().unwrap() ^= 1;
@@ -439,6 +557,7 @@ mod lifecycle;
 #[path = "qualification/attestation.rs"]
 mod attestation;
 fn main() {
+    use sk_cbor::cbor_map;
     if let [mode, bus] = std::env::args().skip(1).collect::<Vec<_>>().as_slice()
         && mode == "attestation"
     {
@@ -534,12 +653,13 @@ fn main() {
             "negative-raw"|"negative-clean"=>cross(bus,bus,-7,None),
             "negative-versions"|"negative-aaguid"|"negative-info"=>{
                 let info=request(bus,&[4]);
-                if mode=="negative-info"{check_info(&info)}else{
+                if mode=="negative-info"{native_probe(cbor_map!{1=>info.clone()});check_info(&info)}else{
                     let field=if mode=="negative-versions"{1}else{3};
-                    assert_eq!(validate_info(&info),Err(field));
-                    let mut fields=info.extract_map().unwrap();
+                    match validate_info(&info){Ok(())=>std::process::exit(20),Err(k) if k!=field=>std::process::exit(21),_=>{}}
+                    let mut fields=info.clone().extract_map().unwrap();
                     assert!(!fields.iter().any(|(k,_)|k.clone().extract_unsigned()==Some(field as u64)));
                     fields.push(profile(false,false).into_iter().find(|(k,_)|*k==field).map(|(_,v)|(cbor_int!(field),v)).unwrap());
+                    native_probe(cbor_map!{1=>info,2=>fields.last().unwrap().1.clone()});
                     check_info(&Value::map(fields));
                 }
             }

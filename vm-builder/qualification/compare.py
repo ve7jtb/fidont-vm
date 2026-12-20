@@ -16,6 +16,29 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def compare_ccid(directory, runner_count):
+    """Check a disposable probe's CCID trace. The runner covers the final batch."""
+    import re
+
+    stages = {name: [] for name in ("opensk", "applet", "helper", "runner")}
+    for filename, allowed in (("daemon.hashes", ("opensk", "applet")),
+                              ("helper.hashes", ("helper", "runner"))):
+        for line in (directory / filename).read_text().splitlines():
+            match = re.fullmatch(
+                r"ccid-digest (\w+) ([12]) ([a-f0-9]{64}) ([a-f0-9]{64}) ([0-9]+)", line)
+            if not match or match[1] not in allowed:
+                raise ValueError(f"Invalid digest record in {filename}")
+            stages[match[1]].append(match.groups()[1:])
+    reference = stages["opensk"]
+    if not reference or not 0 < runner_count <= len(reference):
+        raise ValueError("Incomplete CCID evidence")
+    for stage in ("applet", "helper", "runner"):
+        expected = reference[-runner_count:] if stage == "runner" else reference
+        if stages[stage] != expected:
+            raise ValueError(f"CCID trace mismatch at {stage}")
+    return {"exchanges": len(reference), "runner": runner_count}
+
+
 def compare(directory, arch, manifest, session, mode="regression"):
     if str(UUID(session)) != session or (directory / "status").read_text().strip() != "passed":
         raise ValueError("Incomplete qualification")

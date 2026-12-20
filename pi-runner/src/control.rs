@@ -2192,12 +2192,22 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         ("GET","/api/negative") => ("200 OK","application/json",control.negative.status()),
         ("POST","/api/negative") => {
             if dashboard_intent(&req,"negative").is_none(){return error(stream,"403 Forbidden")}
+            if !control.negative.fixture.load(Ordering::Relaxed) {
+                let mut tokens=req.lines().skip(1).take_while(|l|!l.is_empty()).filter_map(|l|l.split_once(':')).filter(|(k,_)|k.eq_ignore_ascii_case("X-FIDOnt-Session")).map(|(_,v)|v.trim());
+                if tokens.next()!=Some(control.negative.session())||tokens.next().is_some(){return error(stream,"409 Conflict")}
+            }
             let start=target=="/api/negative?start";
             if start || target=="/api/negative?stop" {
-                if control.negative.external()==start || control.qualifying() || control.waiting_for_up.load(Ordering::Relaxed)
+                let Ok(_usb)=control.usb_transition.try_lock() else{return error(stream,"409 Conflict")};
+                let Some(owner)=control.attestation_owner.lock().unwrap().upgrade() else{return error(stream,"409 Conflict")};
+                let Ok(_ctap)=owner.try_lock() else{return error(stream,"409 Conflict")};
+                if control.negative.busy() || control.presence.lock().unwrap().ccid.is_some() || control.negative.external()==start || control.qualifying() || control.waiting_for_up.load(Ordering::Relaxed)
                     || (start && control.signature_test.status()!="der") || crate::negative::switch(start).is_err(){
                     return error(stream,"409 Conflict")
                 }
+                let _=stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _=stream.flush();
+                std::process::exit(0)
             } else {
                 let mut rps=req.lines().skip(1).take_while(|l|!l.is_empty()).filter_map(|l|l.split_once(':')).filter(|(k,_)|k.eq_ignore_ascii_case("X-FIDOnt-RP"));
                 let rp=rps.next().map_or("",|(_,v)|v.trim());
@@ -2240,7 +2250,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
         }
         ("POST", "/api/conformance") => {
             let Some(job) = test_request(target,&req) else { return error(stream,"400 Bad Request"); };
-            if control.negative.enabled() || control.signature_test.status()!="der" || (job.starts_with("neg") && target.ends_with("&profile=current")){return error(stream,"409 Conflict")}
+            if control.negative.enabled() || control.signature_test.status()!="der"{return error(stream,"409 Conflict")}
             if !vm_tests_enabled() || !supported_test_job(&job, rust_tests_only()) {
                 return error(stream,"403 Forbidden");
             }
@@ -2941,7 +2951,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
     <div class="card">
       <h2>External USB client</h2>
       <p>Disconnect clients before switching. Starting restarts the authenticator with a temporary store and fresh test keys. Reconnect using physical USB, VirtualHere or USB/IP. Register new test credentials here. Stop discards temporary data and restores the original store. Reboot also restores the original store.</p>
-      <button id="negStart" onclick="negPost('start')">Start disposable session</button>
+      <button hidden id="negStart" onclick="negPost('start')">Start disposable session</button>
       <fieldset id="negLive" hidden>
         <div id="negRaw" hidden>
           <label>Algorithm <select id="negAlg"><option value="any">All supported ECDSA including composites</option><option value="es256">ES256</option><option value="es384">ES384</option><option value="es512">ES512</option></select></label>
@@ -2960,11 +2970,12 @@ const INDEX_HTML: &str = r#"<!doctype html>
     </div>
     <div class="card">
       <h2>Verify the runners</h2>
-      <p>VM only. USB sharing pauses. Each runner checks a factory baseline, the precise rejection and clean recovery on separate temporary stores. Raw assertions use ES256.</p>
+      <p>VM only. USB sharing pauses. Each runner checks the baseline, one-shot and repeat faults, clearing and recovery before and after restart on disposable stores. Raw assertions use ES256.</p>
+      <label>Profile <select id="negProfile"><option value="factory">Factory</option><option value="current">Current configuration</option></select></label>
       <label>Runner <select id="negRunner"><option value="both">Both runners</option><option value="rust">Rust</option><option value="reference">ECMAScript</option></select></label>
       <div class="row">
-        <button id="negOne" onclick="runNegative('neg'+testEl('negFault').value)">Verify selected fault</button>
-        <button id="negAll" onclick="runNegative('negative')">Verify all three</button>
+        <button disabled id="negOne" onclick="runNegative('neg'+testEl('negFault').value)">Verify selected fault</button>
+        <button disabled id="negAll" onclick="runNegative('negative')">Verify all three</button>
       </div>
       <p>Results and downloadable reports appear in Conformance Tests.</p>
     </div>
@@ -3398,27 +3409,48 @@ function showNegative(){
 function runNegative(mode){
   testEl('testBus').value=testEl('negBus').value;
   testEl('testRunner').value=testEl('negRunner').value;
-  testEl('testProfile').value='factory';
+  testEl('testProfile').value=testEl('negProfile').value;
   showTests(true);
   runTests(mode);
 }
-async function negRefresh(){
+let negEpoch=0,negSession='',negBusy=false;
+function negUnknown(){
+  negSession='';
+  for(const id of ['negStart','negLive','sigCard'])testEl(id).hidden=true;
+  testEl('negOne').disabled=testEl('negAll').disabled=true;
+  testEl('negBanner').hidden=false;
+  testEl('negBanner').textContent='Session unknown. Keep clients disconnected.';
+  testEl('negHistory').textContent='';
+}
+async function negRefresh(force=false){
+  if(negBusy&&!force)return;
+  const epoch=++negEpoch;
   try{
-    const d=await fetch('/api/negative',{cache:'no-store'}).then(r=>r.json());
+    const res=await fetch('/api/negative',{cache:'no-store',signal:AbortSignal.timeout(4000)});
+    const d=await res.json();
+    if(epoch!==negEpoch)return;
+    if(!res.ok||!/^([a-f0-9]{32})$/.test(d.session)||typeof d.external!=='boolean'||!Array.isArray(d.history))throw Error();
+    negSession=d.session;
     testEl('negBanner').hidden=!d.external;
     testEl('negBanner').textContent='Disposable USB session · '+(d.armed||'no fault armed')+' · '+d.count+' responses modified';
-    testEl('negHistory').textContent=d.history.join('\n');
+    testEl('negHistory').textContent=d.history.map((h,i)=>h+' · '+(d.events?.[i]?.state||'unknown')).join('\n');
     testEl('negStart').hidden=d.external;
     testEl('negLive').hidden=!d.external;
     testEl('negOne').disabled=testEl('negAll').disabled=d.external;
     testEl('sigCard').hidden=d.external;
     return d;
-  }catch{}
+  }catch{if(epoch===negEpoch)negUnknown()}
 }
 async function negPost(action){
+  if(negBusy||!negSession)return;
+  const session=negSession;
+  negBusy=true;++negEpoch;negUnknown();
+  try{await negSubmit(action,session)}finally{negBusy=false}
+}
+async function negSubmit(action,session){
   const switching=['start','stop'].includes(action);
   const msg=testEl('negMessage');
-  const headers={'X-FIDOnt-Test':'negative'};
+  const headers={'X-FIDOnt-Test':'negative','X-FIDOnt-Session':session};
   const fault=testEl('negFault').value;
   let query=action;
   if(['once','repeat'].includes(action)){
@@ -3427,15 +3459,15 @@ async function negPost(action){
   }
   msg.textContent=switching?'Switching stores. Keep clients disconnected.':'Applying…';
   try{
-    const res=await fetch('/api/negative?'+query,{method:'POST',headers});
+    const res=await fetch('/api/negative?'+query,{method:'POST',headers,signal:AbortSignal.timeout(5000)});
     if(!res.ok){msg.textContent='Request refused. Check session, DER mode and RP ID.';return}
   }catch{if(!switching){msg.textContent='Connection lost. Verify the fault status.';return}}
   for(let i=0;i<(switching?30:1);i++){
     if(switching)await new Promise(r=>setTimeout(r,1000));
-    const d=await negRefresh();
-    if(d&&(!switching||d.external===(action==='start'))){msg.textContent=d.external?'Disposable session active':'Original store active';return}
+    const d=await negRefresh(true);
+    if(d&&(switching?d.session!==session&&d.external===(action==='start'):d.session===session)){msg.textContent=d.external?'Disposable session active':'Original store active';return}
   }
-  msg.textContent='Unable to confirm state. Keep clients disconnected.';
+  negUnknown();msg.textContent='Unable to confirm state. Keep clients disconnected.';
 }
 function showTests(open){
   testEl('negativePanel').hidden=true;
@@ -3640,7 +3672,7 @@ function colorizeLine(text) {
 
 function showSignatureTest(mode) {
   const active = mode === 'once' || mode === 'all';
-  document.getElementById('sigCard').hidden = !active && mode !== 'der';
+  if(!negSession)document.getElementById('sigCard').hidden=true;
   document.getElementById('sigBanner').hidden = !active;
   document.getElementById('sigWarning').textContent = mode === 'once'
     ? 'Raw ECDSA armed for the next matching assertion'

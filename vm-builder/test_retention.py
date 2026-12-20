@@ -244,6 +244,16 @@ class Retention(unittest.TestCase):
         self.assertGreater(report["free_bytes"], 0)
         self.assertEqual(report["files_removed"], 10)
 
+    def test_mac_utm_build_only(self):
+        script = Path(__file__).with_name("build-touchly2.sh")
+        for flags in (["--mac-utm", "--deploy"], ["--deploy", "--mac-utm"],
+                      ["--allow-unverified-base", "--mac-utm"]):
+            with self.subTest(flags=flags):
+                result = subprocess.run(["bash", script, *flags, "source.tar.gz"],
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"require verified inputs and cannot deploy", result.stderr)
+
     def test_hook_runs_only_after_success(self):
         script = Path(__file__).with_name("build-touchly2.sh").read_text()
         hook = script[script.index("install_flag=()"):]

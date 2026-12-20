@@ -39,7 +39,14 @@ fn pin_policy_boundaries() {
 }
 
 fn pin(op: u8) -> Vec<u8> {
-    const PATH: &str = "/run/fidont-test/lifecycle-pin";
+    scoped_pin(op, None)
+}
+
+// PIN management stays on local HID. Only the disposable negative fixture
+// requests makeCredential/getAssertion permissions, scoped to its test RP.
+fn scoped_pin(op: u8, rp: Option<&str>) -> Vec<u8> {
+    let path = if rp.is_some() { "/run/fidont-test/negative-pin" }
+               else { "/run/fidont-test/lifecycle-pin" };
     let key = field(&command("hid", 6, cbor_map! {1=>1,2=>2}), 1);
     let public =
         p256::PublicKey::from_sec1_bytes(&[vec![4], bytes(&key, -2), bytes(&key, -3)].concat())
@@ -57,7 +64,7 @@ fn pin(op: u8) -> Vec<u8> {
     };
     let mut prev = Vec::new();
     if op != 3 {
-        let old = Zeroizing::new(std::fs::read(PATH).unwrap());
+        let old = Zeroizing::new(std::fs::read(path).unwrap());
         prev.extend_from_slice(&Sha256::digest(&*old)[..16]);
         encrypt(&mut prev);
     }
@@ -65,7 +72,10 @@ fn pin(op: u8) -> Vec<u8> {
         let result = command(
             "hid",
             6,
-            cbor_map! {1=>1,2=>9,3=>agree,6=>cbor_bytes!(prev),9=>4},
+            match rp {
+                Some(id) => cbor_map! {1=>1,2=>9,3=>agree,6=>cbor_bytes!(prev),9=>3,10=>id},
+                None => cbor_map! {1=>1,2=>9,3=>agree,6=>cbor_bytes!(prev),9=>4},
+            },
         );
         let mut token = bytes(&result, 2);
         assert!(matches!(token.len(), 16 | 32));
@@ -84,8 +94,23 @@ fn pin(op: u8) -> Vec<u8> {
     let previous = (!prev.is_empty()).then(|| Value::byte_string(prev));
     let body = sk_cbor::cbor_map_options! {1=>1,2=>op,3=>agree,4=>cbor_bytes!(tag),5=>cbor_bytes!(enc),6=>previous};
     send(6, body);
-    std::fs::write(PATH, fresh.as_bytes()).unwrap();
+    std::fs::write(path, fresh.as_bytes()).unwrap();
     vec![]
+}
+pub(super) fn authorize_negative(body: Value, cmd: u8, rp: &str) -> Value {
+    assert_eq!(std::env::var("FIDONT_NEGATIVE_FIXTURE").as_deref(), Ok("1"));
+    let baseline = std::env::var("FIDONT_NEGATIVE_UV").unwrap() == "baseline";
+    if cmd == 1 && baseline {
+        assert!(!std::path::Path::new("/run/fidont-test/negative-pin").exists());
+        scoped_pin(3, Some(rp));
+    }
+    let token = Zeroizing::new(scoped_pin(9, Some(rp)));
+    let tag = mac(&token, &bytes(&body, cmd.into()));
+    let idx = match cmd { 1 => 8, 2 => 6, _ => unreachable!() };
+    let mut params = body.extract_map().unwrap();
+    params.push((cbor_int!(idx), cbor_bytes!(tag)));
+    params.push((cbor_int!(idx + 1), cbor_int!(1)));
+    Value::map(params)
 }
 fn manage(token: &[u8], sub: u8, params: Option<Value>) -> Option<Value> {
     let mut msg = vec![sub];

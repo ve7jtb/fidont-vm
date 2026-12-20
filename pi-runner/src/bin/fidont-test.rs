@@ -395,9 +395,17 @@ fn cross(from: &str, to: &str, alg: i64, rejection: Option<u8>) {
         assert_eq!(usb::exchange(from, &request), [status]);
         return;
     }
-    let make = command(from, 1, params);
+    let uv = std::env::var_os("FIDONT_NEGATIVE_UV").is_some();
+    let authorize = |cmd, body| {
+        if uv {
+            assert!(matches!(std::env::args().nth(1).as_deref(), Some("negative-clean" | "negative-raw")));
+            lifecycle::authorize_negative(body, cmd, rp)
+        } else { body }
+    };
+    let make = command(from, 1, authorize(1, params));
     let auth = bytes(&make, 2);
     assert!(auth.len() > 55 && auth.starts_with(&hash) && auth[32] & 0x41 == 0x41);
+    if uv { assert_ne!(auth[32] & 4, 0, "missing makeCredential UV"); }
     let n = u16::from_be_bytes([auth[53], auth[54]]) as usize;
     assert!(n > 0 && 55 + n < auth.len());
     let key = sk_cbor::read(&auth[55 + n..]).unwrap();
@@ -406,13 +414,14 @@ fn cross(from: &str, to: &str, alg: i64, rejection: Option<u8>) {
     let assertion = command(
         to,
         2,
-        cbor_map! {
+        authorize(2, cbor_map! {
             1=>rp,2=>cbor_bytes!(challenge.to_vec()),
             3=>cbor_array![cbor_map!{"id"=>cbor_bytes!(auth[55..55+n].to_vec()),"type"=>"public-key"}],
-        },
+        }),
     );
     let mut message = bytes(&assertion, 2);
     assert!(message.len() >= 37 && message.starts_with(&hash) && message[32] & 1 == 1);
+    if uv { assert_ne!(message[32] & 4, 0, "missing getAssertion UV"); }
     message.extend(challenge);
     let mut sig = bytes(&assertion, 3);
     let native=||native_probe(cbor_map!{1=>key.clone(),2=>cbor_bytes!(message.clone()),3=>cbor_bytes!(sig.clone())});
@@ -665,7 +674,9 @@ fn main() {
             }
             _=>panic!("unknown negative scenario")
         }
-        println!("verified");
+        if std::env::var_os("FIDONT_NEGATIVE_UV").is_some() {
+            println!("verified uv");
+        } else { println!("verified"); }
         return
     }
     assert!(args.len() == 1 && matches!(args[0].as_str(), "integrity" | "regression"));

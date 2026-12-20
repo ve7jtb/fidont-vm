@@ -258,8 +258,17 @@ function summary(final,restored){
         const seen=new Set();
         for(const name of names)for(const b of bus==='both'?['hid','ccid']:[bus])for(const fault of faults){
             const id=b+' · '+({versions:'Missing versions',aaguid:'Missing AAGUID',raw:'Raw ES256 assertion'})[fault];
-            const blocked=fault==='raw'&&limited;
-            let reason=blocked?'BLOCKED · ES256 disabled or UV required':'',first;
+            const uv=fault==='raw'&&data.configuration?.alwaysUv;
+            // Old receipts without proof of UV cannot qualify a mandatory-UV profile.
+            let legacy=false;
+            if(uv&&lines[cursor]){
+                try{
+                    const first=JSON.parse(lines[cursor]);
+                    legacy=first.step==='baseline'&&first.verdict==='accepted'&&first.uv===undefined;
+                }catch{} // Malformed receipts fail validation below.
+            }
+            const blocked=fault==='raw'&&(data.configuration?.credential.includes(-7)||legacy);
+            let reason=blocked?'BLOCKED · ES256 disabled or missing UV evidence':'',first;
             const receipts=[];
             if(!blocked)for(const step of stages){
                 let record;
@@ -274,6 +283,7 @@ function summary(final,restored){
                     const expected=expectedStep(session,name,b,fault,step,token,record.transaction);
                     if(expected.verdict==='rejected')assert(Number.isSafeInteger(record.transaction)&&record.transaction>=0);
                     else assert.equal(record.transaction,null);
+                    if(uv)expected.uv=true;
                     assert.deepEqual(record,expected);
                     receipts.push(expected);
                 }catch{
@@ -338,7 +348,7 @@ function summary(final,restored){
     }
     if(final&&restored){
         if(data.negative&&data.cleanup&&data.rows.some(r=>r.status==='skipped')&&data.rows.every(r=>r.status!=='failed')){
-            data.phase='BLOCKED · Some controls require ES256 without mandatory UV · Original store verified';
+            data.phase='BLOCKED · ES256 or verified UV evidence unavailable · Original store verified';
         }else if(process.env.SERVICE_RESULT==='success'&&data.fixture==='passed'&&data.cleanup){
             data.state='passed';
             data.phase=(data.negative?'Negative controls detected · ':'')+'USB restored · Original store verified';
@@ -369,7 +379,7 @@ async function main(){
         assert(['raw','versions','aaguid'].includes(fault)&&stages.includes(attempt));
         const config=JSON.parse(read(saved+'.profile'));
         assert.equal(config.session,requested);
-        if(fault==='raw'&&(config.alwaysUv||config.credential.includes(-7))){console.log('blocked');return}
+        if(fault==='raw'&&config.credential.includes(-7)){console.log('blocked');return}
         const base='http://127.0.0.1:18088';
         const api=async(path,method='GET')=>{
             const r=await fetch(base+'/api/'+path,{method,headers:{Origin:base,'X-FIDOnt-Test':'negative'},signal:AbortSignal.timeout(12000)});
@@ -395,6 +405,9 @@ async function main(){
             const rust=name==='rust';
             const args=rust?['negative-'+probe,b]:['reference.cjs','negative',metadata,b,probe];
             const env={...process.env};
+            const uv=fault==='raw'&&config.alwaysUv;
+            delete env.FIDONT_NEGATIVE_UV;
+            if(uv)env.FIDONT_NEGATIVE_UV=attempt;
             if(rust&&!build.rust_only)env.FIDONT_NATIVE_PROBE='1';
             const child=require('node:child_process').spawnSync(rust?'./fidont-test':'./node',args,{encoding:'utf8',timeout:90000,env});
             const after=await api('negative');
@@ -405,10 +418,11 @@ async function main(){
                 if(child.status===21)outcome=injected?'WRONG FAILURE':attempt==='baseline'?'INVALID':'RECOVERY FAILED';
                 throw Error('probe failed');
             }
-            if(rust)assert.equal(child.stdout.trim(),'verified');
+            if(rust)assert.equal(child.stdout.trim(),uv?'verified uv':'verified');
             else {
                 const r=JSON.parse(child.stdout);
                 assert(r.ok&&r.probe===probe&&r.session===requested);
+                if(uv)assert.equal(r.uv,true);
             }
             assert.equal(after.armed,['repeat','repeated'].includes(attempt)?repeat:'');
             assert.equal(after.count,receipt.count);
@@ -417,6 +431,7 @@ async function main(){
                 assert(e.id===i+1&&e.bus===b&&e.command===receipt.command&&e.state==='written');
                 assert.equal(after.history[i],[i+1,b,fault].join(' '));
             }
+            if(uv)receipt.uv=true;
             if(injected)receipt.transaction=after.events.at(-1).transaction;
             fs.appendFileSync(dir+'negative',JSON.stringify(receipt)+'\n');
         }catch{

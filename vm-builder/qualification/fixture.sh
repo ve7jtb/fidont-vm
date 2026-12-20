@@ -324,7 +324,7 @@ if [[ $mode == neg* ]]; then
                     if [[ $result == blocked ]]; then console_phase "$runner" "$bus $fault blocked"; break; fi
                 done
                 stop_candidate
-                rm -f "$state"/{pid,scp_keys.bin,store.bin,packed_attestation.json}
+                rm -f "$state"/{pid,scp_keys.bin,store.bin,packed_attestation.json,negative-pin}
             done
         done
     done

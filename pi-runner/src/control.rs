@@ -1594,6 +1594,15 @@ impl ControlState {
         ))
     }
 
+    fn conformance_metadata_json(&self) -> Option<String> {
+        let state = self.committed_state();
+        Some(crate::metadata::conformance_metadata(
+            state.get_info?,
+            &state.profile,
+            &state.mtc,
+        ))
+    }
+
     pub fn status_json(&self) -> String {
         let last_event = json_escape(&self.last_event.lock().unwrap());
         let active_scp = json_escape(&self.active_scp.lock().unwrap());
@@ -2616,7 +2625,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
-        ("GET", "/api/metadata") => match control.mds3_metadata_json() {
+        ("GET", "/api/metadata") => match control.conformance_metadata_json() {
             Some(body) => ("200 OK", "application/json", body),
             None => (
                 "503 Service Unavailable",

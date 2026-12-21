@@ -485,6 +485,7 @@ impl PiEnv {
 
     /// Read the VM profile without persisting any startup changes to the image.
     pub fn offline_metadata(
+        conformance: bool,
         store: Store<BufferStorage>,
         verified_issuer: Option<Vec<u8>>,
     ) -> std::io::Result<String> {
@@ -507,7 +508,11 @@ impl PiEnv {
         let profile = verified_issuer
             .map(crate::attestation::BatchProfile::External)
             .unwrap_or(state.profile);
-        Ok(crate::metadata::verified_metadata(&info, &profile, &state.mtc))
+        if conformance {
+            Ok(crate::metadata::conformance_metadata(info, &profile, &state.mtc))
+        } else {
+            Ok(crate::metadata::verified_metadata(&info, &profile, &state.mtc))
+        }
     }
 
     /// OpenSK may perform several inserts and deletes per logical update. Only

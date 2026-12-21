@@ -491,6 +491,22 @@ pub fn metadata_for_profile(
     verified_metadata(info, profile, &MtcTrust::default())
 }
 
+/// MDS statements preserve feature presence, not per-request ciphertext.
+/// Consume an owned snapshot so the CTAP response is never modified.
+pub(crate) fn conformance_metadata(
+    mut info: AuthenticatorGetInfoResponse,
+    profile: &crate::attestation::BatchProfile,
+    trust: &MtcTrust,
+) -> String {
+    for bytes in [&mut info.enc_identifier, &mut info.enc_cred_store_state]
+        .into_iter()
+        .flatten()
+    {
+        bytes.clear();
+    }
+    verified_metadata(&info, profile, trust)
+}
+
 pub(crate) fn verified_metadata(
     info: &AuthenticatorGetInfoResponse,
     profile: &crate::attestation::BatchProfile,
@@ -828,6 +844,25 @@ mod tests {
             "\"authenticatorConfigCommands\": {}",
             format_u64_array_inline(&cmds)
         )));
+    }
+
+    #[test]
+    fn conformance_export_preserves_presence_without_ciphertext() {
+        let mut info = Ctap::new(TestEnv::default()).get_info().unwrap();
+        let profile = crate::attestation::BatchProfile::Generated(PackedAttestationConfig::default());
+        let trust = MtcTrust::default();
+        let json = conformance_metadata(info.clone(), &profile, &trust);
+        for (key, bytes) in [
+            ("encIdentifier", info.enc_identifier.take().unwrap()),
+            ("encCredStoreState", info.enc_cred_store_state.take().unwrap()),
+        ] {
+            assert_eq!(bytes.len(), 32);
+            assert!(json.contains(&format!(r#""{key}": """#)));
+            assert!(!json.contains(&hex_encode(&bytes)));
+        }
+        let absent = conformance_metadata(info, &profile, &trust);
+        assert!(!absent.contains("encIdentifier"));
+        assert!(!absent.contains("encCredStoreState"));
     }
 
     #[test]

@@ -417,10 +417,10 @@ fn main() {
     let valid = match args.first().map(String::as_str) {
         Some("--export-release-store") => args.len() == 3 && path_ok(&args[1]) && path_ok(&args[2]),
         Some("--build-info") => args.len() == 1,
-        Some("--metadata") if args.len() == 4 => {
+        Some("--metadata" | "--conformance-metadata") if args.len() == 4 => {
             path_ok(&args[1]) && args[2] == "--root-pem" && path_ok(&args[3])
         }
-        Some("--validate-release-store" | "--metadata" | "--vm-metadata" | "--vm-mtc" | "--validate-scp" | "--initialize-scp") =>
+        Some("--validate-release-store" | "--metadata" | "--conformance-metadata" | "--vm-metadata" | "--vm-mtc" | "--validate-scp" | "--initialize-scp") =>
             args.len() == 2 && path_ok(&args[1]),
         _ => true,
     };
@@ -461,7 +461,8 @@ fn main() {
         return;
     }
     let bound = std::env::args().nth(1).as_deref() == Some("--vm-metadata");
-    if bound || std::env::args().nth(1).as_deref() == Some("--metadata") {
+    let conformance = args.first().is_some_and(|a| a == "--conformance-metadata");
+    if bound || conformance || std::env::args().nth(1).as_deref() == Some("--metadata") {
         let path = std::env::args_os().nth(2).expect("--metadata STORE");
         let image = OfflineStore::open(Path::new(&path)).expect("cannot read VM store");
         assert!(image.store.storage().num_pages() >= 16, "VM store required");
@@ -476,7 +477,7 @@ fn main() {
                 .expect("VM packed root mismatch")
                 .1
         });
-        let statement = fidont_pi::env::PiEnv::offline_metadata(image.store, issuer)
+        let statement = fidont_pi::env::PiEnv::offline_metadata(conformance, image.store, issuer)
             .expect("cannot generate VM metadata");
         if bound {
             println!(r#"{{"store_sha256":"{}","statement":{statement}}}"#, image.source_sha256);

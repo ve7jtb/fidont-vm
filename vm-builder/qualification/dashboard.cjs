@@ -201,7 +201,7 @@ function scenario(fault){
     assert.equal(map.negative.version,1);
     const source=map.records.find(r=>r.rustId===ref.rustId);
     for(const k of ['id','definition','handlerHash','operation'])assert.equal(source[k],ref[k]);
-    assert.equal(ref.operation,fault==='raw'?'Op::AssertionResponse(4)':'Op::Extra("Metadata-Stmt-1",32)');
+    assert.equal(ref.operation,fault==='raw'?'Op::AssertionResponse(4)':'Op::Extra("Authr-Generic-1",1)');
     return {version:1,...ref};
 }
 function expectedStep(session,name,b,fault,step,daemon,transaction=null){

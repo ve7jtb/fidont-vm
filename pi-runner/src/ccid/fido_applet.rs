@@ -100,7 +100,9 @@ impl CtapSmartCardDispatcher {
         let before=control.negative.count();
         let mut response = crate::negative::on_bus(if data.first()==Some(&2){"ccid"}else{""}, || guard.process_apdu_cbor(data));
         crate::ccid_trace::trace("opensk", data, &response);
-        if data == [4] { control.negative.info("ccid",&mut response); }
+        if let [op @ (1 | 2), ..] | [op @ 4] = data {
+            control.negative.response("ccid", *op, &mut response);
+        }
         control.negative.associate(before,"ccid",id);
         crate::ccid_trace::trace("applet", data, &response);
         control.bind_qualification(None);

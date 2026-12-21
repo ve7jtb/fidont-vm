@@ -142,6 +142,48 @@ async function run() {
   const last=negativeRequests.filter(([,o])=>o.method==='POST').pop();
   check(last[0]==='/api/negative?versions&ccid&repeat&any'&&!last[1].headers['X-FIDOnt-RP'],'clear stale filters');
   check(options.headers['X-FIDOnt-Session']==='a'.repeat(32),'session token');
+  {
+    const usbFetch=window.fetch;
+    for(const fault of ['option','duplicate','descriptor','authdata']){
+      el('negFault').value=fault;negFields();
+      check(el('negOne').disabled&&el('negRaw').hidden,'external only');
+      for(const bus of ['hid','ccid']){
+        el('negBus').value=bus;
+        await negPost('once');
+        const [q,o]=negativeRequests.filter(([,o])=>o.method==='POST').pop();
+        check(q==='/api/negative?'+fault+'&'+bus+'&once&any'&&!o.headers['X-FIDOnt-RP'],'external route '+fault);
+      }
+    }
+    const originalSave=saveNegative;
+    const downloads=[];
+    saveNegative=(name,data)=>downloads.push([name,JSON.parse(JSON.stringify(data))]);
+    window.fetch=async()=>result({session:'a'.repeat(32),external:true,history:['1 hid option'],events:[{id:1,state:'written',command:4,bus:'hid'}]});
+    await negRefresh();
+    el('negSample').value='usb-1';resetVerdict();saveVerdict();
+    check(downloads.pop()[1].verdict==='unconfirmed','delivery is not client rejection');
+    el('negVerdict').value='rejected';saveVerdict();
+    check(!downloads.length,'reject missing reference');
+    el('negEvidence').value='sample tool report #1';saveVerdict();
+    const obs=downloads.pop()[1];
+    check(obs.verdict==='rejected'&&obs.type==='external-manual'&&!obs.baselineAccepted&&!obs.recoveryAccepted,'manual observation');
+    const base={schema:3,upv:[{major:1,minor:3}],protocolFamily:'fido2',other:{stable:true}};
+    window.fetch=async(url,opts)=>{
+      check(url==='/api/metadata'&&!opts.method,'metadata read only');
+      return result(JSON.parse(JSON.stringify(base)));
+    };
+    for(const [key,value] of Object.entries({schema:'3',upv:[],protocolFamily:'uaf'})){
+      el('negMeta').value=key;resetMeta();await prepareMeta();
+      check(!el('negFiles').hidden,'profile prepared');
+      saveMeta('clean');saveMeta('changed');saveMeta('clean');
+      const [before,bad,after]=downloads.splice(0);
+      check(JSON.stringify(before[1])===JSON.stringify(base)&&JSON.stringify(before)===JSON.stringify(after),'clean pair');
+      check(JSON.stringify(bad[1])===JSON.stringify({...base,[key]:value}),'only '+key+' changed');
+    }
+    window.fetch=async()=>result({...base,upv:[]});await prepareMeta();
+    check(el('negFiles').hidden&&!negPair,'no incompatible baseline');
+    saveNegative=originalSave;window.fetch=usbFetch;
+    el('negFault').value='versions';negFields();
+  }
   window.fetch=()=>new Promise(resolve=>finish=resolve);
   const stale=negRefresh();
   window.fetch=async()=>{throw Error('offline')};

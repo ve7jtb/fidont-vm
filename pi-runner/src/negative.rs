@@ -47,6 +47,13 @@ pub fn on_bus<T>(bus: &'static str, f: impl FnOnce() -> T) -> T {
         result
     })
 }
+fn command(fault: &str) -> u8 {
+    match fault {
+        "authdata" => 1,
+        "raw" | "descriptor" => 2,
+        _ => 4,
+    }
+}
 impl Negative {
     pub fn session(&self) -> &str {
         self.session
@@ -74,7 +81,8 @@ impl Negative {
         let [fault, bus, repeat, alg] = fields.as_slice() else {
             return false;
         };
-        if !matches!(*fault, "versions" | "aaguid" | "raw")
+        let external_only = matches!(*fault, "option" | "duplicate" | "descriptor" | "authdata");
+        if !(matches!(*fault, "versions" | "aaguid" | "raw") || (external_only && self.external()))
             || !matches!(*bus, "hid" | "ccid" | "both")
             || !matches!(*repeat, "once" | "repeat")
         {
@@ -208,7 +216,7 @@ impl Negative {
         let entry = Delivery {
             id: s.count + 1,
             bus: bus.into(),
-            command: if p.fault == "raw" { 2 } else { 4 },
+            command: command(&p.fault),
             transaction: 0,
             state: "generated",
         };
@@ -246,11 +254,23 @@ impl Negative {
         });
     }
     pub fn info(&self, bus: &str, reply: &mut Vec<u8>) {
+        self.response(bus, 4, reply);
+    }
+    pub fn response(&self, bus: &str, opcode: u8, reply: &mut Vec<u8>) -> bool {
+        use sk_cbor::Value as V;
         if reply.first() != Some(&0) {
-            return;
+            return false;
         }
+        let mut changed = false;
         self.apply(bus, |p| {
+            if command(&p.fault) != opcode {
+                return false;
+            }
             let key = match p.fault.as_str() {
+                "option" => 4,
+                "duplicate" => 10,
+                "descriptor" => 1,
+                "authdata" => 2,
                 "versions" => 1,
                 "aaguid" => 3,
                 _ => return false,
@@ -267,17 +287,76 @@ impl Negative {
             else {
                 return false;
             };
-            fields.remove(i);
+            let value = &mut fields[i].1;
+            let text = |s: &str| V::text_string(s.to_owned());
+            match p.fault.as_str() {
+                "option" | "descriptor" => {
+                    let option = p.fault == "option";
+                    let Some(mut entries) = value.clone().extract_map() else {
+                        return false;
+                    };
+                    let name = text(if option { "rk" } else { "id" });
+                    let Some((_, item)) = entries.iter_mut().find(|(k, _)| *k == name) else {
+                        return false;
+                    };
+                    *item = if option {
+                        let Some(b) = item.clone().extract_bool() else {
+                            return false;
+                        };
+                        text(if b { "true" } else { "false" })
+                    } else {
+                        if item.clone().extract_byte_string().is_none() {
+                            return false;
+                        }
+                        text("not bytes")
+                    };
+                    *value = V::map(entries);
+                }
+                "duplicate" => {
+                    let Some(mut algorithms) = value.clone().extract_array() else {
+                        return false;
+                    };
+                    if algorithms.is_empty()
+                        || algorithms.iter().enumerate().any(|(i, a)| {
+                            a.clone().extract_map().is_none() || algorithms[..i].contains(a)
+                        })
+                    {
+                        return false;
+                    }
+                    algorithms.push(algorithms[0].clone());
+                    *value = V::array(algorithms);
+                }
+                "authdata" => {
+                    if value.clone().extract_byte_string().is_none() {
+                        return false;
+                    }
+                    *value = text("not bytes");
+                }
+                _ => {
+                    fields.remove(i);
+                }
+            }
             let mut altered = vec![0];
             if sk_cbor::write(sk_cbor::Value::map(fields), &mut altered).is_err() {
                 return false;
             }
+            if bus == "hid" && altered.len() > 57 + 128 * 59 {
+                return false;
+            }
             *reply = altered;
+            changed = true;
             true
-        })
+        });
+        changed
     }
+    #[cfg(test)]
     pub fn hid(&self, request: &[u8; 64], frames: &mut Vec<[u8; 64]>) {
-        if !self.enabled() || request[4..8] != [0x90, 0, 1, 4] || frames.is_empty() {
+        if request[4..8] == [0x90, 0, 1, 4] {
+            self.hid_response(request, 4, frames)
+        }
+    }
+    pub fn hid_response(&self, request: &[u8; 64], opcode: u8, frames: &mut Vec<[u8; 64]>) {
+        if !self.enabled() || frames.is_empty() || !matches!(opcode, 1 | 2 | 4) {
             return;
         }
         let first = frames[0];
@@ -296,14 +375,17 @@ impl Negative {
             data.extend(&frame[5..]);
         }
         data.truncate(n);
-        self.info("hid", &mut data);
-        if data.len() >= n {
+        if !self.response("hid", opcode, &mut data) {
             return;
         }
-        frames.truncate(1 + data.len().saturating_sub(57).div_ceil(59));
+        frames.resize(1 + data.len().saturating_sub(57).div_ceil(59), [0; 64]);
         frames[0][5..7].copy_from_slice(&(data.len() as u16).to_be_bytes());
         let mut remaining = data.as_slice();
         for (i, frame) in frames.iter_mut().enumerate() {
+            if i > 0 {
+                frame[..4].copy_from_slice(&first[..4]);
+                frame[4] = (i - 1) as u8;
+            }
             let payload = &mut frame[if i == 0 { 7 } else { 5 }..];
             payload.fill(0);
             let len = remaining.len().min(payload.len());
@@ -503,6 +585,107 @@ mod tests {
         )
         .unwrap();
         r
+    }
+    #[test]
+    fn external_response_fields_and_recovery() {
+        use sk_cbor::{cbor_array, cbor_bytes, cbor_map};
+        let alg = cbor_map! {"alg"=>-7,"type"=>"public-key"};
+        let encode = |v| {
+            let mut out = vec![0];
+            sk_cbor::write(v, &mut out).unwrap();
+            out
+        };
+        for (fault, op, clean, changed) in [
+            (
+                "option",
+                4,
+                cbor_map! {4=>cbor_map!{"rk"=>true,"up"=>false}},
+                cbor_map! {4=>cbor_map!{"rk"=>"true","up"=>false}},
+            ),
+            (
+                "duplicate",
+                4,
+                cbor_map! {5=>1200,10=>cbor_array![alg.clone()],11=>cbor_bytes!(vec![1;20])},
+                cbor_map! {5=>1200,10=>cbor_array![alg.clone(),alg],11=>cbor_bytes!(vec![1;20])},
+            ),
+            (
+                "descriptor",
+                2,
+                cbor_map! {1=>cbor_map!{"type"=>"public-key","id"=>cbor_bytes!(vec![2;80])},3=>cbor_bytes!(vec![1;64])},
+                cbor_map! {1=>cbor_map!{"type"=>"public-key","id"=>"not bytes"},3=>cbor_bytes!(vec![1;64])},
+            ),
+            (
+                "authdata",
+                1,
+                cbor_map! {1=>"none",2=>cbor_bytes!(vec![3;128])},
+                cbor_map! {1=>"none",2=>"not bytes"},
+            ),
+        ] {
+            let clean = encode(clean);
+            let changed = encode(changed);
+            if fault == "duplicate" {
+                assert!(clean.len() <= 57 && changed.len() > 57)
+            }
+            for bus in ["hid", "ccid"] {
+                let n = Negative::default();
+                let target = format!("/api/negative?{fault}&{bus}&once&any");
+                assert!(!n.arm(&target, ""));
+                assert!(!fixture().arm(&target, ""));
+                n.external.store(true, Ordering::Relaxed);
+                let exchange = || {
+                    if bus == "ccid" {
+                        let mut data = clean.clone();
+                        n.response(bus, op, &mut data);
+                        return data;
+                    }
+                    let mut req = [0u8; 64];
+                    req[..4].copy_from_slice(&[1, 2, 3, 4]);
+                    let mut first = req;
+                    first[4] = 0x90;
+                    first[5..7].copy_from_slice(&(clean.len() as u16).to_be_bytes());
+                    let len = 57.min(clean.len());
+                    first[7..7 + len].copy_from_slice(&clean[..len]);
+                    let mut frames = vec![first];
+                    for (i, chunk) in clean[len..].chunks(59).enumerate() {
+                        let mut f = req;
+                        f[4] = i as u8;
+                        f[5..5 + chunk.len()].copy_from_slice(chunk);
+                        frames.push(f);
+                    }
+                    n.hid_response(&req, op, &mut frames);
+                    let size = u16::from_be_bytes([frames[0][5], frames[0][6]]) as usize;
+                    assert_eq!(frames.len(), 1 + size.saturating_sub(57).div_ceil(59));
+                    let mut data = frames[0][7..].to_vec();
+                    for (i, f) in frames.iter().skip(1).enumerate() {
+                        assert_eq!(f[..4], req[..4]);
+                        assert_eq!(f[4], i as u8);
+                        data.extend_from_slice(&f[5..]);
+                    }
+                    assert!(data[size..].iter().all(|b| *b == 0));
+                    data.truncate(size);
+                    data
+                };
+                assert_eq!(exchange(), clean);
+                assert!(n.arm(&target, ""));
+                assert!(!n.response(
+                    if bus == "ccid" { "hid" } else { "ccid" },
+                    op,
+                    &mut clean.clone()
+                ));
+                assert!(!n.response(bus, 3, &mut clean.clone()));
+                assert!(!n.response(bus, op, &mut vec![0x30]));
+                assert!(!n.response(bus, op, &mut vec![0, 0xa0]));
+                assert_eq!(exchange(), changed);
+                assert_eq!(exchange(), clean);
+                assert_eq!(n.count(), 1);
+                assert_eq!(n.state().deliveries[0].command, op);
+                assert!(n.arm(&target.replace("once", "repeat"), ""));
+                assert_eq!(exchange(), changed);
+                assert_eq!(exchange(), changed);
+                assert!(n.arm("/api/negative?clear", ""));
+                assert_eq!(exchange(), clean);
+            }
+        }
     }
     #[test]
     fn require_isolation_and_strict_plan() {

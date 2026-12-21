@@ -2943,6 +2943,12 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <label>Fault <select id="negFault" onchange="negFields()">
         <option value="versions">GetInfo · omit versions</option><option value="aaguid">GetInfo · omit AAGUID</option>
         <option value="raw">GetAssertion · raw ECDSA</option>
+        <optgroup label="External USB only">
+          <option value="option">GetInfo · rk as text</option>
+          <option value="duplicate">GetInfo · duplicate algorithm</option>
+          <option value="descriptor">GetAssertion · credential ID as text</option>
+          <option value="authdata">MakeCredential · authData as text</option>
+        </optgroup>
       </select></label>
       <label>Transport <select id="negBus"><option value="both">HID + CCID</option><option value="hid">HID</option><option value="ccid">CCID</option></select></label>
     </div>
@@ -2977,7 +2983,38 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <button disabled id="negOne" onclick="runNegative('neg'+testEl('negFault').value)">Verify selected fault</button>
         <button disabled id="negAll" onclick="runNegative('negative')">Verify all three</button>
       </div>
-      <p>Results and downloadable reports appear in Conformance Tests.</p>
+      <p>Built-in verification covers only versions, AAGUID and raw ECDSA. Results appear in Conformance Tests.</p>
+    </div>
+    <div class="card">
+      <h2>External metadata</h2>
+      <p>Prepare a pair from the current MDS3 statement. Import the clean file, the changed file, then the clean file again in your tool. No USB session or server changes required.</p>
+      <label>Profile <select id="negMeta" onchange="resetMeta()">
+        <option value="schema">schema · string instead of number</option>
+        <option value="upv">upv · empty list</option>
+        <option value="protocolFamily">protocolFamily · uaf instead of fido2</option>
+      </select></label>
+      <button onclick="prepareMeta()">Prepare pair</button>
+      <div id="negFiles" hidden>
+        <button onclick="saveMeta('clean')">Download clean</button>
+        <button onclick="saveMeta('changed')">Download changed</button>
+      </div>
+      <p id="negMetaStatus" role="status"></p>
+    </div>
+    <div class="card">
+      <h2>External client verdict</h2>
+      <p>Record the tool’s own result, not the USB write status. Export before stopping the session. This manual record does not count toward qualification.</p>
+      <label>Sample <select id="negSample" onchange="resetVerdict()"></select></label>
+      <label>Client result <select id="negVerdict">
+        <option value="unconfirmed">Unconfirmed</option>
+        <option value="rejected">Rejected for expected reason</option>
+        <option value="accepted">Accepted invalid input</option>
+        <option value="other">Other failure or blocked</option>
+      </select></label>
+      <p><input id="negEvidence" maxlength="256" placeholder="Tool, case and report reference (no secrets)" aria-label="Evidence reference"></p>
+      <label><input id="negBaseline" type="checkbox"> Clean baseline accepted</label>
+      <label><input id="negRecovery" type="checkbox"> Clean recovery accepted</label>
+      <button id="negExport" disabled onclick="saveVerdict()">Export observation</button>
+      <p id="negReportStatus" role="status"></p>
     </div>
   </div>
       <div class="card" id="sigCard" hidden>
@@ -3396,7 +3433,71 @@ function configureRustTests(){
 }
 if(rustOnly)configureRustTests();
 let testTimer, testEpoch=0, testResult;
-function negFields(){testEl('negRaw').hidden=testEl('negFault').value!=='raw'}
+let negPair=null, metaEpoch=0, negSamples=new Map(), negUsb=[];
+function negFields(){
+  const fault=testEl('negFault').value;
+  testEl('negRaw').hidden=fault!=='raw';
+  testEl('negOne').disabled=!negSession||testEl('negStart').hidden||!['versions','aaguid','raw'].includes(fault);
+}
+function saveNegative(name,data){
+  const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  const a=document.createElement('a');
+  a.href=url;a.download='fidont-negative-'+name+'.json';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+function resetVerdict(){
+  testEl('negEvidence').value='';
+  testEl('negVerdict').value='unconfirmed';
+  testEl('negBaseline').checked=testEl('negRecovery').checked=false;
+  testEl('negReportStatus').textContent='';
+}
+function updateSamples(){
+  const el=testEl('negSample'), old=el.value;
+  const rows=negPair?[negPair.sample,...negUsb]:negUsb;
+  negSamples=new Map(rows.map(r=>[r.id,r]));
+  if(rows.map(r=>r.id+':'+r.label).join('|')!==el.dataset.list){
+    el.dataset.list=rows.map(r=>r.id+':'+r.label).join('|');
+    el.replaceChildren(new Option('Choose a sample',''),...rows.map(r=>new Option(r.label,r.id)));
+    if(negSamples.has(old))el.value=old;
+    else resetVerdict();
+  }
+  testEl('negExport').disabled=!rows.length;
+}
+function saveVerdict(){
+  const sample=negSamples.get(testEl('negSample').value);
+  const evidence=testEl('negEvidence').value.trim(), verdict=testEl('negVerdict').value;
+  const status=testEl('negReportStatus');
+  if(!sample||(!evidence&&verdict!=='unconfirmed')){
+    status.textContent='Select a sample and cite the external result for a verdict.';return;
+  }
+  saveNegative('observation',{type:'external-manual',at:new Date().toISOString(),sample,
+    verdict,evidence,baselineAccepted:testEl('negBaseline').checked,recoveryAccepted:testEl('negRecovery').checked});
+  status.textContent='Observation exported. Not a qualification result.';
+}
+function resetMeta(){
+  ++metaEpoch;negPair=null;testEl('negFiles').hidden=true;
+  testEl('negMetaStatus').textContent='';updateSamples();
+}
+async function prepareMeta(){
+  resetMeta();
+  const epoch=metaEpoch, field=testEl('negMeta').value;
+  const status=testEl('negMetaStatus');
+  try{
+    const res=await fetch('/api/metadata',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+    if(!res.ok)throw Error();
+    const clean=await res.json();
+    if(epoch!==metaEpoch)return;
+    if(clean.schema!==3||clean.protocolFamily!=='fido2'||!Array.isArray(clean.upv)||!clean.upv.length)throw Error();
+    const id=field+'-'+Date.now();
+    const changed={...clean,[field]:({schema:'3',upv:[],protocolFamily:'uaf'})[field]};
+    negPair={clean,changed,sample:{id,label:'Metadata · '+id,field}};
+    testEl('negFiles').hidden=false;status.textContent='Pair ready: '+id;
+    updateSamples();
+  }catch{if(epoch===metaEpoch)status.textContent='No compatible clean metadata available.'}
+}
+function saveMeta(which){
+  if(negPair)saveNegative(negPair.sample.id+'-'+which,negPair[which]);
+}
 function showNegative(){
   showTests(false);
   testEl('authPanel').hidden=true;
@@ -3415,7 +3516,7 @@ function runNegative(mode){
 }
 let negEpoch=0,negSession='',negBusy=false;
 function negUnknown(){
-  negSession='';
+  negSession='';negUsb=[];updateSamples();
   for(const id of ['negStart','negLive','sigCard'])testEl(id).hidden=true;
   testEl('negOne').disabled=testEl('negAll').disabled=true;
   testEl('negBanner').hidden=false;
@@ -3430,13 +3531,19 @@ async function negRefresh(force=false){
     const d=await res.json();
     if(epoch!==negEpoch)return;
     if(!res.ok||!/^([a-f0-9]{32})$/.test(d.session)||typeof d.external!=='boolean'||!Array.isArray(d.history))throw Error();
+    if(negSession!==d.session)resetVerdict();
     negSession=d.session;
     testEl('negBanner').hidden=!d.external;
     testEl('negBanner').textContent='Disposable USB session · '+(d.armed||'no fault armed')+' · '+d.count+' responses modified';
     testEl('negHistory').textContent=d.history.map((h,i)=>h+' · '+(d.events?.[i]?.state||'unknown')).join('\n');
     testEl('negStart').hidden=d.external;
     testEl('negLive').hidden=!d.external;
-    testEl('negOne').disabled=testEl('negAll').disabled=d.external;
+    testEl('negAll').disabled=d.external;negFields();
+    negUsb=d.external?(d.events||[]).map((e,i)=>({
+      id:'usb-'+e.id,label:d.history[i]+' · '+e.state,
+      event:e,fault:d.history[i]
+    })):[];
+    updateSamples();
     testEl('sigCard').hidden=d.external;
     return d;
   }catch{if(epoch===negEpoch)negUnknown()}

@@ -14,6 +14,21 @@ Select a VM runner and transport and choose **Verify selected fault** or **Verif
 
 For unattended use, the existing conformance endpoint accepts the modes `negative`, `negversions`, `negaaguid` and `negraw` with the usual dashboard origin, start intent, unique session, runner, bus and profile (factory or current). A normal conformance run and an external disposable session are mutually exclusive.
 
+## External-only profiles
+
+The **Fault** selector adds four external USB options. They require a disposable external session and are not part of **Verify all three**. Only a matching successful response containing the required field consumes a trigger. For example, an assertion without a credential descriptor does not consume the descriptor trigger.
+
+| External fault | Change |
+|---|---|
+| GetInfo option (`option`) | Return the Boolean rk option as text |
+| GetInfo algorithm (`duplicate`) | Append a copy of the first algorithm to a nonempty unique list |
+| GetAssertion (`descriptor`) | Return credential.id as text instead of bytes |
+| MakeCredential (`authdata`) | Return authData as text instead of bytes |
+
+Under **External metadata**, choose schema, upv or protocolFamily, then **Prepare pair**. Download the clean and changed JSON from the same snapshot. Import clean → changed → clean in the external tool. The changed file substitutes the string "3", an empty list or "uaf", respectively. Nothing is written to the metadata endpoint. Remove the test file from the external tool afterward.
+
+Under **External client verdict**, select the USB event or prepared metadata pair, record the independent client outcome and cite the tool, case and report reference. Record clean baseline and recovery separately. Export before stopping the session or replacing the pair. The JSON is a manual observation, not an independently verified detection or release evidence. A USB write alone leaves the verdict unconfirmed. Do not include credentials or PINs.
+
 ## External USB
 
 1. Disconnect other clients. Keep the desired physical gadget, VirtualHere or USB/IP transport selected. Choose **Start disposable session** and wait for the disposable-session banner before connecting a test client. Switching stores restarts the service. For automation, send the current GET /api/negative session value in X-FIDOnt-Session with every external control request. Refresh it after a restart. A successful switch returns HTTP 202. Confirm the new session and store state before continuing.

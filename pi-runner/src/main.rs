@@ -829,12 +829,15 @@ fn main() {
                     let negative=&control.negative;
                     let before=negative.count();
                     if packet[4]&0x80!=0 {negative_opcode=packet[7];}
-                    let assertion=negative.enabled() && negative_frame.complete_for(&packet,true) && negative_opcode==2;
+                    let complete=negative.enabled() && negative_frame.complete_for(&packet,true);
+                    let assertion=complete && negative_opcode==2;
                     let mut out_packets: Vec<[u8; 64]> =
                         hid.with_processing(&packet, &control.waiting_for_up, || {
                             fidont_pi::negative::on_bus(if assertion{"hid"}else{""}, || ctap.process_hid_packet(&packet, Transport::MainHid).collect())
                         });
-                    negative.hid(&packet,&mut out_packets);
+                    if complete && (negative_opcode!=4 || packet[4..8]==[0x90,0,1,4]) {
+                        negative.hid_response(&packet,negative_opcode,&mut out_packets);
+                    }
                     negative.associate(before,"hid",u32::from_be_bytes(packet[..4].try_into().unwrap()) as u64);
                     let mut sent=false;
                     control.bind_qualification(None);

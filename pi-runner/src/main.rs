@@ -614,8 +614,10 @@ fn main() {
     control.bind_attestation(&ctap_shared);
     install_credential_management(&ctap_shared, &control);
 
+    let fixture_hid = std::env::var("FIDONT_FIXTURE").as_deref() == Ok("1")
+        && args.store_path == std::path::Path::new("/run/fidont-test/store.bin");
     let _http_handle = if let Some(addr) = args.http_addr.clone() {
-        match fidont_pi::control::spawn_http_server(addr, control.clone()) {
+        match fidont_pi::control::spawn_http_server(addr, control.clone(), fixture_hid) {
             Ok(h) => Some(h),
             Err(e) => {
                 control.push_log(format!("[http] Warning: failed to start HTTP server: {e}"));
@@ -660,8 +662,6 @@ fn main() {
     let mut negative_frame=LegacyFrame::default();
     let mut negative_opcode=0;
     let mut legacy = LegacyFrame::default();
-    let fixture_hid = std::env::var("FIDONT_FIXTURE").as_deref() == Ok("1")
-        && args.store_path == std::path::Path::new("/run/fidont-test/store.bin");
     let mut had_connected = hid.is_connected();
     let mut rebind = HidRebind::default();
     control.push_log(format!(

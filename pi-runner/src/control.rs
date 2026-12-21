@@ -1955,6 +1955,7 @@ fn query_pairs(target: &str) -> Vec<(String, String)> {
 pub fn spawn_http_server(
     bind_addr: String,
     control: Arc<ControlState>,
+    fixture: bool,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&bind_addr)?;
     let sampler = Arc::downgrade(&control);
@@ -1973,7 +1974,7 @@ pub fn spawn_http_server(
     })?;
     control.push_log(format!("[http] Dashboard & CTAP console listening on http://{bind_addr}/"));
 
-    serve_dashboard(listener, control)
+    serve_listener(listener, control, fixture && bind_addr == "127.0.0.1:18088")
 }
 
 /// Serve a pre-bound socket without spawning system status probes. Callers
@@ -1982,6 +1983,15 @@ pub fn serve_dashboard(
     listener: TcpListener,
     control: Arc<ControlState>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
+    serve_listener(listener, control, false)
+}
+
+fn serve_listener(
+    listener: TcpListener,
+    control: Arc<ControlState>,
+    fixture: bool,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let live = fixture && listener.local_addr()?.ip().is_loopback();
     listener.set_nonblocking(true)?;
     Ok(thread::spawn(move || {
         while !control.shutdown.load(Ordering::Relaxed) {
@@ -1992,7 +2002,7 @@ pub fn serve_dashboard(
                         continue;
                     }
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                    handle_client(&mut stream, &control);
+                    handle_client(&mut stream, &control, live);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(25));
@@ -2127,7 +2137,7 @@ fn dashboard_test_request_validation() {
     }
 }
 
-fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) {
+fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, live: bool) {
     let mut buf = [0u8; 16384];
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut n = 0;
@@ -2625,14 +2635,25 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>) 
                 ),
             }
         }
-        ("GET", "/api/metadata") => match control.conformance_metadata_json() {
-            Some(body) => ("200 OK", "application/json", body),
-            None => (
-                "503 Service Unavailable",
-                "application/json",
-                r#"{"error":"authenticator GetInfo unavailable"}"#.to_string(),
-            ),
-        },
+        // The isolated runner uses the bare metadata URL as its live snapshot.
+        // Downloads and the public dashboard always use MDS placeholders.
+        ("GET", "/api/metadata" | "/api/fixture/live-info")
+            if path == "/api/metadata" || (live && target == path) =>
+        {
+            let snapshot = if live && target == path {
+                control.mds3_metadata_json()
+            } else {
+                control.conformance_metadata_json()
+            };
+            match snapshot {
+                Some(body) => ("200 OK", "application/json", body),
+                None => (
+                    "503 Service Unavailable",
+                    "application/json",
+                    r#"{"error":"authenticator GetInfo unavailable"}"#.to_string(),
+                ),
+            }
+        }
         ("GET", "/api/revision") => {
             let kind = query_param(target, "kind").unwrap_or("");
             let id = query_param(target, "revision").and_then(|v| v.parse().ok());
@@ -4611,6 +4632,45 @@ document.addEventListener('visibilitychange', () => {
 </body>
 </html>
 "#;
+
+#[test]
+fn fixture_live_info_is_separate_from_metadata_exports() {
+    use crate::env::PiEnv;
+    use crate::hid::{MemoryHidTransport, SharedHid};
+    use std::net::TcpStream;
+
+    let control = Arc::new(ControlState::new(UpMode::Auto, 0, false, PathBuf::new()));
+    let hid = SharedHid::new(MemoryHidTransport::default());
+    let env = PiEnv::new(None, hid, control.clone()).unwrap();
+    control.publish_authenticator(&mut opensk::Ctap::new(env), None);
+    let raw = control.mds3_metadata_json().unwrap();
+    let export = control.conformance_metadata_json().unwrap();
+    assert_ne!(raw, export);
+    for fixture in [false, true] {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        control.shutdown.store(false, Ordering::Relaxed);
+        let server = serve_listener(socket, control.clone(), fixture).unwrap();
+        let get = |path: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let live = get("/api/fixture/live-info");
+        if fixture {
+            assert!(live.ends_with(&raw));
+        } else {
+            assert!(live.starts_with("HTTP/1.1 404"));
+        }
+        assert!(get("/api/metadata").ends_with(if fixture { &raw } else { &export }));
+        assert!(get("/api/metadata?download=1").ends_with(&export));
+        control.shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+    assert_eq!(control.mds3_metadata_json().unwrap(), raw);
+}
 
 #[cfg(test)]
 mod build_info_tests {

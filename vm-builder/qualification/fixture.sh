@@ -340,7 +340,7 @@ for runner in $runners; do
     start_profile
     # HTTP supplies dashboard status, dynamic metadata and UI-only management actions.
     timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/qualification HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | grep -F '"state":"running"' >/dev/null
-    timeout 20 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/metadata HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | sed '1,/^\r$/d' > "$state/live.json"
+    timeout 20 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18088; printf "GET /api/fixture/live-info HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' | sed '1,/^\r$/d' > "$state/live.json"
     if [[ $mode == full ]]; then
         export FIDONT_FULL_RUNNER="$runner"
         run_group full full "$metadata"

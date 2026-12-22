@@ -4751,7 +4751,7 @@ mod build_info_tests {
     #[test]
     fn test_build_info_json_and_status_embed_compiled_identity() {
         assert_eq!(BUILD_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(BUILD_VERSION, "0.2.16");
+        assert_eq!(BUILD_VERSION, "0.2.17");
         assert!(!BUILD_FIDONT_COMMIT.is_empty() && BUILD_FIDONT_COMMIT != "unknown");
         assert!(
             BUILD_OPENSK_COMMIT.len() == 40

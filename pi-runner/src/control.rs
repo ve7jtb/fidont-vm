@@ -228,7 +228,7 @@ impl Default for CommittedAuthenticatorState {
             packed_attestation: PackedAttestationConfig::default(),
             profile: Default::default(),
             mtc: Default::default(),
-            disabled_cred_algs: Vec::new(),
+            disabled_cred_algs: opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec(),
             disabled_ps_algs: Vec::new(),
             credential_revision: 0,
             credentials: None,

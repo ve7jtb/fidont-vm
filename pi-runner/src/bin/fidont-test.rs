@@ -280,7 +280,8 @@ fn expected_fields(pin: bool, filtered: bool, policy: settings::Policy) -> Vec<(
         .collect();
     fields.push((4, Value::map(map)));
     let algs = [
-        -7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -56, -57, -59, -60, -257,
+        -7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -56, -57, -59, -60, -37, -38, -39,
+        -257, -258, -259,
     ];
     let list = algs
         .into_iter()

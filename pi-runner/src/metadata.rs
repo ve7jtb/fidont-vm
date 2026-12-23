@@ -11,7 +11,7 @@ use opensk::ctap::response::AuthenticatorGetInfoResponse;
 
 
 
-/// All 16 supported credential COSE algorithms with their FIDO MDS3 `authenticationAlgorithms` name.
+/// All 22 supported credential COSE algorithms with their FIDO MDS3 `authenticationAlgorithms` name.
 pub const ALL_CRED_ALGS: &[(i64, &str)] = &[
     (-7, "secp256r1_ecdsa_sha256_raw"),
     (-35, "secp384r1_ecdsa_sha384_raw"),
@@ -28,7 +28,13 @@ pub const ALL_CRED_ALGS: &[(i64, &str)] = &[
     (-57, "mldsa87_es384_raw"),
     (-59, "fndsa512_fndsa_raw"),
     (-60, "fndsa1024_fndsa_raw"),
+    (-37, "rsassa_pss_sha256_raw"),
+    (-38, "rsassa_pss_sha384_raw"),
+    (-39, "rsassa_pss_sha512_raw"),
     (-257, "rsassa_pkcsv15_sha256_raw"),
+    (-258, "rsassa_pkcsv15_sha384_raw"),
+    (-259, "rsassa_pkcsv15_sha512_raw"),
+    (-65535, "rsassa_pkcsv15_sha1_raw"),
 ];
 
 pub use opensk::ctap::preview_sign::SUPPORTED_PREVIEW_SIGN_ALGS as ALL_PREVIEW_SIGN_ALGS;
@@ -44,12 +50,18 @@ pub(crate) fn cred_alg_meta(alg: i64) -> (&'static str, &'static str, &'static s
         -47 => ("ES256K", "fido", "classical", "fido_classical"),
         -8 => ("EdDSA (Ed25519)", "fido", "classical", "fido_classical"),
         -53 => ("Ed448", "fido", "classical", "fido_classical"),
+        -37 => ("PS256", "fido", "classical", "fido_classical"),
+        -38 => ("PS384", "fido", "classical", "fido_classical"),
+        -39 => ("PS512", "fido", "classical", "fido_classical"),
         -257 => ("RS256", "fido", "classical", "fido_classical"),
+        -258 => ("RS384", "fido", "classical", "fido_classical"),
+        -259 => ("RS512", "fido", "classical", "fido_classical"),
         -48 => ("ML-DSA-44", "fido", "pq", "fido_pq"),
         -49 => ("ML-DSA-65", "fido", "pq", "fido_pq"),
         -50 => ("ML-DSA-87", "fido", "pq", "fido_pq"),
         -267 => ("ESB384 (Brainpool)", "experimental", "classical", "exp_classical"),
         -268 => ("ESB512 (Brainpool)", "experimental", "classical", "exp_classical"),
+        -65535 => ("RS1 (Legacy SHA-1)", "experimental", "classical", "exp_classical"),
         -59 => ("FN-DSA-512", "experimental", "pq", "exp_pq"),
         -60 => ("FN-DSA-1024", "experimental", "pq", "exp_pq"),
         -56 => ("ML-DSA-65-ES384", "experimental", "pq", "exp_pq"),
@@ -62,7 +74,7 @@ pub(crate) fn cred_alg_meta(alg: i64) -> (&'static str, &'static str, &'static s
 pub fn preset_disabled_algorithms(preset: &str) -> Option<(Vec<i64>, Vec<i64>)> {
     let keep: fn(i64) -> bool = match preset.trim().to_ascii_lowercase().as_str() {
         "all" => |_| true,
-        "classical" => |a| cred_alg_meta(a).2 == "classical",
+        "classical" => |a| cred_alg_meta(a).2 == "classical" && a != -65535,
         "pq" => |a| cred_alg_meta(a).2 == "pq",
         "mldsa" => |a| matches!(a, -48 | -49 | -50),
         "fido" | "standard" | "fido_supported" => |a| cred_alg_meta(a).1 == "fido",

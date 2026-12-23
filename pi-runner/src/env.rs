@@ -574,6 +574,9 @@ impl PiEnv {
                 .chunks_exact(8)
                 .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
                 .collect()),
+            None if key == keys::DISABLED_CREDENTIAL_ALGORITHMS => {
+                Ok(opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec())
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -605,7 +608,7 @@ impl PiEnv {
             (keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, preview_sign),
         ] {
             let Some(algs) = list else { continue };
-            updates.push(if algs.is_empty() {
+            updates.push(if algs.is_empty() && key != keys::DISABLED_CREDENTIAL_ALGORITHMS {
                 StoreUpdate::Remove { key }
             } else {
                 let value: Vec<u8> = algs.iter().flat_map(|alg| alg.to_le_bytes()).collect();
@@ -1210,7 +1213,10 @@ mod tests {
         // Request disabling ES256 (-7) without committing yet.
         control.set_algorithm_enabled("credential", -7, false).unwrap();
         assert!(control.has_pending_algorithms());
-        assert_eq!(control.disabled_cred_algs(), Vec::<i64>::new());
+        assert_eq!(
+            control.disabled_cred_algs(),
+            opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec()
+        );
         assert_eq!(control.algorithms_json(), before_algs_json);
 
         // Commit the pending algorithm change atomically with snapshot + GetInfo.
@@ -1271,12 +1277,12 @@ mod tests {
         fs::rename(saved, &store_path).unwrap();
 
         assert!(write_res.is_err(), "write to read-only dir must fail");
-        assert!(
+        assert_eq!(
             ctap.env()
                 .persist()
                 .disabled_credential_algorithms()
-                .unwrap()
-                .is_empty(),
+                .unwrap(),
+            opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec(),
             "in-memory store must roll back on failed flush"
         );
         let after_algs: Vec<i64> = ctap
@@ -1292,6 +1298,61 @@ mod tests {
             "failed algorithm write must not affect live GetInfo"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rs1_disabled_by_default_and_toggleable_persists() {
+        let dir = std::env::temp_dir().join(format!("fidont_rs1_default_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("store.bin");
+
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            50,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let env = PiEnv::new(Some(store_path.clone()), hid, control.clone()).unwrap();
+        let mut ctap = opensk::Ctap::new(env);
+
+        // Fresh store: RS1 (-65535) is OFF by default, while PS256/PS384/PS512/RS384/RS512 are ON.
+        let initial_algs: Vec<i64> = ctap
+            .get_info()
+            .unwrap()
+            .algorithms
+            .unwrap()
+            .iter()
+            .map(|p| p.alg as i64)
+            .collect();
+        assert!(!initial_algs.contains(&-65535), "RS1 must be off by default");
+        for alg in [-37, -38, -39, -257, -258, -259] {
+            assert!(
+                initial_algs.contains(&alg),
+                "RSA alg {alg} must be enabled by default"
+            );
+        }
+
+        // Explicitly enable RS1 (empty disabled list) and verify it persists across reopen.
+        ctap.env().update_algorithms(Some(&[]), None).unwrap();
+        drop(ctap);
+
+        let hid2 = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let env2 = PiEnv::new(Some(store_path), hid2, control).unwrap();
+        let mut ctap2 = opensk::Ctap::new(env2);
+        let reopened_algs: Vec<i64> = ctap2
+            .get_info()
+            .unwrap()
+            .algorithms
+            .unwrap()
+            .iter()
+            .map(|p| p.alg as i64)
+            .collect();
+        assert!(
+            reopened_algs.contains(&-65535),
+            "Explicitly enabled RS1 must stay enabled after reopening store"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

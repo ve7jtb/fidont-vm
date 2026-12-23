@@ -3,8 +3,9 @@ use super::*;
 use sk_cbor::{cbor_array, cbor_bytes, cbor_map};
 use std::process::{Command, Stdio};
 
-const ALGS: [i64; 16] = [
-    -7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -56, -57, -59, -60, -257,
+const ALGS: [i64; 21] = [
+    -7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -56, -57, -59, -60, -37, -38, -39, -257,
+    -258, -259,
 ];
 fn make(alg: i64, pref: &str, challenge: [u8; 32]) -> Vec<u8> {
     let mut entries = cbor_map! {

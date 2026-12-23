@@ -161,11 +161,107 @@ pub fn build_ffs_strings() -> Vec<u8> {
     buf
 }
 
+// FunctionFS synchronous writes wait for the host even with O_NONBLOCK.
+// One native AIO context per enable keeps the bulk reader independent of
+// interrupt polling. Dropping the context cancels/drains its single request
+// before the next enable or before closing the FunctionFS descriptors.
+struct SlotInterrupt {
+    file: File,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    context: libc::c_ulong,
+}
+
+impl SlotInterrupt {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            context: 0,
+        }
+    }
+
+    fn cancel(&mut self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if self.context != 0 {
+            // SAFETY: this object uniquely owns the kernel-created context.
+            if unsafe { libc::syscall(libc::SYS_io_destroy, self.context) } == 0 {
+                self.context = 0;
+            } else {
+                eprintln!("CCID interrupt teardown failed: {}", io::Error::last_os_error());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn notify(&mut self) -> io::Result<()> {
+        self.cancel();
+        if self.context != 0 {
+            return Err(io::Error::other("previous slot notification still active"));
+        }
+        static MESSAGE: [u8; 2] = RDR_TO_PC_NOTIFY_SLOT_CHANGE;
+        // SAFETY: io_setup takes a zeroed context; io_submit copies the
+        // iocb synchronously. The payload has static lifetime and the file
+        // stays open until io_destroy completes. No user callback is used.
+        unsafe {
+            if libc::syscall(libc::SYS_io_setup, 1usize, &mut self.context) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cb: libc::iocb = std::mem::zeroed();
+            cb.aio_lio_opcode = 1; // IOCB_CMD_PWRITE
+            cb.aio_fildes = self.file.as_raw_fd() as u32;
+            cb.aio_buf = MESSAGE.as_ptr() as u64;
+            cb.aio_nbytes = MESSAGE.len() as u64;
+            let list = [&mut cb as *mut libc::iocb];
+            let n = libc::syscall(libc::SYS_io_submit, self.context, 1usize, list.as_ptr());
+            if n != 1 {
+                let err = if n < 0 { io::Error::last_os_error() } else { io::ErrorKind::WouldBlock.into() };
+                self.cancel();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    fn notify(&mut self) -> io::Result<()> {
+        let _ = (&self.file, RDR_TO_PC_NOTIFY_SLOT_CHANGE);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Drop for SlotInterrupt {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn slot_interrupt_reenable_and_cancel() {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a valid C string, and ownership of the new fd passes to File.
+    let fd = unsafe { libc::memfd_create(c"slot-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut slot = SlotInterrupt::new(file.try_clone().unwrap());
+    for _ in 0..2 {
+        slot.notify().unwrap();
+        assert_ne!(slot.context, 0);
+        slot.cancel();
+        slot.cancel();
+        assert_eq!(slot.context, 0);
+        let mut buf = [0; 2];
+        std::io::Seek::rewind(&mut file).unwrap();
+        file.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, RDR_TO_PC_NOTIFY_SLOT_CHANGE);
+    }
+}
+
 struct FfsEndpoints {
+    ep_int: SlotInterrupt, // drain before closing ep0
     _ep0: File,
     ep_out: File, // ep1: Host -> Device
     ep_in: File,  // ep2: Device -> Host
-    ep_int: File, // ep3: Interrupt IN
 }
 
 impl FfsEndpoints {
@@ -210,7 +306,7 @@ impl FfsEndpoints {
             _ep0: ep0,
             ep_out,
             ep_in,
-            ep_int,
+            ep_int: SlotInterrupt::new(ep_int),
         })
     }
 }
@@ -551,7 +647,7 @@ fn record_bus_event(control: &ControlState, event: u8) {
 fn process_ep0_events(
     control: &ControlState,
     ep0: &mut File,
-    ep_int: &mut File,
+    ep_int: &mut SlotInterrupt,
     abort_setup: &mut Option<(u8, u8)>,
 ) -> Ep0Transition {
     let mut ev_buf = [0u8; FFS_EVENT_SIZE * 4];
@@ -567,10 +663,13 @@ fn process_ep0_events(
                 FFS_EVENT_ENABLE => {
                     *abort_setup = None;
                     transition = Ep0Transition::Enabled;
-                    let _ = ep_int.write(&RDR_TO_PC_NOTIFY_SLOT_CHANGE);
+                    if let Err(err) = ep_int.notify() {
+                        control.push_log(format!("[ccid] slot notification failed: {err}"));
+                    }
                 }
                 FFS_EVENT_DISABLE | FFS_EVENT_UNBIND => {
                     *abort_setup = None;
+                    ep_int.cancel();
                     transition = Ep0Transition::Disabled;
                 }
                 FFS_EVENT_SETUP => {

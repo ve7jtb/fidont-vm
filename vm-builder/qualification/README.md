@@ -4,7 +4,7 @@ Use a fresh disposable overlay of the matching FIDOnt VM on each architecture. T
 
 ## Conformance Tests in the VM dashboard
 
-Public v0.2.17 release VMs run Rust integrity and regression checks with
+Public v0.2.18 release VMs run Rust integrity and regression checks with
 a pinned Node runtime for orchestration. They support both configuration profiles
 and both transports. The two GetInfo checks and six signature cases run with
 factory settings and both transports selected. Private dashboard images add

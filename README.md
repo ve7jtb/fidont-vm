@@ -480,7 +480,7 @@ the same ARM64 seed. Full guest OS boot tests remain separate.
 
 ### Dashboard conformance tests
 
-Open [Conformance Tests](vm-builder/qualification/README.md#conformance-tests-in-the-vm-dashboard) on a public v0.2.18 VM to run Rust integrity or regression checks over simulated USB HID and CCID. Choose factory or current configuration. USB sharing pauses while the tests use temporary credentials. Download the report before rebooting. The private image also includes the ECMAScript runner, credential lifecycle and full authenticator suite.
+Open [Conformance Tests](vm-builder/qualification/README.md#conformance-tests-in-the-vm-dashboard) on a public v0.2.19 VM to run Rust integrity or regression checks over simulated USB HID and CCID. Choose factory or current configuration. USB sharing pauses while the tests use temporary credentials. Download the report before rebooting. The private image also includes the ECMAScript runner, credential lifecycle and full authenticator suite.
 
 ### Negative Tests
 

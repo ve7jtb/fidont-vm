@@ -4,7 +4,7 @@ Use a fresh disposable overlay of the matching FIDOnt VM on each architecture. T
 
 ## Conformance Tests in the VM dashboard
 
-Public v0.2.18 release VMs run Rust integrity and regression checks with
+Public v0.2.19 release VMs run Rust integrity and regression checks with
 a pinned Node runtime for orchestration. They support both configuration profiles
 and both transports. The two GetInfo checks and six signature cases run with
 factory settings and both transports selected. Private dashboard images add
@@ -65,7 +65,7 @@ The **Configuration** selector applies to all three actions.
 * **Run Full Authenticator Suite** runs the original ECMAScript CTAP 2.3
   authenticator inventory. It overrides the runner and transport selectors. Protocol cases
   and shared setup use HID. The NFC file sends test APDUs over CCID.
-  This profile registers 578 cases including 10 Bluetooth LE cases that
+  This profile registers 618 cases including 10 Bluetooth LE cases that
   skip on a USB-only guest. UpdateAndDelete F-3 and F-4 come from the
   headless supplement pinned to `credmgmt-rpid-scoping-tests` at `24bedc3`.
   They check that a token scoped to another RP cannot update or delete a

@@ -545,6 +545,56 @@ fn selected_case(id: &str, transport: &str) -> Option<String> {
     }
 }
 
+fn planned_cases(base: &str, policy: &settings::Policy, transport: &str, mode: &str) -> Vec<String> {
+    let mut cases = Vec::new();
+    let mut inventory = base.trim_end().to_string();
+    for alg in &policy.disabled {
+        if ![-7, -59, -60].contains(alg) {
+            inventory.push_str(&format!("\ncross.hid.ccid.{alg} regression\ncross.ccid.hid.{alg} regression"));
+        }
+    }
+    for line in inventory.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut cols = line.split_whitespace();
+        let Some(id) = selected_case(cols.next().expect("nonempty case"), transport) else {
+            continue;
+        };
+        if cols.next() == Some("regression") && mode != "regression" {
+            continue;
+        }
+        let mut id = id;
+        if !id.starts_with("info.") {
+            let alg = id.rsplit('.').next().unwrap().parse::<i64>().unwrap();
+            if policy.disabled.contains(&alg) || policy.always_uv {
+                let kind = if policy.disabled.contains(&alg) { "reject" } else { "uv-required" };
+                id = format!("{kind}.{}", id.split_once('.').unwrap().1);
+            }
+        }
+        cases.push(id);
+    }
+    cases
+}
+
+#[test]
+fn dashboard_factory_checks_rs1_on_both_buses() {
+    let factory = settings::Policy::factory(true);
+    let cases = planned_cases(CASES, &factory, "both", "regression");
+    assert_eq!(cases.len(), 10);
+    assert_eq!(&cases[8..], ["reject.hid.ccid.-65535", "reject.ccid.hid.-65535"]);
+    assert_eq!(planned_cases(CASES, &factory, "both", "integrity"), ["info.hid", "info.ccid"]);
+    assert_eq!(planned_cases(CASES, &settings::Policy::factory(false), "both", "regression"), cases[..8]);
+}
+
+#[test]
+fn current_profile_preserves_cases_across_blank_lines() {
+    let policy = settings::Policy::parse("0:0:4:1:-65535,-7").unwrap();
+    let input = format!("  # comment\n\n{CASES}\n  \ninfo.hid integrity\n");
+    let cases = planned_cases(&input, &policy, "ccid", "regression");
+    assert_eq!(cases, ["info.ccid", "reject.ccid.ccid.-7", "same.ccid.ccid.-59",
+        "same.ccid.ccid.-60", "reject.ccid.ccid.-65535"]);
+    let enabled = settings::Policy::parse("0:0:4:1:").unwrap();
+    assert_eq!(planned_cases(CASES, &enabled, "both", "regression").len(), 8);
+}
+
 #[test]
 fn transport_selection() {
     for bus in ["hid", "ccid"] {
@@ -686,28 +736,7 @@ fn main() {
     let mut baseline = None;
     let mut elapsed = Vec::new();
     let policy = settings::Policy::selected();
-    let mut inventory = CASES.to_string();
-    for alg in &policy.disabled {
-        if ![-7, -59, -60].contains(alg) {
-            inventory.push_str(&format!("\ncross.hid.ccid.{alg} regression\ncross.ccid.hid.{alg} regression"));
-        }
-    }
-    for line in inventory.trim().lines().filter(|l| !l.starts_with('#')) {
-        let mut cols = line.split_whitespace();
-        let Some(id) = selected_case(cols.next().unwrap(), &transport) else {
-            continue;
-        };
-        if cols.next() == Some("regression") && args[0] != "regression" {
-            continue;
-        }
-        let mut id = id;
-        if !id.starts_with("info.") {
-            let alg = id.rsplit('.').next().unwrap().parse::<i64>().unwrap();
-            if policy.disabled.contains(&alg) || policy.always_uv {
-                let kind = if policy.disabled.contains(&alg) { "reject" } else { "uv-required" };
-                id = format!("{kind}.{}", id.split_once('.').unwrap().1);
-            }
-        }
+    for id in planned_cases(CASES, &policy, &transport, &args[0]) {
         let start = std::time::Instant::now();
         eprintln!("running {id}");
         if std::env::var_os("FIDONT_DASHBOARD_JOB").is_some() {

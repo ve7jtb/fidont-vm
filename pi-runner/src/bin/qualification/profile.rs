@@ -46,12 +46,18 @@ impl Policy {
         })
     }
 
+    pub(super) fn factory(dashboard: bool) -> Self {
+        // Dashboard factory profiles disable legacy RS1. The standalone
+        // offline fixture has a separate, fixed eight-case inventory.
+        Self::parse(if dashboard { "0:0:4:1:-65535" } else { "0:0:4:1:" }).unwrap()
+    }
+
     pub fn selected() -> Self {
         if current() {
             assert_eq!(std::env::var("FIDONT_DASHBOARD_JOB").as_deref(), Ok("1"));
             Self::parse(&std::env::var("FIDONT_EXPECTED_PROFILE").unwrap()).unwrap()
         } else {
-            let mut p = Self::parse("0:0:4:1:").unwrap();
+            let mut p = Self::factory(std::env::var("FIDONT_DASHBOARD_JOB").as_deref() == Ok("1"));
             if let Ok(minimum) = std::env::var("FIDONT_FACTORY_MIN_PIN_LENGTH") {
                 p.minimum = minimum.parse().unwrap();
                 assert!((4..=63).contains(&p.minimum));

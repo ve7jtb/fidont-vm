@@ -79,7 +79,12 @@ ALGORITHMS = {
     -57: "mldsa87_es384_raw",
     -59: "fndsa512_fndsa_raw",
     -60: "fndsa1024_fndsa_raw",
+    -37: "rsassa_pss_sha256_raw",
+    -38: "rsassa_pss_sha384_raw",
+    -39: "rsassa_pss_sha512_raw",
     -257: "rsassa_pkcsv15_sha256_raw",
+    -258: "rsassa_pkcsv15_sha384_raw",
+    -259: "rsassa_pkcsv15_sha512_raw",
 }
 
 

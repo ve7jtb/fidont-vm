@@ -102,10 +102,15 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
         ));
     }
     for key in [PQ_FORMAT, ENTERPRISE_FORMAT] {
-        if let Some(value) = store.find(key).map_err(image_error)?
-            && !matches!(value.as_slice(), b"none" | b"mtc" | b"packed")
-        {
-            return Err(image_error("invalid attestation default"));
+        if let Some(value) = store.find(key).map_err(image_error)? {
+            let valid = match value.as_slice() {
+                b"none" | b"mtc" | b"packed" => true,
+                b"packed-self" => key == PQ_FORMAT,
+                _ => false,
+            };
+            if !valid {
+                return Err(image_error("invalid attestation default"));
+            }
         }
     }
     match store.find(IMAGE_RECORD).map_err(image_error)? {
@@ -667,6 +672,7 @@ impl PiEnv {
         match self.find(key).ok().flatten().as_deref() {
             Some(b"mtc") => Mtc,
             Some(b"none") => NoneFormat,
+            Some(b"packed-self") if !enterprise => PackedSelf,
             _ => Packed,
         }
     }

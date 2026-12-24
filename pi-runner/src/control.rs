@@ -319,6 +319,7 @@ use opensk::ctap::preview_sign::SelectedAttestationFormat as AttestationFormat;
 fn parse_format(name: &str) -> Option<AttestationFormat> {
     match name {
         "packed" => Some(AttestationFormat::Packed),
+        "packed-self" | "self" => Some(AttestationFormat::PackedSelf),
         "none" => Some(AttestationFormat::NoneFormat),
         "mtc" => Some(AttestationFormat::Mtc),
         _ => None,
@@ -328,8 +329,19 @@ fn parse_format(name: &str) -> Option<AttestationFormat> {
 fn format_name(value: AttestationFormat) -> &'static str {
     match value {
         AttestationFormat::Packed => "packed",
+        AttestationFormat::PackedSelf => "packed-self",
         AttestationFormat::NoneFormat => "none",
         AttestationFormat::Mtc => "mtc",
+    }
+}
+
+fn effective_batch_profile(
+    state: &CommittedAuthenticatorState,
+) -> &crate::attestation::BatchProfile {
+    if state.snapshot.pq_default == AttestationFormat::PackedSelf {
+        &crate::attestation::BatchProfile::Surrogate
+    } else {
+        &state.profile
     }
 }
 
@@ -1432,7 +1444,10 @@ impl ControlState {
                 return Err((409, "Enable enterprise attestation first"));
             }
             let value = query_param(target, "format").and_then(parse_format)
-                .ok_or((400, "Choose packed, none or mtc"))?;
+                .ok_or((400, "Choose packed, packed-self, none or mtc"))?;
+            if enterprise && value == AttestationFormat::PackedSelf {
+                return Err((400, "Enterprise attestation cannot use self-attestation"));
+            }
             if value == AttestationFormat::Mtc && !state.mtc.validated(usize::from(enterprise)) {
                 return Err((409, "MTC requires a verified anchor for this role"));
             }
@@ -1589,16 +1604,17 @@ impl ControlState {
         let state = self.committed_state();
         Some(verified_metadata(
             state.get_info.as_ref()?,
-            &state.profile,
+            effective_batch_profile(&state),
             &state.mtc,
         ))
     }
 
     fn conformance_metadata_json(&self) -> Option<String> {
         let state = self.committed_state();
+        let profile = effective_batch_profile(&state).clone();
         Some(crate::metadata::conformance_metadata(
             state.get_info?,
-            &state.profile,
+            &profile,
             &state.mtc,
         ))
     }
@@ -1636,10 +1652,11 @@ impl ControlState {
         let vhci_loopback = daemons.lines().any(|s| s == "loopback");
         let state = self.committed_state();
         let packed_att_json = Self::profile_json(&state);
+        let eff_profile = effective_batch_profile(&state);
         let trust_json = format!(r#"{{"profile":"{}","leaf_sha256":"{}","batch_mtc":{},"enterprise_mtc":{},"pq_default":"{}","enterprise_default":"{}","types":[{}]}}"#,
-            state.profile.name(), state.mtc.leaf_sha256(), state.mtc.validated(0),
+            eff_profile.name(), state.mtc.leaf_sha256(), state.mtc.validated(0),
             state.mtc.validated(1), format_name(state.snapshot.pq_default),
-            format_name(state.snapshot.enterprise_default), state.mtc.types(&state.profile));
+            format_name(state.snapshot.enterprise_default), state.mtc.types(eff_profile));
         let snap = state.snapshot;
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
@@ -3348,15 +3365,16 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <fieldset class="att-group" id="batchSettings">
         <legend>Batch attestation</legend>
         <div class="row">
-          <label for="pqDefault">Default PQ format</label>
+          <label for="pqDefault">Default format</label>
           <select id="pqDefault" disabled onchange="saveAttestation(this)">
-            <option value="packed">Packed</option>
+            <option value="packed">Packed (Batch x5c)</option>
+            <option value="packed-self">Packed (Self-Attestation — all algorithms)</option>
             <option value="none">None</option>
             <option value="mtc" id="pqMtc">MTC</option>
           </select>
           <span id="pqSave" role="status"></span>
         </div>
-        <p>Saves immediately. Applies to non-enterprise ML-DSA, FN-DSA and composite credentials when the client gives no format preference.</p>
+        <p>Saves immediately. Packed, None and MTC apply to non-enterprise PQ credentials when the client gives no format preference; Packed (Self-Attestation) applies across all supported classical and PQ credential algorithms (zero AAGUID, no x5c).</p>
         <p id="pqWarning" hidden></p>
         <div class="kv">
           <div class="k">Certificate</div><div class="v" id="stBatch">—</div>

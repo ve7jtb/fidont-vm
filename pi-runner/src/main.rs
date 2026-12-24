@@ -1633,6 +1633,7 @@ mod credential_management_tests {
         verify_ep(true);
         check(true, -48, None, "packed");
         post("enterprise-default?format=mtc", 409);
+        post("enterprise-default?format=packed-self", 400);
         post("enterprise-default?format=none", 200);
         check(true, -7, None, "none");
         check(true, -48, Some("packed"), "packed");
@@ -1640,6 +1641,36 @@ mod credential_management_tests {
         post("enterprise?enabled=false", 200);
         verify_ep(false);
         check(false, -48, None, "none");
+
+        // Explicit packed self-attestation applies across both classical and PQ algorithms,
+        // omits x5c, zeroes authData.aaguid (WebAuthn §8.2), updates MDS3 to basic_surrogate,
+        // and survives restart.
+        post("pq-default?format=packed-self", 200);
+        assert!(control.status_json().contains(r#""pq_default":"packed-self""#));
+        assert!(control.mds3_metadata_json().unwrap().contains(r#""basic_surrogate""#));
+        for alg in [-7i64, -37, -48] {
+            let mut req = vec![1];
+            opensk::ctap::cbor_write(
+                cbor_map! {
+                    1 => cbor_bytes!(vec![0x55; 32]),
+                    2 => cbor_map! { "id" => cbor_text!("self.example") },
+                    3 => cbor_map! { "id" => cbor_bytes!(vec![9, 8, 7]) },
+                    4 => cbor_array![cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") }],
+                },
+                &mut req,
+            )
+            .unwrap();
+            let resp = shared.lock().unwrap().process_apdu_cbor(&req);
+            assert_eq!(resp[0], 0, "packed-self MakeCredential failed for alg {alg}");
+            let fields = opensk::ctap::cbor_read(&resp[1..]).unwrap().extract_map().unwrap();
+            let fmt = fields.iter().find(|(k, _)| *k == cbor_int!(1)).unwrap().1.clone().extract_text_string().unwrap();
+            let auth_data = fields.iter().find(|(k, _)| *k == cbor_int!(2)).unwrap().1.clone().extract_byte_string().unwrap();
+            let stmt = fields.iter().find(|(k, _)| *k == cbor_int!(3)).unwrap().1.clone().extract_map().unwrap();
+            assert_eq!(fmt, "packed");
+            assert_eq!(&auth_data[37..53], &[0u8; 16], "packed-self must zero AAGUID for alg {alg}");
+            assert!(stmt.iter().all(|(k, _)| *k != cbor_text!("x5c")), "packed-self must omit x5c");
+            assert!(stmt.contains(&(cbor_text!("alg"), cbor_int!(alg))), "packed-self alg mismatch");
+        }
         control.shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
         drop((shared, control));
@@ -1647,7 +1678,7 @@ mod credential_management_tests {
         assert_eq!(reopened.lock().unwrap().env().find(1700).unwrap(), Some(existing));
         assert!(!restored.committed_state().snapshot.enterprise_enabled);
         assert!(restored.status_json().contains(r#""enterprise_default":"none""#));
-        assert!(restored.status_json().contains(r#""pq_default":"none""#));
+        assert!(restored.status_json().contains(r#""pq_default":"packed-self""#));
         fs::remove_dir_all(dir).unwrap();
     }
 

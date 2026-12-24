@@ -1480,8 +1480,8 @@ impl ControlState {
 
     fn configure_rsa_exponent(&self, exp: u32) -> Result<(), (u16, &'static str)> {
         use opensk::api::persist::Persist;
-        if !matches!(exp, 65537 | 65539) {
-            return Err((400, "Choose RSA public exponent 65537 or 65539"));
+        if !matches!(exp, 3 | 17 | 65537 | 65539 | 65540) {
+            return Err((400, "Choose RSA public exponent 65537, 65539, or negative-test 3, 17, 65540"));
         }
         let owner = self
             .attestation_owner
@@ -1497,7 +1497,13 @@ impl ControlState {
             .set_rsa_public_exponent(exp)
             .map_err(|_| (500, "Could not persist RSA public exponent"))?;
         self.publish_authenticator(&mut ctap, None);
-        self.record_event(&format!("RSA public exponent set to {exp}"));
+        if matches!(exp, 3 | 17 | 65540) {
+            self.record_event(&format!(
+                "RSA public exponent set to {exp} (INVALID — negative testing)"
+            ));
+        } else {
+            self.record_event(&format!("RSA public exponent set to {exp}"));
+        }
         Ok(())
     }
 
@@ -3478,9 +3484,17 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <div class="row" style="margin-top:10px;align-items:center;flex-wrap:wrap;gap:10px">
         <label for="selRsaExp" style="font-size:0.78rem;color:#cbd5e1">RSA Public Exponent</label>
         <select id="selRsaExp" onchange="setRsaExponent(this.value)" style="padding:5px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
-          <option value="65537">65537 (0x10001, standard)</option>
-          <option value="65539">65539 (0x10003, non-standard test)</option>
+          <optgroup label="Valid">
+            <option value="65537">65537 (0x10001, standard)</option>
+            <option value="65539">65539 (0x10003, non-standard)</option>
+          </optgroup>
+          <optgroup label="Invalid (Negative Testing)">
+            <option value="3">3 (0x03 — INVALID, too small)</option>
+            <option value="17">17 (0x11 — INVALID, too small)</option>
+            <option value="65540">65540 (0x10004 — INVALID, even)</option>
+          </optgroup>
         </select>
+        <span id="rsaExpWarn" style="display:none;padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#7f1d1d;color:#fecaca;border:1px solid #ef4444">INVALID (Negative Test)</span>
         <label for="selRsaMod" style="font-size:0.78rem;color:#cbd5e1">RSA Modulus</label>
         <select id="selRsaMod" onchange="setRsaModulus(this.value)" style="padding:5px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
           <option value="paired">Paired (2048/3072/4096 by hash)</option>
@@ -4154,8 +4168,15 @@ async function pollStatus() {
 
     renderAlgorithms(credList, psList);
     const rsaExpEl = document.getElementById('selRsaExp');
-    if (rsaExpEl && s.algorithms && s.algorithms.rsa_public_exponent && document.activeElement !== rsaExpEl) {
-      rsaExpEl.value = String(s.algorithms.rsa_public_exponent);
+    if (rsaExpEl && s.algorithms && s.algorithms.rsa_public_exponent) {
+      const expVal = Number(s.algorithms.rsa_public_exponent);
+      if (document.activeElement !== rsaExpEl) {
+        rsaExpEl.value = String(expVal);
+      }
+      const isNegExp = expVal === 3 || expVal === 17 || expVal === 65540;
+      rsaExpEl.style.borderColor = isNegExp ? '#ef4444' : '#334155';
+      const warnEl = document.getElementById('rsaExpWarn');
+      if (warnEl) warnEl.style.display = isNegExp ? 'inline-block' : 'none';
     }
     const rsaModEl = document.getElementById('selRsaMod');
     if (rsaModEl && s.algorithms && s.algorithms.rsa_modulus_mode && document.activeElement !== rsaModEl) {

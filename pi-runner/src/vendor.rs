@@ -115,7 +115,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
                 let exp = extract_unsigned(val)?;
                 let exp_u32 = u32::try_from(exp)
                     .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
-                if !matches!(exp_u32, 65537 | 65539) {
+                if !matches!(exp_u32, 3 | 17 | 65537 | 65539 | 65540) {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }
                 Some(exp_u32)

@@ -108,12 +108,12 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
         let valid = match bytes.len() {
             4 => matches!(
                 u32::from_be_bytes(bytes[..4].try_into().unwrap()),
-                65537 | 65539
+                3 | 17 | 65537 | 65539 | 65540
             ),
             6 => {
                 matches!(
                     u32::from_be_bytes(bytes[..4].try_into().unwrap()),
-                    65537 | 65539
+                    3 | 17 | 65537 | 65539 | 65540
                 ) && matches!(
                     u16::from_be_bytes(bytes[4..6].try_into().unwrap()),
                     0 | 2048 | 3072 | 4096
@@ -1408,7 +1408,14 @@ mod tests {
 
         assert_eq!(env.rsa_public_exponent().unwrap(), 65537);
         assert_eq!(env.snapshot().rsa_public_exponent, 65537);
-        assert!(env.set_rsa_public_exponent(3).is_err());
+        assert!(env.set_rsa_public_exponent(5).is_err());
+
+        // Negative-test exponents 3, 17, and 65540 are accepted and persist.
+        for neg_exp in [3u32, 17, 65540] {
+            env.set_rsa_public_exponent(neg_exp).unwrap();
+            assert_eq!(env.rsa_public_exponent().unwrap(), neg_exp);
+            assert_eq!(env.snapshot().rsa_public_exponent, neg_exp);
+        }
 
         env.set_rsa_public_exponent(65539).unwrap();
         assert_eq!(env.rsa_public_exponent().unwrap(), 65539);

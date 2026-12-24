@@ -471,5 +471,59 @@ mod tests {
         let trunc = test.encode(-257, Some(&rp), vec![0x42; 256]);
         assert_eq!(trunc.len(), 252);
         assert_eq!(test.status(), "der");
+
+        // 4. ML-DSA-44 (-48), ML-DSA-65 (-49), ML-DSA-87 (-50)
+        for (alg, len) in [(-48, 2420usize), (-49, 3309), (-50, 4627)] {
+            let sig = vec![0x5a; len];
+            // invalid_classical leaves standalone ML-DSA untouched and does not consume once
+            assert!(test.set("/api/signature-test?mode=once&fault=invalid_classical", None));
+            assert_eq!(test.encode(alg, Some(&rp), sig.clone()), sig);
+            assert_eq!(test.status(), "invalid_classical_once");
+
+            // invalid & invalid_pq flip the last byte, preserving length
+            for fault in ["invalid", "invalid_pq"] {
+                assert!(test.set(&format!("/api/signature-test?mode=once&fault={fault}"), None));
+                let bad = test.encode(alg, Some(&rp), sig.clone());
+                assert_eq!(bad.len(), len);
+                assert_eq!(bad[len - 1], 0x5b);
+                assert_eq!(&bad[..len - 1], &sig[..len - 1]);
+                assert_eq!(test.status(), "der");
+            }
+
+            // malformed truncates by 4 bytes
+            assert!(test.set("/api/signature-test?mode=once&fault=malformed", None));
+            let trunc = test.encode(alg, Some(&rp), sig);
+            assert_eq!(trunc.len(), len - 4);
+            assert_eq!(test.status(), "der");
+        }
+
+        // 5. P-384 (-35), P-521 (-36), Brainpool ESB384 (-267), ESB512 (-268)
+        for alg in [-35, -36, -267, -268] {
+            // invalid_pq leaves standalone classical curves untouched and does not consume once
+            assert!(test.set("/api/signature-test?mode=once&fault=invalid_pq", None));
+            assert_eq!(test.encode(alg, Some(&rp), DER.to_vec()), DER);
+            assert_eq!(test.status(), "invalid_pq_once");
+
+            // invalid & invalid_classical produce valid DER with flipped s
+            for fault in ["invalid", "invalid_classical"] {
+                assert!(test.set(&format!("/api/signature-test?mode=once&fault={fault}"), None));
+                let bad = test.encode(alg, Some(&rp), DER.to_vec());
+                assert_ne!(bad, DER);
+                let mut reader = SliceReader::new(&bad).unwrap();
+                let [r, s] = reader
+                    .sequence(|r| -> der::Result<_> { Ok([UintRef::decode(r)?, UintRef::decode(r)?]) })
+                    .unwrap();
+                reader.finish().unwrap();
+                assert_eq!(r.as_bytes(), &[128]);
+                assert_eq!(s.as_bytes(), &[2]);
+                assert_eq!(test.status(), "der");
+            }
+
+            // malformed truncates by 4 bytes
+            assert!(test.set("/api/signature-test?mode=once&fault=malformed", None));
+            let trunc = test.encode(alg, Some(&rp), DER.to_vec());
+            assert_eq!(trunc.len(), DER.len() - 4);
+            assert_eq!(test.status(), "der");
+        }
     }
 }

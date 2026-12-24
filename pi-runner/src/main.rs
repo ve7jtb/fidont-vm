@@ -985,7 +985,10 @@ mod algorithm_tests {
             assert!(!control.has_pending_algorithms());
             assert_eq!(control.algorithms_json(), dashboard);
             assert_eq!(control.mds3_metadata_json().unwrap(), metadata);
-            assert_eq!(ctap.env().read_persisted_algorithms(), (vec![], vec![ps]));
+            assert_eq!(
+                ctap.env().read_persisted_algorithms(),
+                (opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec(), vec![ps])
+            );
             assert_eq!(advertised(&mut ctap), initial);
             assert!(
                 fs::read(&path).unwrap() == bytes,
@@ -998,7 +1001,7 @@ mod algorithm_tests {
         assert_eq!(advertised(&mut reopened), initial);
         assert_eq!(
             reopened.env().read_persisted_algorithms(),
-            (vec![], vec![ps])
+            (opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec(), vec![ps])
         );
         fs::remove_file(path).unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -1256,7 +1259,9 @@ mod persistence_regressions {
         assert_eq!(ctrl.disabled_ps_algs(), vec![ps]);
         persist_pending_algorithms(&mut ct, &ctrl).unwrap();
         assert_eq!(ctrl.disabled_ps_algs(), vec![ps]);
-        assert_eq!(ct.env().read_persisted_algorithms().0, vec![-7]);
+        let mut expected_cred = opensk::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec();
+        expected_cred.push(-7);
+        assert_eq!(ct.env().read_persisted_algorithms().0, expected_cred);
         fs::remove_dir_all(dir).unwrap();
     }
 }

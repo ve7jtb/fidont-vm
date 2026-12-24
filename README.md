@@ -532,5 +532,20 @@ and all three checksums match. Finish with the read-only host check below.
 python3 vm-builder/test_hardware.py touchly2 --check-composite
 ```
 
+For optional recovery, save the output of the read-only command above to
+a baseline file **before** qualification. After the original service and
+checksums are restored, with Touchly2 idle, run on the Mac as the same SSH user:
+
+```bash
+bash vm-builder/recover-touchly2.sh baseline.log PATH_TO_SSH_KEY
+```
+
+This checks twice against the saved baseline. On a HID read/write error it
+tries one USB controller rebind over SSH to touchly2.local. If the rebind
+fails or the HID transport error persists, it attempts one ordered service
+and gadget restart. Recovery requires two fresh baseline matches. Logs distinguish a recovery from a clean
+pass. This does not turn a failed qualification into a pass or repair
+initialization of the temporary service.
+
 If the machine loses power during the test, check
 the original service and hashes manually before resuming use.

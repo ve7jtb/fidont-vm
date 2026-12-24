@@ -1,24 +1,55 @@
-//! Volatile negative testing of relying-party signature decoders.
+//! Volatile negative testing of relying-party signature decoders and verifiers.
 use der::{Decode, Reader, SliceReader, asn1::UintRef};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaultKind {
+    #[default]
+    Raw,
+    Invalid,
+    InvalidPq,
+    InvalidClassical,
+    Malformed,
+}
+
 #[derive(Default)]
 enum Mode {
     #[default]
     Der,
-    Once([u8; 32], Instant),
-    All,
+    Once(FaultKind, Option<[u8; 32]>, Instant),
+    All(FaultKind),
 }
 
 #[derive(Default)]
 pub struct SignatureTest(Mutex<Mode>);
 
+fn valid_rp_id(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|s| {
+            (1..=63).contains(&s.len())
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_fault(s: &str) -> Option<FaultKind> {
+    match s {
+        "raw" => Some(FaultKind::Raw),
+        "invalid" => Some(FaultKind::Invalid),
+        "invalid_pq" => Some(FaultKind::InvalidPq),
+        "invalid_classical" => Some(FaultKind::InvalidClassical),
+        "malformed" => Some(FaultKind::Malformed),
+        _ => None,
+    }
+}
+
 impl SignatureTest {
     fn current(&self) -> std::sync::MutexGuard<'_, Mode> {
         let mut mode = self.0.lock().unwrap();
-        if matches!(*mode, Mode::Once(_, deadline) if Instant::now() >= deadline) {
+        if matches!(*mode, Mode::Once(_, _, deadline) if Instant::now() >= deadline) {
             *mode = Mode::Der;
         }
         mode
@@ -27,28 +58,62 @@ impl SignatureTest {
     pub fn status(&self) -> &'static str {
         match *self.current() {
             Mode::Der => "der",
-            Mode::Once(..) => "once",
-            Mode::All => "all",
+            Mode::Once(FaultKind::Raw, ..) => "once",
+            Mode::All(FaultKind::Raw) => "all",
+            Mode::Once(FaultKind::Invalid, ..) => "invalid_once",
+            Mode::All(FaultKind::Invalid) => "invalid_all",
+            Mode::Once(FaultKind::InvalidPq, ..) => "invalid_pq_once",
+            Mode::All(FaultKind::InvalidPq) => "invalid_pq_all",
+            Mode::Once(FaultKind::InvalidClassical, ..) => "invalid_classical_once",
+            Mode::All(FaultKind::InvalidClassical) => "invalid_classical_all",
+            Mode::Once(FaultKind::Malformed, ..) => "malformed_once",
+            Mode::All(FaultKind::Malformed) => "malformed_all",
         }
     }
 
     pub(crate) fn set(&self, target: &str, rp: Option<&str>) -> bool {
-        let next = match (target, rp) {
-            ("/api/signature-test?mode=der", None) => Mode::Der,
-            ("/api/signature-test?mode=all", None) => Mode::All,
-            ("/api/signature-test?mode=once", Some(name))
-                if name.len() <= 253
-                    && name.split('.').all(|s| {
-                        (1..=63).contains(&s.len())
-                            && !s.starts_with('-')
-                            && !s.ends_with('-')
-                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    }) =>
-            {
-                Mode::Once(
-                    Sha256::digest(name.to_ascii_lowercase()).into(),
-                    Instant::now() + Duration::from_secs(120),
-                )
+        let Some(query) = target.strip_prefix("/api/signature-test?") else {
+            return false;
+        };
+        let mut mode_param: Option<&str> = None;
+        let mut fault_param: Option<&str> = None;
+        for part in query.split('&') {
+            let Some((k, v)) = part.split_once('=') else {
+                return false;
+            };
+            match k {
+                "mode" if mode_param.is_none() => mode_param = Some(v),
+                "fault" if fault_param.is_none() => fault_param = Some(v),
+                _ => return false,
+            }
+        }
+        let next = match (mode_param, fault_param, rp) {
+            (Some("der" | "off"), None, None) => Mode::Der,
+            (Some("all"), None, None) => Mode::All(FaultKind::Raw),
+            (Some("all"), Some(f), None) => {
+                let Some(fault) = parse_fault(f) else {
+                    return false;
+                };
+                Mode::All(fault)
+            }
+            (Some("once"), None, Some(name)) if valid_rp_id(name) => Mode::Once(
+                FaultKind::Raw,
+                Some(Sha256::digest(name.to_ascii_lowercase()).into()),
+                Instant::now() + Duration::from_secs(120),
+            ),
+            (Some("once"), Some(f), rp_opt) => {
+                let Some(fault) = parse_fault(f) else {
+                    return false;
+                };
+                let rp_hash = match (fault, rp_opt) {
+                    (FaultKind::Raw, None) => return false,
+                    (_, None) => None,
+                    (_, Some(name)) if valid_rp_id(name) => {
+                        Some(Sha256::digest(name.to_ascii_lowercase()).into())
+                    }
+                    _ => return false,
+                };
+                Mode::Once(fault, rp_hash, Instant::now() + Duration::from_secs(120))
             }
             _ => return false,
         };
@@ -58,12 +123,29 @@ impl SignatureTest {
 
     pub fn encode(&self, alg: i64, assertion_rp: Option<&[u8]>, mut sig: Vec<u8>) -> Vec<u8> {
         let mut mode = self.current();
-        match &*mode {
+        let fault = match &*mode {
             Mode::Der => return sig,
-            Mode::Once(hash, _) if assertion_rp != Some(hash.as_slice()) => return sig,
-            _ => {}
-        }
-        let Some(out) = raw(alg, &sig) else {
+            Mode::Once(fault, Some(hash), _) => {
+                if assertion_rp != Some(hash.as_slice()) {
+                    return sig;
+                }
+                *fault
+            }
+            Mode::Once(fault, None, _) => {
+                if assertion_rp.is_none() {
+                    return sig;
+                }
+                *fault
+            }
+            Mode::All(fault) => {
+                // Non-Raw invalid-signature faults apply only to assertions, never attestation.
+                if *fault != FaultKind::Raw && assertion_rp.is_none() {
+                    return sig;
+                }
+                *fault
+            }
+        };
+        let Some(out) = apply_fault(fault, alg, &sig) else {
             return sig;
         };
         sig = out;
@@ -71,6 +153,169 @@ impl SignatureTest {
             *mode = Mode::Der;
         }
         sig
+    }
+}
+
+fn composite_pq_len(alg: i64) -> Option<usize> {
+    match alg {
+        -56 => Some(3309), // ML-DSA-65 + ES384
+        -57 => Some(4627), // ML-DSA-87 + ES384
+        _ => None,
+    }
+}
+
+fn is_standalone_pq(alg: i64) -> bool {
+    matches!(alg, -48 | -49 | -50 | -59 | -60)
+}
+
+fn is_ecdsa_der(alg: i64) -> bool {
+    matches!(
+        alg,
+        -7 | -9
+            | -35
+            | -36
+            | -47
+            | -51
+            | -52
+            | -267
+            | -268
+            | -300
+            | -301
+            | -302
+            | -70009
+            | -65539
+            | -65540
+            | -65541
+    )
+}
+
+fn flip_last_byte(bytes: &mut [u8]) -> bool {
+    if let Some(last) = bytes.last_mut() {
+        *last ^= 0x01;
+        true
+    } else {
+        false
+    }
+}
+
+fn push_der_integer(out: &mut Vec<u8>, raw: &[u8]) {
+    let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+    let trimmed = if first_nz == raw.len() {
+        &[0u8][..]
+    } else {
+        &raw[first_nz..]
+    };
+    let need_pad = (trimmed[0] & 0x80) != 0;
+    let len = trimmed.len() + usize::from(need_pad);
+    out.push(0x02);
+    push_der_len(out, len);
+    if need_pad {
+        out.push(0x00);
+    }
+    out.extend_from_slice(trimmed);
+}
+
+fn push_der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+}
+
+/// Flips a bit in `s` while preserving canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` framing.
+pub(crate) fn corrupt_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = SliceReader::new(bytes).ok()?;
+    let [r, s] = reader
+        .sequence(|r| -> der::Result<_> { Ok([UintRef::decode(r)?, UintRef::decode(r)?]) })
+        .ok()?;
+    reader.finish().ok()?;
+    let mut s_bytes = s.as_bytes().to_vec();
+    if s_bytes.is_empty() {
+        return None;
+    }
+    let last = s_bytes.last_mut().unwrap();
+    *last ^= 0x01;
+    if s_bytes.iter().all(|&b| b == 0) {
+        *s_bytes.last_mut().unwrap() = 0x02;
+    }
+    let mut body = Vec::with_capacity(bytes.len() + 2);
+    push_der_integer(&mut body, r.as_bytes());
+    push_der_integer(&mut body, &s_bytes);
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.push(0x30);
+    push_der_len(&mut out, body.len());
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+pub(crate) fn apply_fault(fault: FaultKind, alg: i64, bytes: &[u8]) -> Option<Vec<u8>> {
+    match fault {
+        FaultKind::Raw => raw(alg, bytes),
+        FaultKind::Invalid => {
+            if let Some(pq_len) = composite_pq_len(alg) {
+                if bytes.len() <= pq_len {
+                    return None;
+                }
+                let mut out = bytes[..pq_len].to_vec();
+                flip_last_byte(&mut out);
+                let bad_der = corrupt_der(&bytes[pq_len..])?;
+                out.extend_from_slice(&bad_der);
+                Some(out)
+            } else if is_ecdsa_der(alg) {
+                corrupt_der(bytes)
+            } else {
+                let mut out = bytes.to_vec();
+                flip_last_byte(&mut out).then_some(out)
+            }
+        }
+        FaultKind::InvalidPq => {
+            if let Some(pq_len) = composite_pq_len(alg) {
+                if bytes.len() <= pq_len {
+                    return None;
+                }
+                let mut out = bytes.to_vec();
+                out[pq_len - 1] ^= 0x01;
+                Some(out)
+            } else if is_standalone_pq(alg) {
+                let mut out = bytes.to_vec();
+                flip_last_byte(&mut out).then_some(out)
+            } else {
+                None
+            }
+        }
+        FaultKind::InvalidClassical => {
+            if let Some(pq_len) = composite_pq_len(alg) {
+                if bytes.len() <= pq_len {
+                    return None;
+                }
+                let mut out = bytes[..pq_len].to_vec();
+                let bad_der = corrupt_der(&bytes[pq_len..])?;
+                out.extend_from_slice(&bad_der);
+                Some(out)
+            } else if is_standalone_pq(alg) {
+                None
+            } else if is_ecdsa_der(alg) {
+                corrupt_der(bytes)
+            } else {
+                let mut out = bytes.to_vec();
+                flip_last_byte(&mut out).then_some(out)
+            }
+        }
+        FaultKind::Malformed => {
+            if bytes.len() >= 8 {
+                Some(bytes[..bytes.len() - 4].to_vec())
+            } else if bytes.len() > 1 {
+                Some(bytes[..bytes.len() / 2].to_vec())
+            } else {
+                Some(vec![0x00])
+            }
+        }
     }
 }
 
@@ -113,6 +358,7 @@ fn p1363(bytes: &[u8], width: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     const DER: &[u8] = &[48, 7, 2, 2, 0, 128, 2, 1, 1];
+
     #[test]
     fn scoped_once() {
         let test = SignatureTest::default();
@@ -139,7 +385,7 @@ mod tests {
             );
         });
         assert_eq!(test.status(), "der");
-        *test.current() = Mode::Once(rp.into(), Instant::now());
+        *test.current() = Mode::Once(FaultKind::Raw, Some(rp.into()), Instant::now());
         assert_eq!(test.encode(-7, Some(&rp), DER.to_vec()), DER);
         assert_eq!(test.status(), "der");
     }
@@ -158,23 +404,72 @@ mod tests {
             (-36, 66),
             (-302, 66),
         ] {
-            let mut expected = vec![0; 2 * width];
-            expected[width - 1] = 128;
-            expected[2 * width - 1] = 1;
-            assert_eq!(test.encode(alg, None, DER.to_vec()), expected);
+            let raw = test.encode(alg, None, DER.to_vec());
+            assert_eq!(raw.len(), width * 2);
+            assert_eq!(raw[width - 1], 128);
+            assert_eq!(raw[width * 2 - 1], 1);
         }
-        for (alg, len) in [(-56, 3309), (-57, 4627)] {
-            let sig = [vec![42; len], DER.to_vec()].concat();
-            let raw = test.encode(alg, None, sig);
-            assert_eq!(&raw[..len], vec![42; len]);
-            assert_eq!(&raw[len..], test.encode(-35, None, DER.to_vec()));
-        }
-        for alg in [-8, -49, -50, -53, -59, -257] {
-            assert_eq!(test.encode(alg, None, DER.to_vec()), DER);
-        }
-        assert_eq!(test.status(), "all");
-        assert_eq!(SignatureTest::default().status(), "der");
+        let mut comp = vec![7; 3309];
+        comp.extend(DER);
+        let raw = test.encode(-56, None, comp);
+        assert_eq!(raw.len(), 3309 + 96);
+        assert!(raw[..3309].iter().all(|&b| b == 7));
         assert!(test.set("/api/signature-test?mode=der", None));
+        assert_eq!(test.status(), "der");
+    }
+
+    #[test]
+    fn invalid_assertion_modes_preserve_attestation_and_framing() {
+        let test = SignatureTest::default();
+        let rp = Sha256::digest("rp.example");
+
+        // 1. Cryptographically invalid (valid DER framing, assertions only, once)
+        assert!(test.set("/api/signature-test?mode=once&fault=invalid", None));
+        assert_eq!(test.status(), "invalid_once");
+        // Attestation (assertion_rp = None) is untouched and does NOT consume once.
         assert_eq!(test.encode(-7, None, DER.to_vec()), DER);
+        assert_eq!(test.status(), "invalid_once");
+        // Assertion is corrupted while remaining valid ASN.1 DER (s changed from 1 -> 2).
+        let bad = test.encode(-7, Some(&rp), DER.to_vec());
+        assert_ne!(bad, DER);
+        let mut reader = SliceReader::new(&bad).unwrap();
+        let [r, s] = reader
+            .sequence(|r| -> der::Result<_> { Ok([UintRef::decode(r)?, UintRef::decode(r)?]) })
+            .unwrap();
+        reader.finish().unwrap();
+        assert_eq!(r.as_bytes(), &[128]);
+        assert_eq!(s.as_bytes(), &[2]);
+        assert_eq!(test.status(), "der");
+
+        // 2. Composite PQ-only vs Classical-only corruption
+        let mut comp = vec![0xaa; 3309];
+        comp.extend(DER);
+        assert!(test.set("/api/signature-test?mode=all&fault=invalid_pq", None));
+        assert_eq!(test.status(), "invalid_pq_all");
+        let pq_bad = test.encode(-56, Some(&rp), comp.clone());
+        assert_eq!(pq_bad[3308], 0xab);
+        assert_eq!(&pq_bad[3309..], DER); // classical half untouched
+        // Classical standalone ES256 untouched in invalid_pq mode.
+        assert_eq!(test.encode(-7, Some(&rp), DER.to_vec()), DER);
+
+        assert!(test.set(
+            "/api/signature-test?mode=all&fault=invalid_classical",
+            None
+        ));
+        assert_eq!(test.status(), "invalid_classical_all");
+        let cl_bad = test.encode(-56, Some(&rp), comp.clone());
+        assert_eq!(&cl_bad[..3309], &comp[..3309]); // PQ half untouched
+        assert_ne!(&cl_bad[3309..], DER); // classical half corrupted
+        assert!(SliceReader::new(&cl_bad[3309..]).is_ok());
+        // Standalone ML-DSA-65 untouched in invalid_classical mode.
+        let mldsa = vec![0x55; 3309];
+        assert_eq!(test.encode(-49, Some(&rp), mldsa.clone()), mldsa);
+
+        // 3. Malformed / truncated
+        assert!(test.set("/api/signature-test?mode=once&fault=malformed", None));
+        assert_eq!(test.status(), "malformed_once");
+        let trunc = test.encode(-257, Some(&rp), vec![0x42; 256]);
+        assert_eq!(trunc.len(), 252);
+        assert_eq!(test.status(), "der");
     }
 }

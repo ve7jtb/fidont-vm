@@ -2347,7 +2347,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
             ("200 OK","application/json",control.negative.status())
         }
         ("POST", "/api/signature-test") => {
-            if control.negative.enabled() && target!="/api/signature-test?mode=der"{return error(stream,"409 Conflict")}
+            if control.negative.enabled() && target!="/api/signature-test?mode=der" && target!="/api/signature-test?mode=off"{return error(stream,"409 Conflict")}
             if dashboard_intent(&req, "signature").is_none() {
                 return error(stream, "403 Forbidden");
             }
@@ -2358,6 +2358,12 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
             let name = rp.next();
             if rp.next().is_some() || !control.signature_test.set(target, name) {
                 return error(stream, "400 Bad Request");
+            }
+            let st = control.signature_test.status();
+            if st == "der" {
+                control.record_event("Assertion signature fault cleared (normal valid signatures)");
+            } else {
+                control.record_event(&format!("Assertion signature fault armed: {st} (INVALID — negative testing)"));
             }
             ("200 OK", "application/json", "{}".into())
         }
@@ -3099,7 +3105,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <div id="sigBanner" hidden role="alert" style="position:sticky;top:0;z-index:999;background:#842b14;padding:12px;color:white">
-  <strong id="sigWarning"></strong> <button onclick="setSignatureTest('der')">Restore DER</button>
+  <strong id="sigWarning"></strong> <button onclick="setSignatureTest('der')">Restore Valid</button>
 </div>
 <div class="header">
   <h1 id="hdrTitle">FIDOn't Authenticator</h1>
@@ -3502,6 +3508,23 @@ const INDEX_HTML: &str = r#"<!doctype html>
           <option value="3072">3072-bit (all RSA)</option>
           <option value="4096">4096-bit (all RSA)</option>
         </select>
+      </div>
+      <div class="row" style="margin-top:8px;align-items:center;flex-wrap:wrap;gap:10px">
+        <label for="selSigFault" style="font-size:0.78rem;color:#cbd5e1">Assertion Signature</label>
+        <select id="selSigFault" onchange="setAssertionSigFault(this.value)" style="padding:5px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
+          <option value="der">Valid (normal)</option>
+          <optgroup label="Invalid (Negative Testing — Assertions Only)">
+            <option value="invalid_once">Invalid signature — next assertion (INVALID)</option>
+            <option value="invalid_all">Invalid signature — all assertions (INVALID)</option>
+            <option value="invalid_pq_once">Composite PQ-only corrupt — next assertion (INVALID)</option>
+            <option value="invalid_pq_all">Composite PQ-only corrupt — all assertions (INVALID)</option>
+            <option value="invalid_classical_once">Composite classical-only corrupt — next assertion (INVALID)</option>
+            <option value="invalid_classical_all">Composite classical-only corrupt — all assertions (INVALID)</option>
+            <option value="malformed_once">Malformed / truncated — next assertion (INVALID)</option>
+            <option value="malformed_all">Malformed / truncated — all assertions (INVALID)</option>
+          </optgroup>
+        </select>
+        <span id="sigFaultWarn" style="display:none;padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#7f1d1d;color:#fecaca;border:1px solid #ef4444">INVALID (Negative Test)</span>
       </div>
       <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
         Disabled algorithms are omitted from <code>getInfo.algorithms</code> and rejected in <code>MakeCredential</code> with <code>CTAP2_ERR_UNSUPPORTED_ALGORITHM</code> (<code>0x26</code>).
@@ -3989,13 +4012,49 @@ function colorizeLine(text) {
   return span;
 }
 
+const SIG_FAULT_LABELS = {
+  once: 'Raw ECDSA armed for the next matching assertion',
+  all: 'Raw ECDSA active for all RPs',
+  invalid_once: 'INVALID assertion signature armed for next assertion (2 min)',
+  invalid_all: 'INVALID assertion signatures active for all assertions',
+  invalid_pq_once: 'INVALID PQ-only composite signature armed for next assertion (2 min)',
+  invalid_pq_all: 'INVALID PQ-only composite signatures active for all assertions',
+  invalid_classical_once: 'INVALID classical-only composite signature armed for next assertion (2 min)',
+  invalid_classical_all: 'INVALID classical-only composite signatures active for all assertions',
+  malformed_once: 'MALFORMED / truncated assertion signature armed for next assertion (2 min)',
+  malformed_all: 'MALFORMED / truncated assertion signatures active for all assertions',
+};
 function showSignatureTest(mode) {
-  const active = mode === 'once' || mode === 'all';
+  const active = Boolean(mode && mode !== 'der');
   if(!negSession)document.getElementById('sigCard').hidden=true;
   document.getElementById('sigBanner').hidden = !active;
-  document.getElementById('sigWarning').textContent = mode === 'once'
-    ? 'Raw ECDSA armed for the next matching assertion'
-    : 'Raw ECDSA active for all RPs';
+  document.getElementById('sigWarning').textContent = SIG_FAULT_LABELS[mode] || ('Signature fault active: ' + mode);
+  const sel = document.getElementById('selSigFault');
+  if (sel) {
+    if (document.activeElement !== sel) {
+      sel.value = sel.querySelector('option[value="' + mode + '"]') ? mode : 'der';
+    }
+    const isFault = mode && mode !== 'der' && mode !== 'once' && mode !== 'all';
+    sel.style.borderColor = isFault ? '#ef4444' : '#334155';
+    const warn = document.getElementById('sigFaultWarn');
+    if (warn) warn.style.display = isFault ? 'inline-block' : 'none';
+  }
+}
+async function setAssertionSigFault(val) {
+  const headers = {'X-FIDOnt-Test':'signature'};
+  let url = '/api/signature-test?mode=der';
+  if (val && val !== 'der') {
+    const idx = val.lastIndexOf('_');
+    const fault = val.slice(0, idx);
+    const scope = val.slice(idx + 1);
+    url = '/api/signature-test?mode=' + encodeURIComponent(scope) + '&fault=' + encodeURIComponent(fault);
+  }
+  try {
+    const response = await fetch(url, {method:'POST', headers});
+    if (!response.ok) throw Error('Request failed (' + response.status + ').');
+    showSignatureTest(val);
+  } catch (e) { alert(e.message); }
+  pollStatus();
 }
 async function setSignatureTest(mode) {
   const headers = {'X-FIDOnt-Test':'signature'};

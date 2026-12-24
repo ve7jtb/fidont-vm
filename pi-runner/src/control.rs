@@ -135,6 +135,7 @@ pub struct AuthenticatorSnapshot {
     pub factory_always_uv: bool,
     pub pq_default: AttestationFormat,
     pub enterprise_default: AttestationFormat,
+    pub rsa_public_exponent: u32,
     pub signature_counter: u32,
 }
 
@@ -159,6 +160,7 @@ impl Default for AuthenticatorSnapshot {
             factory_always_uv: false,
             pq_default: AttestationFormat::Packed,
             enterprise_default: AttestationFormat::Packed,
+            rsa_public_exponent: 65537,
             signature_counter: 1,
         }
     }
@@ -753,10 +755,18 @@ impl ControlState {
 
     pub fn algorithms_json(&self) -> String {
         let state = self.committed_state();
-        Self::algorithms_json_from(&state.disabled_cred_algs, &state.disabled_ps_algs)
+        Self::algorithms_json_from(
+            &state.disabled_cred_algs,
+            &state.disabled_ps_algs,
+            state.snapshot.rsa_public_exponent,
+        )
     }
 
-    fn algorithms_json_from(disabled_cred: &[i64], disabled_ps: &[i64]) -> String {
+    fn algorithms_json_from(
+        disabled_cred: &[i64],
+        disabled_ps: &[i64],
+        rsa_public_exponent: u32,
+    ) -> String {
 
         let cred_items: Vec<String> = opensk::ctap::SUPPORTED_CRED_PARAMS
             .iter()
@@ -789,9 +799,10 @@ impl ControlState {
             .collect();
 
         format!(
-            "{{\"credential\":[{}],\"preview_sign\":[{}]}}",
+            "{{\"credential\":[{}],\"preview_sign\":[{}],\"rsa_public_exponent\":{}}}",
             cred_items.join(","),
-            ps_items.join(",")
+            ps_items.join(","),
+            rsa_public_exponent
         )
     }
 
@@ -1417,6 +1428,29 @@ impl ControlState {
         *self.attestation_owner.lock().unwrap() = Arc::downgrade(ctap);
     }
 
+    fn configure_rsa_exponent(&self, exp: u32) -> Result<(), (u16, &'static str)> {
+        use opensk::api::persist::Persist;
+        if !matches!(exp, 65537 | 65539) {
+            return Err((400, "Choose RSA public exponent 65537 or 65539"));
+        }
+        let owner = self
+            .attestation_owner
+            .lock()
+            .unwrap()
+            .upgrade()
+            .ok_or((503, "Authenticator unavailable"))?;
+        let mut ctap = owner.try_lock().map_err(|_| (409, "Authenticator busy"))?;
+        if ctap.has_channel_lock() {
+            return Err((409, "Authenticator busy"));
+        }
+        ctap.env()
+            .set_rsa_public_exponent(exp)
+            .map_err(|_| (500, "Could not persist RSA public exponent"))?;
+        self.publish_authenticator(&mut ctap, None);
+        self.record_event(&format!("RSA public exponent set to {exp}"));
+        Ok(())
+    }
+
     fn configure_attestation(&self, path: &str, target: &str) -> Result<(), (u16, &'static str)> {
         use opensk::api::persist::{keys, Persist};
         let owner = self.attestation_owner.lock().unwrap().upgrade()
@@ -1661,7 +1695,11 @@ impl ControlState {
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
         let algs_json =
-            Self::algorithms_json_from(&state.disabled_cred_algs, &state.disabled_ps_algs);
+            Self::algorithms_json_from(
+                &state.disabled_cred_algs,
+                &state.disabled_ps_algs,
+                snap.rsa_public_exponent,
+            );
         let build_json = build_info_object_json();
 
         format!(
@@ -2746,6 +2784,29 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
         }
         ("GET", "/api/algorithms") => ("200 OK", "application/json", control.algorithms_json()),
         ("POST", "/api/algorithms") => {
+            if let Some(exp_str) = query_param(target, "rsa_exponent") {
+                match exp_str.parse::<u32>() {
+                    Ok(exp) => match control.configure_rsa_exponent(exp) {
+                        Ok(()) => ("200 OK", "application/json", control.algorithms_json()),
+                        Err((code, msg)) => (
+                            match code {
+                                400 => "400 Bad Request",
+                                409 => "409 Conflict",
+                                503 => "503 Service Unavailable",
+                                _ => "500 Internal Server Error",
+                            },
+                            "application/json",
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg)),
+                        ),
+                    },
+                    Err(_) => (
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"ok\":false,\"error\":\"Choose RSA public exponent 65537 or 65539\"}"
+                            .to_string(),
+                    ),
+                }
+            } else {
             let scope = query_param(target, "scope").unwrap_or("credential");
             let res = if let Some(preset) = query_param(target, "preset") {
                 control.apply_algorithm_preset(scope, preset)
@@ -2796,6 +2857,7 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
                     "application/json",
                     format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err)),
                 ),
+            }
             }
         }
         _ => (
@@ -3340,8 +3402,16 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <button class="btn-sec btn-sm" onclick="applyAlgPreset('credential','es256')">ES256 Only</button>
       </div>
       <div id="credAlgContainer"></div>
+      <div class="row" style="margin-top:10px;align-items:center">
+        <label for="selRsaExp" style="font-size:0.78rem;color:#cbd5e1">RSA Public Exponent</label>
+        <select id="selRsaExp" onchange="setRsaExponent(this.value)" style="padding:5px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
+          <option value="65537">65537 (0x10001, standard)</option>
+          <option value="65539">65539 (0x10003, non-standard test)</option>
+        </select>
+      </div>
       <div style="margin-top:8px;font-size:0.73rem;color:#94a3b8">
         Disabled algorithms are omitted from <code>getInfo.algorithms</code> and rejected in <code>MakeCredential</code> with <code>CTAP2_ERR_UNSUPPORTED_ALGORITHM</code> (<code>0x26</code>).
+        RSA Public Exponent applies to newly created RSA credentials (existing keys retain their original exponent).
       </div>
     </div>
 
@@ -4003,6 +4073,10 @@ async function pollStatus() {
     }
 
     renderAlgorithms(credList, psList);
+    const rsaExpEl = document.getElementById('selRsaExp');
+    if (rsaExpEl && s.algorithms && s.algorithms.rsa_public_exponent && document.activeElement !== rsaExpEl) {
+      rsaExpEl.value = String(s.algorithms.rsa_public_exponent);
+    }
     document.getElementById('stRk').textContent = `${a.resident_keys} / ${a.max_resident_keys}`;
     document.getElementById('stPin').textContent = a.pin_set
       ? `Set (retries: ${a.pin_retries_remaining}/${a.max_pin_retries}, minLen: ${a.min_pin_length})`
@@ -4346,6 +4420,10 @@ async function toggleAlg(scope, alg, enable) {
 
 async function applyAlgPreset(scope, preset) {
   await post(`/api/algorithms?scope=${encodeURIComponent(scope)}&preset=${encodeURIComponent(preset)}`);
+}
+
+async function setRsaExponent(exp) {
+  await post(`/api/algorithms?rsa_exponent=${encodeURIComponent(exp)}`);
 }
 
 async function applyPackedAttestation() {

@@ -47,6 +47,7 @@ struct VendorConfigureParameters {
     attestation_id: Option<AttestationId>,
     disabled_credential_algorithms: Option<Vec<i64>>,
     disabled_preview_sign_algorithms: Option<Vec<i64>>,
+    rsa_public_exponent: Option<u32>,
 }
 
 impl TryFrom<Value> for VendorConfigureParameters {
@@ -61,6 +62,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
                 0x04 => attestation_id,
                 0x05 => disabled_credential_algorithms,
                 0x06 => disabled_preview_sign_algorithms,
+                0x07 => rsa_public_exponent,
             } = extract_map(cbor_value)?;
         }
         let aaguid = aaguid.map(extract_byte_string).transpose()?;
@@ -106,6 +108,18 @@ impl TryFrom<Value> for VendorConfigureParameters {
             }
             None => None,
         };
+        let rsa_public_exponent = match rsa_public_exponent {
+            Some(val) => {
+                let exp = extract_unsigned(val)?;
+                let exp_u32 = u32::try_from(exp)
+                    .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
+                if !matches!(exp_u32, 65537 | 65539) {
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+                }
+                Some(exp_u32)
+            }
+            None => None,
+        };
         Ok(VendorConfigureParameters {
             aaguid,
             attestation_material,
@@ -113,6 +127,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
             attestation_id,
             disabled_credential_algorithms,
             disabled_preview_sign_algorithms,
+            rsa_public_exponent,
         })
     }
 }
@@ -192,6 +207,7 @@ fn process_vendor_configure(
             || params.attestation_material.is_some()
             || params.disabled_credential_algorithms.is_some()
             || params.disabled_preview_sign_algorithms.is_some()
+            || params.rsa_public_exponent.is_some()
         {
             return Err(invalid);
         }
@@ -303,6 +319,9 @@ fn process_vendor_configure(
             let algs = crate::env::normalize_disabled(algs, true)
                 .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
             image.set_disabled_preview_sign_algorithms(&algs)?;
+        }
+        if let Some(exp) = params.rsa_public_exponent {
+            image.set_rsa_public_exponent(exp)?;
         }
         Ok(response)
     })

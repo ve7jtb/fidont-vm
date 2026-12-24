@@ -101,6 +101,20 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
             "malformed disabled previewSign list; restore a valid store backup",
         ));
     }
+    if let Some(bytes) = store
+        .find(keys::RSA_PUBLIC_EXPONENT)
+        .map_err(image_error)?
+    {
+        let valid = bytes
+            .as_slice()
+            .try_into()
+            .ok()
+            .map(u32::from_be_bytes)
+            .is_some_and(|e| matches!(e, 65537 | 65539));
+        if !valid {
+            return Err(image_error("invalid RSA public exponent"));
+        }
+    }
     for key in [PQ_FORMAT, ENTERPRISE_FORMAT] {
         if let Some(value) = store.find(key).map_err(image_error)? {
             let valid = match value.as_slice() {
@@ -731,6 +745,7 @@ impl PiEnv {
             factory_always_uv: self.factory_always_uv,
             pq_default: self.format_policy(false),
             enterprise_default: self.format_policy(true),
+            rsa_public_exponent: self.rsa_public_exponent().unwrap_or(65537),
             signature_counter,
         }
     }
@@ -1359,6 +1374,72 @@ mod tests {
             reopened_algs.contains(&-65535),
             "Explicitly enabled RS1 must stay enabled after reopening store"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rsa_public_exponent_65539_persists_and_generates_matching_cose_key() {
+        use opensk::api::private_key::PrivateKey;
+        use opensk::ctap::data_formats::SignatureAlgorithm;
+
+        let dir = std::env::temp_dir().join(format!("fidont_rsa_exp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("store.bin");
+
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            50,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut env = PiEnv::new(Some(store_path.clone()), hid, control.clone()).unwrap();
+
+        assert_eq!(env.rsa_public_exponent().unwrap(), 65537);
+        assert_eq!(env.snapshot().rsa_public_exponent, 65537);
+        assert!(env.set_rsa_public_exponent(3).is_err());
+
+        env.set_rsa_public_exponent(65539).unwrap();
+        assert_eq!(env.rsa_public_exponent().unwrap(), 65539);
+        assert_eq!(env.snapshot().rsa_public_exponent, 65539);
+        drop(env);
+
+        let hid2 = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut env2 = PiEnv::new(Some(store_path), hid2, control).unwrap();
+        assert_eq!(env2.rsa_public_exponent().unwrap(), 65539);
+
+        let sk = PrivateKey::try_new(&mut env2, SignatureAlgorithm::Ps256).unwrap();
+        let cbor_pk = sk_cbor::Value::from(sk.get_pub_key().unwrap())
+            .extract_map()
+            .unwrap();
+        let e_val = cbor_pk
+            .iter()
+            .find(|(k, _)| *k == sk_cbor::cbor_int!(-2))
+            .unwrap()
+            .1
+            .clone()
+            .extract_byte_string()
+            .unwrap();
+        assert_eq!(e_val, vec![0x01, 0x00, 0x03]);
+
+        // Export & re-import retains e=65539 even after switching config back to 65537.
+        let exported = sk.to_cbor();
+        env2.set_rsa_public_exponent(65537).unwrap();
+        assert_eq!(env2.rsa_public_exponent().unwrap(), 65537);
+        let sk_re = PrivateKey::<PiEnv>::from_cbor(exported).unwrap();
+        let cbor_pk2 = sk_cbor::Value::from(sk_re.get_pub_key().unwrap())
+            .extract_map()
+            .unwrap();
+        let e_val2 = cbor_pk2
+            .iter()
+            .find(|(k, _)| *k == sk_cbor::cbor_int!(-2))
+            .unwrap()
+            .1
+            .clone()
+            .extract_byte_string()
+            .unwrap();
+        assert_eq!(e_val2, vec![0x01, 0x00, 0x03]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

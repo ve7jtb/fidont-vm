@@ -48,6 +48,7 @@ struct VendorConfigureParameters {
     disabled_credential_algorithms: Option<Vec<i64>>,
     disabled_preview_sign_algorithms: Option<Vec<i64>>,
     rsa_public_exponent: Option<u32>,
+    rsa_modulus_mode: Option<u16>,
 }
 
 impl TryFrom<Value> for VendorConfigureParameters {
@@ -63,6 +64,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
                 0x05 => disabled_credential_algorithms,
                 0x06 => disabled_preview_sign_algorithms,
                 0x07 => rsa_public_exponent,
+                0x08 => rsa_modulus_mode,
             } = extract_map(cbor_value)?;
         }
         let aaguid = aaguid.map(extract_byte_string).transpose()?;
@@ -120,6 +122,18 @@ impl TryFrom<Value> for VendorConfigureParameters {
             }
             None => None,
         };
+        let rsa_modulus_mode = match rsa_modulus_mode {
+            Some(val) => {
+                let m = extract_unsigned(val)?;
+                let m_u16 = u16::try_from(m)
+                    .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
+                if !matches!(m_u16, 0 | 2048 | 3072 | 4096) {
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+                }
+                Some(m_u16)
+            }
+            None => None,
+        };
         Ok(VendorConfigureParameters {
             aaguid,
             attestation_material,
@@ -128,6 +142,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
             disabled_credential_algorithms,
             disabled_preview_sign_algorithms,
             rsa_public_exponent,
+            rsa_modulus_mode,
         })
     }
 }
@@ -208,6 +223,7 @@ fn process_vendor_configure(
             || params.disabled_credential_algorithms.is_some()
             || params.disabled_preview_sign_algorithms.is_some()
             || params.rsa_public_exponent.is_some()
+            || params.rsa_modulus_mode.is_some()
         {
             return Err(invalid);
         }
@@ -322,6 +338,9 @@ fn process_vendor_configure(
         }
         if let Some(exp) = params.rsa_public_exponent {
             image.set_rsa_public_exponent(exp)?;
+        }
+        if let Some(mode) = params.rsa_modulus_mode {
+            image.set_rsa_modulus_mode(mode)?;
         }
         Ok(response)
     })

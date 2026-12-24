@@ -105,14 +105,24 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
         .find(keys::RSA_PUBLIC_EXPONENT)
         .map_err(image_error)?
     {
-        let valid = bytes
-            .as_slice()
-            .try_into()
-            .ok()
-            .map(u32::from_be_bytes)
-            .is_some_and(|e| matches!(e, 65537 | 65539));
+        let valid = match bytes.len() {
+            4 => matches!(
+                u32::from_be_bytes(bytes[..4].try_into().unwrap()),
+                65537 | 65539
+            ),
+            6 => {
+                matches!(
+                    u32::from_be_bytes(bytes[..4].try_into().unwrap()),
+                    65537 | 65539
+                ) && matches!(
+                    u16::from_be_bytes(bytes[4..6].try_into().unwrap()),
+                    0 | 2048 | 3072 | 4096
+                )
+            }
+            _ => false,
+        };
         if !valid {
-            return Err(image_error("invalid RSA public exponent"));
+            return Err(image_error("invalid RSA parameters"));
         }
     }
     for key in [PQ_FORMAT, ENTERPRISE_FORMAT] {
@@ -746,6 +756,7 @@ impl PiEnv {
             pq_default: self.format_policy(false),
             enterprise_default: self.format_policy(true),
             rsa_public_exponent: self.rsa_public_exponent().unwrap_or(65537),
+            rsa_modulus_mode: self.rsa_modulus_mode().unwrap_or(0),
             signature_counter,
         }
     }
@@ -1405,7 +1416,7 @@ mod tests {
         drop(env);
 
         let hid2 = SharedHid::new(crate::hid::MemoryHidTransport::default());
-        let mut env2 = PiEnv::new(Some(store_path), hid2, control).unwrap();
+        let mut env2 = PiEnv::new(Some(store_path), hid2, control.clone()).unwrap();
         assert_eq!(env2.rsa_public_exponent().unwrap(), 65539);
 
         let sk = PrivateKey::try_new(&mut env2, SignatureAlgorithm::Ps256).unwrap();
@@ -1439,6 +1450,19 @@ mod tests {
             .extract_byte_string()
             .unwrap();
         assert_eq!(e_val2, vec![0x01, 0x00, 0x03]);
+
+        // Verify RSA modulus mode defaults to paired (0) and persists across reopen.
+        assert_eq!(env2.rsa_modulus_mode().unwrap(), 0);
+        assert_eq!(env2.snapshot().rsa_modulus_mode, 0);
+        assert!(env2.set_rsa_modulus_mode(1024).is_err());
+        env2.set_rsa_modulus_mode(3072).unwrap();
+        assert_eq!(env2.rsa_modulus_mode().unwrap(), 3072);
+        drop(env2);
+
+        let hid3 = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let env3 = PiEnv::new(Some(dir.join("store.bin")), hid3, control).unwrap();
+        assert_eq!(env3.rsa_modulus_mode().unwrap(), 3072);
+        assert_eq!(env3.rsa_public_exponent().unwrap(), 65537);
 
         let _ = fs::remove_dir_all(&dir);
     }

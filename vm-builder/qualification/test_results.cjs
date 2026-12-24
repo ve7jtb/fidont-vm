@@ -102,7 +102,7 @@ console.log('All 18 combinations, malformed receipts, interruptions and cancella
 // Full results must match the reviewed inventory and cannot hide incomplete runs.
 {
     const session='50000000-0000-4000-8000-000000000001';
-    const rows=Array.from({length:578},(_,i)=>({id:'case '+i,status:'passed',ms:i}));
+    const rows=Array.from({length:618},(_,i)=>({id:'case '+i,status:'passed',ms:i}));
     const groups=['hid-1','nfc-1','Authr-Generic-1','Authr-ClientPin2-GetPinToken','Authr-ClientPin2-GetPinUvAuthTokenUsingPinWithPermissions',
         ...Array.from({length:48},(_,i)=>'other'+i)];
     rows.forEach((r,i)=>r.id=groups[Math.min(i,52)]+' #'+(i===3?'8 F-5':i===4?'5 F-1':i<53?'1 P-1':i+' F-2'));

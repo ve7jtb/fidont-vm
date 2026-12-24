@@ -47,13 +47,13 @@ async function run(){
         await verifyInventory();
         if(mode==='full'){
             const names=runner==='both'?['rust','reference']:[runner];
-            assert.equal(data.rows.length,586*names.length);
+            assert.equal(data.rows.length,626*names.length);
             for(const name of names){
             const selected=data.rows.filter(r=>r.runner===name);
-            assert.equal(selected.length,586);
+            assert.equal(selected.length,626);
             assert.equal(data.audits[name].length,53);
-            const ids=selected.slice(0,578).map(r=>r.id);
-            assert.equal(ids.length,578);
+            const ids=selected.slice(0,618).map(r=>r.id);
+            assert.equal(ids.length,618);
             assert.equal(crypto.createHash('sha256').update(ids.join('\n')).digest('hex'),
                 JSON.parse(fs.readFileSync('expectations.json')).inventory);
             assert.deepEqual(selected.filter(r=>r.id.startsWith('CredentialManagement-UpdateAndDelete '))

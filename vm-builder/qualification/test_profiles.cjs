@@ -59,3 +59,11 @@ assert(!('ep' in consumer.authenticatorGetInfo.options));
 assert.deepEqual(consumer.authenticatorGetInfo.authenticatorConfigCommands,[2,3]);
 assert.equal(consumer.mtcTrustAnchors.length,1);
 assert.throws(()=>expected(factory,{...profile,factory:'consumer'}));
+
+// RS1 is disabled even when the reviewed factory statement omits it.
+const rs1Profile = {...profile,credential:[-65535,-35]};
+assert.deepEqual(expected(factory,rs1Profile),result);
+assert.throws(()=>expected(factory,{...profile,credential:[-65535,-9999]}));
+assert(!factory.authenticatorGetInfo.algorithms.some(x=>x.alg===-65535));
+assert.deepEqual(select({...status,algorithms:{...status.algorithms,
+    credential:[{alg:-65535,enabled:false},...status.algorithms.credential]}},info).credential,rs1Profile.credential);

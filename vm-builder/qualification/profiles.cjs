@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
+const RS1 = -65535; // Legacy SHA-1: disabled on fresh stores, absent from factory metadata.
 const saved = '/run/fidont-dashboard-restore.profile';
 const state = '/run/fidont-test/';
 const read = file => JSON.parse(fs.readFileSync(file));
@@ -28,7 +29,7 @@ async function capture(session,mode) {
         assert(['enterprise','consumer'].includes(a.factory_profile));
         assert.equal(typeof a.factory_always_uv,'boolean');
         const policy={factory:a.factory_profile,resetUv:a.factory_always_uv,alwaysUv:a.factory_always_uv,
-            ep:false,resetMinimum:resetMinimum(a),minPINLength:resetMinimum(a),pq:'packed',enterprise:'packed',credential:[],preview_sign:[],batch:null,omitted:[]};
+            ep:false,resetMinimum:resetMinimum(a),minPINLength:resetMinimum(a),pq:'packed',enterprise:'packed',credential:[RS1],preview_sign:[],batch:null,omitted:[]};
         write(saved,{session,...policy,digest:digest(policy)});
         return;
     }
@@ -98,8 +99,11 @@ async function apply(p,restore=false) {
         }
         throw Error('Timed out applying profile');
     };
-    for(const scope of ['credential','preview_sign'])
-        if(!restore && p[scope].length) await post('algorithms?scope='+scope+'&disabled='+p[scope].join(','));
+    // Verify the default without writing it back and masking a bad reset.
+    if(!restore && !(p.credential.length===1 && p.credential[0]===RS1))
+        await post('algorithms?scope=credential&disabled='+p.credential.join(','));
+    if(!restore && p.preview_sign.length)
+        await post('algorithms?scope=preview_sign&disabled='+p.preview_sign.join(','));
     if(!restore && p.batch) await post('attestation?batch_key='+p.batch[0]+'&cert_sig='+p.batch[1]);
     if(p.ep) await post('attestation/enterprise?enabled=true');
     if(p.pq!=='packed') await post('attestation/pq-default?format='+p.pq);
@@ -148,7 +152,7 @@ function expected(factory,p,roles=provision(factory),root=issuer){
     info.minPINLength=p.minPINLength;
     const algs=info.algorithms;
     assert.equal(algs.length,result.authenticationAlgorithms.length);
-    assert(p.credential.every(id=>algs.some(x=>x.alg===id)));
+    assert(p.credential.every(id=>id===RS1 || algs.some(x=>x.alg===id)));
     result.authenticationAlgorithms=result.authenticationAlgorithms.filter((_,i)=>!p.credential.includes(algs[i].alg));
     info.algorithms=algs.filter(x=>!p.credential.includes(x.alg));
     assert(info.algorithms.length);

@@ -159,7 +159,7 @@ function singleFull(data,final,name){
     const r=receipt||parse(dir+'progress.json');
     if(!r || r.session!==requested || r.runner!==name || r.source!==build.reference ||
        r.mode!=='full' || r.platform!==({arm64:'arm64',amd64:'x64'})[build.arch] ||
-       bus!=='both'||!Array.isArray(r.rows)||r.rows.length!==578)return false;
+       bus!=='both'||!Array.isArray(r.rows)||r.rows.length!==618)return false;
     const ids=r.rows.map(x=>x?.id);
     if(ids.some(x=>typeof x!=='string'||x.includes('\n'))||
        require('node:crypto').createHash('sha256').update(ids.join('\n')).digest('hex')!==rules.inventory)return false;
@@ -180,7 +180,7 @@ function singleFull(data,final,name){
     if(Array.isArray(r.hooks))data.hooks=r.hooks.filter(h=>ids.some(id=>id.split(' #')[0]===h));
     if(receipt&&build.files['fidont-native-cases']){
         if(!Array.isArray(r.encoding)||r.encoding.length!==16||!Array.isArray(r.coverageErrors)||r.coverageErrors.length)return false;
-        if(name==='rust'&&r.nativeRows?.length!==885)return false;
+        if(name==='rust'&&r.nativeRows?.length!==965)return false;
         const expected=require('./encoding-correlation.json').records;
         const byKey=new Map(r.encoding.map(x=>[x.transport+':'+x.key,x]));
         for(const busName of ['hid','ccid'])for(const rec of expected){

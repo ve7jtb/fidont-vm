@@ -92,5 +92,5 @@ fn matrix_request_coverage() {
             assert!(seen.insert((alg, p)));
         }
     }
-    assert_eq!(seen.len(), 64);
+    assert_eq!(seen.len(), 4 * ALGS.len());
 }

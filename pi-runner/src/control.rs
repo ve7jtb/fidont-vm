@@ -369,6 +369,8 @@ fn effective_batch_profile(
 }
 
 pub struct ControlState {
+    #[cfg(feature = "pq-batch-lab")]
+    pub(crate) pq_batch: Mutex<Option<crate::attestation::GeneratedPackedAttestation>>,
     attestation_owner: Mutex<std::sync::Weak<Mutex<opensk::Ctap<crate::env::PiEnv>>>>,
     up_mode: AtomicU8,
     ccid_policy: AtomicU8,
@@ -439,6 +441,8 @@ impl ControlState {
             factory_reset: Mutex::new("idle"),
             committed: Mutex::new(CommittedAuthenticatorState::default()),
             pending_algorithms: Mutex::new(AlgorithmQueue::default()),
+            #[cfg(feature = "pq-batch-lab")]
+            pq_batch: Mutex::new(None),
             pending_packed_attestation: Mutex::new(AttestationQueue::default()),
             apply_packed_attestation_fn: Mutex::new(None),
             manage_credential_fn: Mutex::new(None),
@@ -1519,6 +1523,24 @@ impl ControlState {
         let env = ctap.env();
         if state.snapshot.consumer && path.starts_with("/api/attestation/enterprise") {
             return Err((403, "Consumer factory profile"));
+        }
+        #[cfg(feature = "pq-batch-lab")]
+        if path == "/api/attestation/pq-batch" {
+            let material = if target == "/api/attestation/pq-batch?mode=factory" {
+                None
+            } else {
+                let cfg = PackedAttestationConfig {
+                    batch_key: query_param(target, "batch_key").and_then(BatchKeyAlg::parse)
+                        .ok_or((400, "Invalid PQ batch key"))?,
+                    cert_sig: query_param(target, "cert_sig").and_then(CertSigAlg::parse)
+                        .ok_or((400, "Invalid PQ certificate signer"))?,
+                };
+                let guid = env.aaguid().map_err(|_| (503, "AAGUID unavailable"))?;
+                Some(crate::attestation::generate_packed_attestation(cfg, &guid)
+                    .map_err(|_| (503, "PQ material unavailable"))?)
+            };
+            *self.pq_batch.lock().unwrap() = material;
+            return Ok(());
         }
         let result = if path == "/api/attestation/enterprise" {
             match query_param(target, "enabled") {
@@ -2710,6 +2732,32 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
                 }
             }
         }
+        #[cfg(feature = "pq-batch-lab")]
+        ("GET", "/api/attestation/pq-batch") if live => {
+            let guard = control.pq_batch.lock().unwrap();
+            let body = match guard.as_ref() {
+                None => r#"{"mode":"factory"}"#.to_string(),
+                Some(m) => format!("{{\"profile\":{},\"root\":\"{}\",\"leaf\":\"{}\"}}",
+                    ControlState::packed_attestation_json_from(m.config),
+                    crate::metadata::base64_encode(&m.root_cert_der),
+                    crate::metadata::base64_encode(&m.leaf_cert_der)),
+            };
+            ("200 OK", "application/json", body)
+        }
+        #[cfg(feature = "pq-batch-lab")]
+        ("POST", "/api/attestation/pq-batch") if live => {
+            if !req.lines().skip(1).take_while(|line| !line.is_empty())
+                .any(|line| line.eq_ignore_ascii_case("X-Fidont-Attestation: update")) {
+                ("403 Forbidden", "application/json", r#"{"error":"Missing dashboard intent"}"#.into())
+            } else {
+                match control.configure_attestation(path, target) {
+                    Ok(()) => ("200 OK", "application/json", "{}".to_string()),
+                    Err((code, msg)) => (match code {
+                        400 => "400 Bad Request", 409 => "409 Conflict", _ => "503 Service Unavailable",
+                    }, "application/json", format!(r#"{{"error":"{msg}"}}"#)),
+                }
+            }
+        }
         ("GET", "/api/attestation") => (
             "200 OK",
             "application/json",
@@ -3510,10 +3558,10 @@ const INDEX_HTML: &str = r#"<!doctype html>
         </select>
       </div>
       <div class="row" style="margin-top:8px;align-items:center;flex-wrap:wrap;gap:10px">
-        <label for="selSigFault" style="font-size:0.78rem;color:#cbd5e1">Assertion Signature</label>
+        <label for="selSigFault" style="font-size:0.78rem;color:#cbd5e1">Server Negative Test</label>
         <select id="selSigFault" onchange="setAssertionSigFault(this.value)" style="padding:5px 8px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:0.8rem">
           <option value="der">Valid (normal)</option>
-          <optgroup label="Invalid (Negative Testing — Assertions Only)">
+          <optgroup label="Invalid Assertion Signatures (Negative Testing)">
             <option value="invalid_once">Invalid signature — next assertion (INVALID)</option>
             <option value="invalid_all">Invalid signature — all assertions (INVALID)</option>
             <option value="invalid_pq_once">Composite PQ-only corrupt — next assertion (INVALID)</option>
@@ -3522,6 +3570,10 @@ const INDEX_HTML: &str = r#"<!doctype html>
             <option value="invalid_classical_all">Composite classical-only corrupt — all assertions (INVALID)</option>
             <option value="malformed_once">Malformed / truncated — next assertion (INVALID)</option>
             <option value="malformed_all">Malformed / truncated — all assertions (INVALID)</option>
+          </optgroup>
+          <optgroup label="Invalid AuthData Flags (Negative Testing)">
+            <option value="up_false_once">UP = false — next ceremony (INVALID)</option>
+            <option value="up_false_all">UP = false — all ceremonies (INVALID)</option>
           </optgroup>
         </select>
         <span id="sigFaultWarn" style="display:none;padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#7f1d1d;color:#fecaca;border:1px solid #ef4444">INVALID (Negative Test)</span>
@@ -4023,6 +4075,8 @@ const SIG_FAULT_LABELS = {
   invalid_classical_all: 'INVALID classical-only composite signatures active for all assertions',
   malformed_once: 'MALFORMED / truncated assertion signature armed for next assertion (2 min)',
   malformed_all: 'MALFORMED / truncated assertion signatures active for all assertions',
+  up_false_once: 'INVALID UP = false flag armed for next ceremony (2 min)',
+  up_false_all: 'INVALID UP = false flag active for all ceremonies',
 };
 function showSignatureTest(mode) {
   const active = Boolean(mode && mode !== 'der');

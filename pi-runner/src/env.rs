@@ -965,10 +965,29 @@ impl HidConnection for PiEnv {
 impl key_store::Helper for PiEnv {}
 
 impl Env for PiEnv {
+    #[cfg(feature = "pq-batch-lab")]
+    fn pq_packed_batch(&self) -> Option<opensk::api::persist::Attestation> {
+        self.control.pq_batch.lock().unwrap().as_ref().map(|m| opensk::api::persist::Attestation {
+            wrapped_private_key: m.ckey_bytes.clone(),
+            certificate: m.leaf_cert_der.clone(),
+        })
+    }
+
     fn response_signature(&self, algorithm: i64, assertion_rp: Option<&[u8]>, signature: Vec<u8>) -> Vec<u8> {
         let mut signature=signature;
         self.control.negative.signature(algorithm,assertion_rp,&mut signature);
         self.control.signature_test.encode(algorithm, assertion_rp, signature)
+    }
+
+    fn response_auth_data_flags(
+        &self,
+        is_assertion: bool,
+        rp_id_hash: Option<&[u8]>,
+        flags: u8,
+    ) -> u8 {
+        self.control
+            .signature_test
+            .auth_data_flags(is_assertion, rp_id_hash, flags)
     }
 
     fn attestation_default(

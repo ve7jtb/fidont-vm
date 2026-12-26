@@ -12,6 +12,7 @@ pub enum FaultKind {
     InvalidPq,
     InvalidClassical,
     Malformed,
+    UpFalse,
 }
 
 #[derive(Default)]
@@ -42,6 +43,7 @@ fn parse_fault(s: &str) -> Option<FaultKind> {
         "invalid_pq" => Some(FaultKind::InvalidPq),
         "invalid_classical" => Some(FaultKind::InvalidClassical),
         "malformed" => Some(FaultKind::Malformed),
+        "up_false" => Some(FaultKind::UpFalse),
         _ => None,
     }
 }
@@ -68,6 +70,8 @@ impl SignatureTest {
             Mode::All(FaultKind::InvalidClassical) => "invalid_classical_all",
             Mode::Once(FaultKind::Malformed, ..) => "malformed_once",
             Mode::All(FaultKind::Malformed) => "malformed_all",
+            Mode::Once(FaultKind::UpFalse, ..) => "up_false_once",
+            Mode::All(FaultKind::UpFalse) => "up_false_all",
         }
     }
 
@@ -119,6 +123,32 @@ impl SignatureTest {
         };
         *self.current() = next;
         true
+    }
+
+    /// Adjusts `authData[32]` flags before signing when `FaultKind::UpFalse` is armed,
+    /// clearing `UP_FLAG` (`0x01`) while leaving the signature cryptographically valid.
+    pub fn auth_data_flags(
+        &self,
+        _is_assertion: bool,
+        rp_id_hash: Option<&[u8]>,
+        flags: u8,
+    ) -> u8 {
+        let mut mode = self.current();
+        match &*mode {
+            Mode::Once(FaultKind::UpFalse, Some(hash), _) => {
+                if rp_id_hash != Some(hash.as_slice()) {
+                    return flags;
+                }
+                *mode = Mode::Der;
+                flags & !0x01
+            }
+            Mode::Once(FaultKind::UpFalse, None, _) => {
+                *mode = Mode::Der;
+                flags & !0x01
+            }
+            Mode::All(FaultKind::UpFalse) => flags & !0x01,
+            _ => flags,
+        }
     }
 
     pub fn encode(&self, alg: i64, assertion_rp: Option<&[u8]>, mut sig: Vec<u8>) -> Vec<u8> {
@@ -316,6 +346,7 @@ pub(crate) fn apply_fault(fault: FaultKind, alg: i64, bytes: &[u8]) -> Option<Ve
                 Some(vec![0x00])
             }
         }
+        FaultKind::UpFalse => None,
     }
 }
 
@@ -525,5 +556,20 @@ mod tests {
             assert_eq!(trunc.len(), DER.len() - 4);
             assert_eq!(test.status(), "der");
         }
+
+        // 6. UP = false (clears bit 0x01 in authData[32] while keeping signature untouched)
+        assert!(test.set("/api/signature-test?mode=once&fault=up_false", None));
+        assert_eq!(test.status(), "up_false_once");
+        assert_eq!(test.encode(-7, Some(&rp), DER.to_vec()), DER);
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x41), 0x40);
+        assert_eq!(test.status(), "der");
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x05);
+
+        assert!(test.set("/api/signature-test?mode=all&fault=up_false", None));
+        assert_eq!(test.status(), "up_false_all");
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x44);
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x01), 0x00);
+        assert!(test.set("/api/signature-test?mode=der", None));
+        assert_eq!(test.status(), "der");
     }
 }

@@ -1600,3 +1600,203 @@ fn dashboard_signature_encoding_across_transports() {
     rig.control.shutdown.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+#[test]
+fn dashboard_composite_half_corrupt_and_up_false_negative_tests() {
+    use ml_dsa::{MlDsa65, MlDsa87, Signature as MlDsaSig, VerifyingKey as MlDsaVk};
+    use p256::ecdsa::{
+        DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+    };
+    use p384::ecdsa::{DerSignature as P384DerSig, VerifyingKey as P384Vk};
+    use sha2::{Digest, Sha512};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let rig = TestRig::new(UpMode::Auto);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = fidont_pi::control::serve_dashboard(listener, rig.control.clone()).unwrap();
+    let intent = "X-FIDOnt-Test: signature\r\n";
+
+    let post = |query: &str, expected: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        write!(
+            socket,
+            "POST /api/signature-test?{query} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\n{intent}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(expected), "{response}");
+    };
+
+    let parse_auth_and_sig = |data: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(data[0], 0);
+        let fields = extract_map(opensk::ctap::cbor_read(&data[1..]).unwrap()).unwrap();
+        let auth_data = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(2))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let sig = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(3))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        (auth_data, sig)
+    };
+
+    let extract_cose_pk = |mc_resp: &[u8]| -> Vec<(sk_cbor::Value, sk_cbor::Value)> {
+        assert_eq!(mc_resp[0], 0);
+        let fields = extract_map(opensk::ctap::cbor_read(&mc_resp[1..]).unwrap()).unwrap();
+        let auth_data = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(2))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let cred_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
+        let cose_val = opensk::ctap::cbor_read(&auth_data[55 + cred_len..]).unwrap();
+        extract_map(cose_val).unwrap()
+    };
+
+    // Build composite M' = "CompositeAlgorithmSignatures2025" || Label || 0x00 || SHA-512(msg)
+    let verify_composite_halves = |alg: i64, pk_bytes: &[u8], msg: &[u8], sig: &[u8]| -> (bool, bool) {
+        let (pq_pk_len, pq_sig_len, label): (usize, usize, &[u8]) = match alg {
+            -56 => (1952, 3309, b"COMPSIG-MLDSA65-ECDSA-P384-SHA512"),
+            -57 => (2592, 4627, b"COMPSIG-MLDSA87-ECDSA-P384-SHA512"),
+            _ => panic!("unexpected composite alg {alg}"),
+        };
+        let mut m_prime = Vec::with_capacity(32 + label.len() + 1 + 64);
+        m_prime.extend_from_slice(b"CompositeAlgorithmSignatures2025");
+        m_prime.extend_from_slice(label);
+        m_prime.push(0x00);
+        m_prime.extend_from_slice(&Sha512::digest(msg));
+
+        let pq_ok = match alg {
+            -56 => {
+                let vk = MlDsaVk::<MlDsa65>::decode(pk_bytes[..pq_pk_len].try_into().unwrap());
+                MlDsaSig::<MlDsa65>::try_from(&sig[..pq_sig_len])
+                    .map(|s| vk.verify_with_context(&m_prime, label, &s))
+                    .unwrap_or(false)
+            }
+            -57 => {
+                let vk = MlDsaVk::<MlDsa87>::decode(pk_bytes[..pq_pk_len].try_into().unwrap());
+                MlDsaSig::<MlDsa87>::try_from(&sig[..pq_sig_len])
+                    .map(|s| vk.verify_with_context(&m_prime, label, &s))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        let p384_vk = P384Vk::from_sec1_bytes(&pk_bytes[pq_pk_len..]).unwrap();
+        let classical_ok = P384DerSig::from_bytes(&sig[pq_sig_len..])
+            .map(|der_sig| p384_vk.verify(&m_prime, &der_sig).is_ok())
+            .unwrap_or(false);
+        (pq_ok, classical_ok)
+    };
+
+    // 1. Composite (-56 ML-DSA-65-ES384 and -57 ML-DSA-87-ES384):
+    //    verify PQ-valid + classical-corrupt AND PQ-corrupt + classical-valid!
+    let rp = "composite-neg.example";
+    let cdh: [u8; 32] = Sha256::digest(b"assertion-challenge").into();
+    for alg in [-56i64, -57] {
+        let mc = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, alg));
+        assert_eq!(mc[0], 0, "MakeCredential {alg}");
+        let cred_id = extract_cred_id(&mc[1..]);
+        let pk_map = extract_cose_pk(&mc);
+        let pk_bytes = pk_map
+            .into_iter()
+            .find(|(k, _)| *k == cbor_int!(-1))
+            .map(|(_, v)| extract_byte_string(v).unwrap())
+            .unwrap();
+        let ga_cmd = build_get_assertion(rp, &cred_id);
+
+        let assert_halves = |expected_pq: bool, expected_classical: bool, label: &str| {
+            let ga = hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd);
+            let (auth_data, sig) = parse_auth_and_sig(&ga);
+            let mut msg = auth_data;
+            msg.extend_from_slice(&cdh);
+            let (pq_ok, cl_ok) = verify_composite_halves(alg, &pk_bytes, &msg, &sig);
+            assert_eq!(
+                (pq_ok, cl_ok),
+                (expected_pq, expected_classical),
+                "alg={alg} case={label}"
+            );
+        };
+
+        // Baseline: both halves valid
+        assert_halves(true, true, "baseline");
+
+        // PQ valid, classical corrupt
+        post("mode=once&fault=invalid_classical", "HTTP/1.1 200");
+        assert_halves(true, false, "invalid_classical (PQ ok, classical bad)");
+
+        // PQ corrupt, classical valid
+        post("mode=once&fault=invalid_pq", "HTTP/1.1 200");
+        assert_halves(false, true, "invalid_pq (PQ bad, classical ok)");
+
+        // Both halves corrupt
+        post("mode=once&fault=invalid", "HTTP/1.1 200");
+        assert_halves(false, false, "invalid (both bad)");
+
+        // Clean recovery
+        assert_halves(true, true, "recovery");
+    }
+
+    // 2. UP = false negative test (MakeCredential + GetAssertion):
+    //    authData[32] & 0x01 == 0 while the cryptographic signature remains VALID!
+    let rp_up = "up-false.example";
+    post("mode=once&fault=up_false", "HTTP/1.1 200");
+    let mc_up = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_up, -7));
+    assert_eq!(mc_up[0], 0);
+    let mc_fields = extract_map(opensk::ctap::cbor_read(&mc_up[1..]).unwrap()).unwrap();
+    let mc_auth = mc_fields
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(2))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    assert_eq!(mc_auth[32] & 0x01, 0, "MakeCredential UP flag must be false");
+    // Auto-disarmed after once -> normal GetAssertion has UP = true
+    let cred_id_up = extract_cred_id(&mc_up[1..]);
+    let pk_map_up = extract_cose_pk(&mc_up);
+    let x = pk_map_up
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-2))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    let y = pk_map_up
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-3))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    let mut sec1 = vec![0x04];
+    sec1.extend_from_slice(&x);
+    sec1.extend_from_slice(&y);
+    let p256_vk = P256Vk::from_sec1_bytes(&sec1).unwrap();
+
+    let ga_cmd_up = build_get_assertion(rp_up, &cred_id_up);
+    let (ga_ok_auth, ga_ok_sig) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_up));
+    assert_eq!(ga_ok_auth[32] & 0x01, 1, "UP should be restored to true after once");
+    let mut msg_ok = ga_ok_auth;
+    msg_ok.extend_from_slice(&cdh);
+    p256_vk
+        .verify(&msg_ok, &P256DerSig::from_bytes(&ga_ok_sig).unwrap())
+        .unwrap();
+
+    // Now arm up_false_all -> GetAssertion returns UP=false with a VALID cryptographic signature!
+    post("mode=all&fault=up_false", "HTTP/1.1 200");
+    let (ga_up0_auth, ga_up0_sig) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_up));
+    assert_eq!(ga_up0_auth[32] & 0x01, 0, "GetAssertion UP flag must be false");
+    let mut msg_up0 = ga_up0_auth;
+    msg_up0.extend_from_slice(&cdh);
+    p256_vk
+        .verify(&msg_up0, &P256DerSig::from_bytes(&ga_up0_sig).unwrap())
+        .expect("signature over UP=false authData must remain cryptographically valid");
+
+    // Restore valid -> UP=true again
+    post("mode=der", "HTTP/1.1 200");
+    let (ga_restored_auth, _) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_up));
+    assert_eq!(ga_restored_auth[32] & 0x01, 1);
+
+    rig.control.shutdown.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}

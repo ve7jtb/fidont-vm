@@ -2818,6 +2818,12 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
                 ),
             }
         }
+        // Separate, static CTAP1 fixture, not the current FIDO2 GetInfo projection.
+        ("GET", "/api/metadata/u2f") => (
+            "200 OK",
+            "application/json",
+            include_str!("../../metadata/metadata_u2f.json").to_owned(),
+        ),
         // The isolated runner uses the bare metadata URL as its live snapshot.
         // Downloads and the public dashboard always use MDS placeholders.
         ("GET", "/api/metadata" | "/api/fixture/live-info")
@@ -3017,7 +3023,12 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
         ),
     };
 
-    let extra_hdr = if path == "/api/metadata"
+    let extra_hdr = if path == "/api/metadata/u2f"
+        && status == "200 OK"
+        && matches!(query_param(target, "download"), Some("1" | "true"))
+    {
+        "Content-Disposition: attachment; filename=\"metadata_u2f.json\"\r\n"
+    } else if path == "/api/metadata"
         && status == "200 OK"
         && matches!(query_param(target, "download"), Some("1" | "true"))
     {
@@ -3693,6 +3704,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
         <a class="btn-sec" style="flex:1;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center" href="/api/metadata?download=1" download="fidont_mds3_metadata.json">Download MDS3 JSON</a>
         <a class="btn-sec" style="flex:0.6;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center" href="/api/metadata" target="_blank">View</a>
         </div>
+        <p>U2F test profile: default P-256 key and issuer only.</p>
+        <a class="btn-sec" href="/api/metadata/u2f?download=1" download="metadata_u2f.json">Download U2F MDS3 JSON</a>
       </fieldset>
     </div>
 
@@ -5003,6 +5016,11 @@ fn fixture_live_info_is_separate_from_metadata_exports() {
         }
         assert!(get("/api/metadata").ends_with(if fixture { &raw } else { &export }));
         assert!(get("/api/metadata?download=1").ends_with(&export));
+        let u2f = include_str!("../../metadata/metadata_u2f.json");
+        assert!(get("/api/metadata/u2f").ends_with(u2f));
+        let attachment = get("/api/metadata/u2f?download=1");
+        assert!(attachment.contains("filename=\"metadata_u2f.json\""));
+        assert!(attachment.ends_with(u2f));
         control.shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
     }

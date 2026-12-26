@@ -1,4 +1,4 @@
-dist/
+dist
 *.utm/
 *.vmwarevm/
 *.ova
@@ -7,7 +7,7 @@ dist/
 *.vmdk
 *.zip
 *.tar.gz
-target/
+target
 pi-runner/bin/
 .DS_Store
 __pycache__/

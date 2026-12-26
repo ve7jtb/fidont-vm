@@ -1000,6 +1000,16 @@ impl Env for PiEnv {
             .auth_data_flags(is_assertion, rp_id_hash, flags)
     }
 
+    fn compress_ec_credential_public_key(&self, algorithm: i64, rp_id_hash: &[u8]) -> bool {
+        let active = self.control.signature_test.compress_ec_public_key(rp_id_hash);
+        if active {
+            self.control.record_event(&format!(
+                "WEBAUTHN VIOLATION (Negative Test): MakeCredential returning compressed EC2 public key (alg={algorithm}, y:bool) — violates WebAuthn §6.5.1.1 / CTAP2"
+            ));
+        }
+        active
+    }
+
     fn attestation_default(
         &self,
         enterprise: bool,

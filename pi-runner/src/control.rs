@@ -2400,7 +2400,11 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
             }
             let st = control.signature_test.status();
             if st == "der" {
-                control.record_event("Assertion signature fault cleared (normal valid signatures)");
+                control.record_event("Negative test fault cleared (WebAuthn-compliant defaults)");
+            } else if st.starts_with("compressed_ec_key_") {
+                control.record_event(&format!(
+                    "WEBAUTHN VIOLATION (Negative Test): Compressed EC2 public key (y:bool) armed ({st}) — violates WebAuthn §6.5.1.1 / CTAP2"
+                ));
             } else {
                 control.record_event(&format!("Assertion signature fault armed: {st} (INVALID — negative testing)"));
             }
@@ -3603,6 +3607,10 @@ const INDEX_HTML: &str = r#"<!doctype html>
             <option value="up_false_once">UP = false — next ceremony (INVALID)</option>
             <option value="up_false_all">UP = false — all ceremonies (INVALID)</option>
           </optgroup>
+          <optgroup label="Invalid Credential Public Key (WebAuthn Violation)">
+            <option value="compressed_ec_key_once">Compressed EC2 public key (y:bool) — next MakeCredential (WEBAUTHN VIOLATION)</option>
+            <option value="compressed_ec_key_all">Compressed EC2 public key (y:bool) — all MakeCredentials (WEBAUTHN VIOLATION)</option>
+          </optgroup>
         </select>
         <span id="sigFaultWarn" style="display:none;padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#7f1d1d;color:#fecaca;border:1px solid #ef4444">INVALID (Negative Test)</span>
       </div>
@@ -4109,6 +4117,8 @@ const SIG_FAULT_LABELS = {
   malformed_all: 'MALFORMED / truncated assertion signatures active for all assertions',
   up_false_once: 'INVALID UP = false flag armed for next ceremony (2 min)',
   up_false_all: 'INVALID UP = false flag active for all ceremonies',
+  compressed_ec_key_once: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) armed for next ECDSA MakeCredential (2 min)',
+  compressed_ec_key_all: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) active for all ECDSA MakeCredentials',
 };
 function showSignatureTest(mode) {
   const active = Boolean(mode && mode !== 'der');
@@ -4123,7 +4133,12 @@ function showSignatureTest(mode) {
     const isFault = mode && mode !== 'der' && mode !== 'once' && mode !== 'all';
     sel.style.borderColor = isFault ? '#ef4444' : '#334155';
     const warn = document.getElementById('sigFaultWarn');
-    if (warn) warn.style.display = isFault ? 'inline-block' : 'none';
+    if (warn) {
+      warn.style.display = isFault ? 'inline-block' : 'none';
+      warn.textContent = (mode && mode.startsWith('compressed_ec_key_'))
+        ? 'WEBAUTHN VIOLATION (Negative Test)'
+        : 'INVALID (Negative Test)';
+    }
   }
 }
 async function setAssertionSigFault(val) {
@@ -5106,7 +5121,7 @@ mod build_info_tests {
     #[test]
     fn test_build_info_json_and_status_embed_compiled_identity() {
         assert_eq!(BUILD_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(BUILD_VERSION, "0.2.19");
+        assert_eq!(BUILD_VERSION, "0.2.20");
         assert!(!BUILD_FIDONT_COMMIT.is_empty() && BUILD_FIDONT_COMMIT != "unknown");
         assert!(
             BUILD_OPENSK_COMMIT.len() == 40

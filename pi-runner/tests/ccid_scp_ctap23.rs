@@ -1797,6 +1797,82 @@ fn dashboard_composite_half_corrupt_and_up_false_negative_tests() {
     let (ga_restored_auth, _) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_up));
     assert_eq!(ga_restored_auth[32] & 0x01, 1);
 
+    // 3. Compressed EC2 public key (WebAuthn §6.5.1.1 / CTAP2 violation negative test):
+    //    `once` compresses ES256 (-3 is bool), logs WEBAUTHN VIOLATION, auto-disarms to `der`,
+    //    and decompressing (0x02/0x03 || x) verifies a live assertion signature.
+    post("mode=once&fault=compressed_ec_key", "HTTP/1.1 200");
+    assert_eq!(rig.control.signature_test.status(), "compressed_ec_key_once");
+    assert!(rig.control.logs_json(0).contains("WEBAUTHN VIOLATION"));
+
+    let rp_comp = "compressed-ec.example";
+    let mc_comp = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_comp, -7));
+    assert_eq!(mc_comp[0], 0);
+    assert_eq!(rig.control.signature_test.status(), "der");
+    let pk_comp = extract_cose_pk(&mc_comp);
+    let comp_x = pk_comp
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-2))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    let comp_y_odd = pk_comp
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-3))
+        .map(|(_, v)| v.clone().extract_bool().expect("-3 must be bool when compressed"))
+        .unwrap();
+    assert_eq!(comp_x.len(), 32);
+    let mut comp_sec1 = vec![if comp_y_odd { 0x03 } else { 0x02 }];
+    comp_sec1.extend_from_slice(&comp_x);
+    let comp_vk = P256Vk::from_sec1_bytes(&comp_sec1)
+        .expect("compressed SEC1 point must decompress to valid P-256 key");
+    let cred_id_comp = extract_cred_id(&mc_comp[1..]);
+    let ga_cmd_comp = build_get_assertion(rp_comp, &cred_id_comp);
+    let (ga_c_auth, ga_c_sig) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_comp));
+    let mut msg_comp = ga_c_auth;
+    msg_comp.extend_from_slice(&cdh);
+    comp_vk
+        .verify(&msg_comp, &P256DerSig::from_bytes(&ga_c_sig).unwrap())
+        .expect("decompressed P-256 public key must verify assertion signature");
+
+    // Subsequent ES256 MakeCredential returns standard uncompressed 32-byte y
+    let mc_uncomp = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_comp, -7));
+    let pk_uncomp = extract_cose_pk(&mc_uncomp);
+    let uncomp_y = pk_uncomp
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-3))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    assert_eq!(uncomp_y.len(), 32);
+
+    // `mode=all`: compresses all ECDSA curves while leaving Ed25519 (-8) as standard OKP.
+    post("mode=all&fault=compressed_ec_key", "HTTP/1.1 200");
+    assert_eq!(rig.control.signature_test.status(), "compressed_ec_key_all");
+    for (alg, coord_len) in [(-35i64, 48usize), (-36, 66), (-47, 32), (-267, 48), (-268, 64)] {
+        let mc = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_comp, alg));
+        assert_eq!(mc[0], 0, "MakeCredential {alg}");
+        let pk = extract_cose_pk(&mc);
+        let x_bytes = pk
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(-2))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        assert_eq!(x_bytes.len(), coord_len, "alg={alg}");
+        assert!(
+            pk.iter()
+                .find(|(k, _)| *k == cbor_int!(-3))
+                .and_then(|(_, v)| v.clone().extract_bool())
+                .is_some(),
+            "alg={alg} must return compressed bool -3"
+        );
+    }
+    let mc_ed = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_comp, -8));
+    assert_eq!(mc_ed[0], 0);
+    let pk_ed = extract_cose_pk(&mc_ed);
+    assert!(pk_ed.iter().any(|(k, v)| *k == cbor_int!(1) && *v == cbor_int!(1)));
+    assert!(pk_ed.iter().all(|(k, _)| *k != cbor_int!(-3)));
+
+    post("mode=der", "HTTP/1.1 200");
+    assert_eq!(rig.control.signature_test.status(), "der");
+
     rig.control.shutdown.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }

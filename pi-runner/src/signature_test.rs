@@ -13,6 +13,7 @@ pub enum FaultKind {
     InvalidClassical,
     Malformed,
     UpFalse,
+    CompressedEcKey,
 }
 
 #[derive(Default)]
@@ -44,6 +45,7 @@ fn parse_fault(s: &str) -> Option<FaultKind> {
         "invalid_classical" => Some(FaultKind::InvalidClassical),
         "malformed" => Some(FaultKind::Malformed),
         "up_false" => Some(FaultKind::UpFalse),
+        "compressed_ec_key" => Some(FaultKind::CompressedEcKey),
         _ => None,
     }
 }
@@ -72,6 +74,8 @@ impl SignatureTest {
             Mode::All(FaultKind::Malformed) => "malformed_all",
             Mode::Once(FaultKind::UpFalse, ..) => "up_false_once",
             Mode::All(FaultKind::UpFalse) => "up_false_all",
+            Mode::Once(FaultKind::CompressedEcKey, ..) => "compressed_ec_key_once",
+            Mode::All(FaultKind::CompressedEcKey) => "compressed_ec_key_all",
         }
     }
 
@@ -148,6 +152,28 @@ impl SignatureTest {
             }
             Mode::All(FaultKind::UpFalse) => flags & !0x01,
             _ => flags,
+        }
+    }
+
+    /// Returns `true` when `FaultKind::CompressedEcKey` is armed for this `MakeCredential`,
+    /// causing EC2 (ECDSA) public keys to be encoded with RFC 9053 point compression (`-3: bool`).
+    /// This intentionally violates WebAuthn §6.5.1.1 / CTAP2 for negative testing.
+    pub fn compress_ec_public_key(&self, rp_id_hash: &[u8]) -> bool {
+        let mut mode = self.current();
+        match &*mode {
+            Mode::Once(FaultKind::CompressedEcKey, Some(hash), _) => {
+                if rp_id_hash != hash.as_slice() {
+                    return false;
+                }
+                *mode = Mode::Der;
+                true
+            }
+            Mode::Once(FaultKind::CompressedEcKey, None, _) => {
+                *mode = Mode::Der;
+                true
+            }
+            Mode::All(FaultKind::CompressedEcKey) => true,
+            _ => false,
         }
     }
 
@@ -346,7 +372,7 @@ pub(crate) fn apply_fault(fault: FaultKind, alg: i64, bytes: &[u8]) -> Option<Ve
                 Some(vec![0x00])
             }
         }
-        FaultKind::UpFalse => None,
+        FaultKind::UpFalse | FaultKind::CompressedEcKey => None,
     }
 }
 
@@ -569,6 +595,21 @@ mod tests {
         assert_eq!(test.status(), "up_false_all");
         assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x44);
         assert_eq!(test.auth_data_flags(true, Some(&rp), 0x01), 0x00);
+
+        // 7. Compressed EC2 public key (WebAuthn violation negative test; signatures untouched)
+        assert!(test.set("/api/signature-test?mode=once&fault=compressed_ec_key", None));
+        assert_eq!(test.status(), "compressed_ec_key_once");
+        assert_eq!(test.encode(-7, Some(&rp), DER.to_vec()), DER);
+        assert!(test.compress_ec_public_key(&rp));
+        assert_eq!(test.status(), "der");
+        assert!(!test.compress_ec_public_key(&rp));
+
+        assert!(test.set("/api/signature-test?mode=all&fault=compressed_ec_key", None));
+        assert_eq!(test.status(), "compressed_ec_key_all");
+        assert!(test.compress_ec_public_key(&rp));
+        assert!(test.compress_ec_public_key(&rp));
+        assert_eq!(test.status(), "compressed_ec_key_all");
+
         assert!(test.set("/api/signature-test?mode=der", None));
         assert_eq!(test.status(), "der");
     }

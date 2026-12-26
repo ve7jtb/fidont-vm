@@ -644,9 +644,10 @@ fn build_tpm_aik_attestation(use_rsa: bool) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) 
     let bc_ext = der_extension(&[2, 5, 29, 19], true, &der_seq(&[]));
 
     // SubjectAlternativeName (critical): directoryName with TCG TPM OIDs
+    // Use official TCG-registered vendor ID `id:474F4F47` ("GOOG") so strict WebAuthn/MDS3 verifiers accept it.
     let atv_mfg = der_seq(&[
         &der_oid(&[2, 23, 133, 2, 1]),
-        &der_tlv(0x0c, b"id:4649444F"),
+        &der_tlv(0x0c, b"id:474F4F47"),
     ]);
     let atv_model = der_seq(&[
         &der_oid(&[2, 23, 133, 2, 2]),

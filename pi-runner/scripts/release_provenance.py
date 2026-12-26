@@ -17,7 +17,8 @@ PROFILE = {
 
 METADATA = ("fidont_mds3_metadata.json", "enterprise_mtc_trust_anchor.json",
             "mtc_batch_trust_anchor.json", "metadata_mldsa_all_mtc.json",
-            "metadata_mldsa44_mtc.json", "metadata_mldsa65_mtc.json", "metadata_mldsa87_mtc.json")
+            "metadata_mldsa44_mtc.json", "metadata_mldsa65_mtc.json", "metadata_mldsa87_mtc.json",
+            "metadata_tpm.json")
 
 
 def management_files(root, rev, pi):

@@ -198,7 +198,7 @@ impl MtcTrust {
         use crate::attestation::BatchProfile::*;
         match profile {
             Surrogate => r#""basic_surrogate""#,
-            TpmEs256 | TpmRs256 => r#""attca""#,
+            TpmEs256 | TpmRs256 => r#""attca", "basic_full""#,
             Unknown if !self.validated(0) => "",
             _ if self.validated(0) && self.1 => r#""basic_full", "basic_surrogate""#,
             _ => r#""basic_full""#,
@@ -666,6 +666,10 @@ pub(crate) fn verified_metadata(
     } else {
         r#""external""#
     };
+    let key_protection = match profile {
+        BatchProfile::TpmEs256 | BatchProfile::TpmRs256 => r#""software", "tpm""#,
+        _ => r#""software""#,
+    };
     // Overall cryptoStrength is unknown for the mixed experimental profiles.
     let get_info_json = get_info_to_json(info);
 
@@ -694,7 +698,7 @@ pub(crate) fn verified_metadata(
   "userVerificationDetails": [
 {uv_details_json}
   ],
-  "keyProtection": [ "software" ],
+  "keyProtection": [ {key_protection} ],
   "matcherProtection": [ "software" ],
   "attachmentHint": [ {attachment} ],
   "tcDisplay": [],
@@ -1067,5 +1071,31 @@ mod tests {
         assert!(json.contains("\"mldsa65_es384_raw\""));
         assert!(json.contains("\"mldsa87_es384_raw\""));
         assert!(json.contains("\"attestationRootCertificates\""));
+    }
+
+    #[test]
+    fn test_tpm_mds3_metadata_fields_and_aik_manufacturer() {
+        use crate::attestation::BatchProfile;
+        let mut ctap = Ctap::new(TestEnv::default());
+        let mut info = ctap.get_info().unwrap();
+        info.attestation_formats = Some(vec!["packed".into(), "tpm".into()]);
+        for (profile, use_rsa) in [
+            (BatchProfile::TpmEs256, false),
+            (BatchProfile::TpmRs256, true),
+        ] {
+            let json = metadata_for_profile(&info, &profile);
+            assert!(json.contains(r#""attca", "basic_full""#));
+            assert!(json.contains(r#""keyProtection": [ "software", "tpm" ]"#));
+            assert!(json.contains(r#""tpm""#));
+            let (_, x5c, root_der) = crate::attestation::tpm_aik_attestation(use_rsa);
+            assert!(
+                json.contains(&base64_encode(&root_der)),
+                "TPM MDS3 metadata must include the AIK Root CA"
+            );
+            assert!(
+                x5c[0].windows(11).any(|w| w == b"id:474F4F47"),
+                "TPM AIK cert must carry official TCG vendor ID id:474F4F47"
+            );
+        }
     }
 }

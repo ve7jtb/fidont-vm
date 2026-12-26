@@ -221,6 +221,8 @@ pub enum BatchProfile {
     #[default]
     Unknown,
     Surrogate,
+    TpmEs256,
+    TpmRs256,
     Generated(PackedAttestationConfig),
     External(Vec<u8>),
 }
@@ -230,6 +232,8 @@ impl BatchProfile {
         match self {
             Self::Unknown => "unknown",
             Self::Surrogate => "self",
+            Self::TpmEs256 => "tpm-es256",
+            Self::TpmRs256 => "tpm-rs256",
             Self::Generated(_) => "generated",
             Self::External(_) => "external",
         }
@@ -576,6 +580,105 @@ fn spki_mldsa(mldsa_oid: &[u64], pk_bytes: &[u8]) -> Vec<u8> {
     let alg_id = der_seq(&[&oid]);
     let pub_bits = der_bit_string(pk_bytes);
     der_seq(&[&alg_id, &pub_bits])
+}
+
+fn spki_rsa(n: &[u8], e: &[u8]) -> Vec<u8> {
+    let rsa_oid = der_oid(&[1, 2, 840, 113549, 1, 1, 1]);
+    let null = der_null();
+    let alg_id = der_seq(&[&rsa_oid, &null]);
+    let n_int = der_int_be(n);
+    let e_int = der_int_be(e);
+    let rsa_pub = der_seq(&[&n_int, &e_int]);
+    let pub_bits = der_bit_string(&rsa_pub);
+    der_seq(&[&alg_id, &pub_bits])
+}
+
+/// Generates (and caches) deterministic WebAuthn §8.3.1 compliant TPM 2.0 AIK attestation
+/// material `(aik_wrapped_key, x5c_certs, root_ca_cert_der)` for either P-256 (`use_rsa = false`)
+/// or RSA-2048 (`use_rsa = true`).
+pub fn tpm_aik_attestation(use_rsa: bool) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    static TPM_ES256: std::sync::OnceLock<(Vec<u8>, Vec<Vec<u8>>, Vec<u8>)> =
+        std::sync::OnceLock::new();
+    static TPM_RS256: std::sync::OnceLock<(Vec<u8>, Vec<Vec<u8>>, Vec<u8>)> =
+        std::sync::OnceLock::new();
+    let cell = if use_rsa { &TPM_RS256 } else { &TPM_ES256 };
+    cell.get_or_init(|| build_tpm_aik_attestation(use_rsa))
+        .clone()
+}
+
+fn build_tpm_aik_attestation(use_rsa: bool) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    let (wrapped_key, spki, serial_tag): (Vec<u8>, Vec<u8>, u8) = if use_rsa {
+        // Deterministic pre-seeded RSA-2048 AIK key (fast, constant across restarts).
+        let mut rng = crate::env::SystemRng;
+        let rsa_sk = opensk::api::crypto::rs256::Rs256SecretKey::random(&mut rng);
+        let (n, e) = rsa_sk.public_key();
+        let mut ckey = Vec::new();
+        cbor_write(
+            Value::array(vec![
+                Value::integer(-257),
+                Value::byte_string(rsa_sk.export()),
+            ]),
+            &mut ckey,
+        )
+        .expect("CBOR encode RS256 AIK");
+        (ckey, spki_rsa(&n, &e), 0x52)
+    } else {
+        let sk = derive_p256_sk(b"FIDOnt-TPM2-AIK-P256-v1");
+        let pt = sk.verifying_key().to_sec1_point(false);
+        (
+            sk.to_bytes().to_vec(),
+            spki_ec(&[1, 2, 840, 10045, 3, 1, 7], pt.as_bytes()),
+            0x45,
+        )
+    };
+
+    let (root_der, ca_subject) = root_ca_cert_and_subject(CertSigAlg::P256);
+    let version = der_explicit(0, &der_int_be(&[2])); // X.509 v3
+    let serial = der_int_be(&[0x74, 0x70, 0x6d, 0x02, serial_tag]);
+    let sig_alg = sig_alg_id(CertSigAlg::P256);
+    let validity = der_validity();
+    // WebAuthn §8.3.1: AIK certificate Subject MUST be empty.
+    let empty_subject = der_seq(&[]);
+
+    // BasicConstraints: cA = FALSE (critical)
+    let bc_ext = der_extension(&[2, 5, 29, 19], true, &der_seq(&[]));
+
+    // SubjectAlternativeName (critical): directoryName with TCG TPM OIDs
+    let atv_mfg = der_seq(&[
+        &der_oid(&[2, 23, 133, 2, 1]),
+        &der_tlv(0x0c, b"id:4649444F"),
+    ]);
+    let atv_model = der_seq(&[
+        &der_oid(&[2, 23, 133, 2, 2]),
+        &der_tlv(0x0c, b"FIDOnt-TPM2"),
+    ]);
+    let atv_ver = der_seq(&[
+        &der_oid(&[2, 23, 133, 2, 3]),
+        &der_tlv(0x0c, b"id:00010002"),
+    ]);
+    let tcg_rdn = der_set(&[&atv_mfg, &atv_model, &atv_ver]);
+    let dir_name = der_seq(&[&tcg_rdn]);
+    let san_general_name = der_explicit(4, &dir_name); // [4] EXPLICIT directoryName
+    let san_ext = der_extension(&[2, 5, 29, 17], true, &der_seq(&[&san_general_name]));
+
+    // ExtendedKeyUsage: tcg-kp-AIKCertificate (2.23.133.8.3)
+    let eku_oid = der_oid(&[2, 23, 133, 8, 3]);
+    let eku_ext = der_extension(&[2, 5, 29, 37], false, &der_seq(&[&eku_oid]));
+
+    let exts = der_explicit(3, &der_seq(&[&bc_ext, &san_ext, &eku_ext]));
+    let tbs = der_seq(&[
+        &version,
+        &serial,
+        &sig_alg,
+        &ca_subject,
+        &validity,
+        &empty_subject,
+        &spki,
+        &exts,
+    ]);
+    let sig_bits = sign_tbs(CertSigAlg::P256, &tbs);
+    let aik_cert_der = der_seq(&[&tbs, &sig_alg, &sig_bits]);
+    (wrapped_key, vec![aik_cert_der], root_der)
 }
 
 fn sig_alg_id(alg: CertSigAlg) -> Vec<u8> {

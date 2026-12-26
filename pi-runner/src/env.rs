@@ -129,7 +129,7 @@ pub fn validate_image(store: &Store<BufferStorage>) -> std::io::Result<()> {
         if let Some(value) = store.find(key).map_err(image_error)? {
             let valid = match value.as_slice() {
                 b"none" | b"mtc" | b"packed" => true,
-                b"packed-self" => key == PQ_FORMAT,
+                b"packed-self" | b"tpm" | b"tpm-es256" | b"tpm-rs256" => key == PQ_FORMAT,
                 _ => false,
             };
             if !valid {
@@ -690,6 +690,14 @@ impl PiEnv {
         Ok(self.store.capacity()?.remaining() * 4)
     }
 
+    fn tpm_aik_rsa(&self) -> Option<bool> {
+        match self.find(PQ_FORMAT).ok().flatten().as_deref() {
+            Some(b"tpm" | b"tpm-es256") => Some(false),
+            Some(b"tpm-rs256") => Some(true),
+            _ => None,
+        }
+    }
+
     fn format_policy(&self, enterprise: bool) -> opensk::ctap::preview_sign::SelectedAttestationFormat {
         use opensk::ctap::preview_sign::SelectedAttestationFormat::*;
         let key = if enterprise { ENTERPRISE_FORMAT } else { PQ_FORMAT };
@@ -697,6 +705,7 @@ impl PiEnv {
             Some(b"mtc") => Mtc,
             Some(b"none") => NoneFormat,
             Some(b"packed-self") if !enterprise => PackedSelf,
+            Some(b"tpm" | b"tpm-es256" | b"tpm-rs256") if !enterprise => Tpm,
             _ => Packed,
         }
     }
@@ -754,6 +763,7 @@ impl PiEnv {
             factory_min_pin_length: self.factory_min_pin_length,
             factory_always_uv: self.factory_always_uv,
             pq_default: self.format_policy(false),
+            tpm_aik_rsa: self.tpm_aik_rsa(),
             enterprise_default: self.format_policy(true),
             rsa_public_exponent: self.rsa_public_exponent().unwrap_or(65537),
             rsa_modulus_mode: self.rsa_modulus_mode().unwrap_or(0),
@@ -995,6 +1005,12 @@ impl Env for PiEnv {
         enterprise: bool,
     ) -> Option<opensk::ctap::preview_sign::SelectedAttestationFormat> {
         Some(self.format_policy(enterprise))
+    }
+
+    fn tpm_attestation(&self) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+        let use_rsa = self.tpm_aik_rsa()?;
+        let (key, x5c, _) = crate::attestation::tpm_aik_attestation(use_rsa);
+        Some((key, x5c))
     }
 
     type Rng = SystemRng;

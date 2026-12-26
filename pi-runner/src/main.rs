@@ -1671,6 +1671,48 @@ mod credential_management_tests {
             assert!(stmt.iter().all(|(k, _)| *k != cbor_text!("x5c")), "packed-self must omit x5c");
             assert!(stmt.contains(&(cbor_text!("alg"), cbor_int!(alg))), "packed-self alg mismatch");
         }
+        // TPM 2.0 attestation (ES256 P-256 AIK and RS256 RSA-2048 AIK), with fallback to packed for Ed25519.
+        post("enterprise-default?format=tpm-es256", 409);
+        let tpm_mc = |alg: i64| -> Vec<u8> {
+            let mut req = vec![1];
+            opensk::ctap::cbor_write(
+                cbor_map! {
+                    1 => cbor_bytes!(vec![0x66; 32]),
+                    2 => cbor_map! { "id" => cbor_text!("tpm.example") },
+                    3 => cbor_map! { "id" => cbor_bytes!(vec![4, 5, 6]) },
+                    4 => cbor_array![cbor_map! { "alg" => cbor_int!(alg), "type" => cbor_text!("public-key") }],
+                },
+                &mut req,
+            )
+            .unwrap();
+            shared.lock().unwrap().process_apdu_cbor(&req)
+        };
+        for (mode, expected_aik_alg) in [("tpm-es256", -7i64), ("tpm-rs256", -257i64)] {
+            post(&format!("pq-default?format={mode}"), 200);
+            assert!(control.status_json().contains(&format!(r#""pq_default":"{mode}""#)));
+            assert!(control.mds3_metadata_json().unwrap().contains(r#""attca""#));
+            for alg in [-7i64, -257] {
+                let resp = tpm_mc(alg);
+                assert_eq!(resp[0], 0, "{mode} MakeCredential failed for alg {alg}");
+                let fields = opensk::ctap::cbor_read(&resp[1..]).unwrap().extract_map().unwrap();
+                let fmt = fields.iter().find(|(k, _)| *k == cbor_int!(1)).unwrap().1.clone().extract_text_string().unwrap();
+                let stmt = fields.iter().find(|(k, _)| *k == cbor_int!(3)).unwrap().1.clone().extract_map().unwrap();
+                assert_eq!(fmt, "tpm", "{mode} expected fmt=tpm for alg {alg}");
+                assert!(stmt.contains(&(cbor_text!("ver"), cbor_text!("2.0"))));
+                assert!(stmt.contains(&(cbor_text!("alg"), cbor_int!(expected_aik_alg))));
+                let cert_info = stmt.iter().find(|(k, _)| *k == cbor_text!("certInfo")).unwrap().1.clone().extract_byte_string().unwrap();
+                assert_eq!(&cert_info[0..6], &[0xFF, 0x54, 0x43, 0x47, 0x80, 0x17]);
+                assert!(stmt.iter().any(|(k, _)| *k == cbor_text!("pubArea")));
+                assert!(stmt.iter().any(|(k, _)| *k == cbor_text!("x5c")));
+            }
+            // Non-TPM algorithm (Ed25519) cleanly falls back to packed.
+            let resp_ed = tpm_mc(-8);
+            assert_eq!(resp_ed[0], 0);
+            let fields_ed = opensk::ctap::cbor_read(&resp_ed[1..]).unwrap().extract_map().unwrap();
+            let fmt_ed = fields_ed.iter().find(|(k, _)| *k == cbor_int!(1)).unwrap().1.clone().extract_text_string().unwrap();
+            assert_eq!(fmt_ed, "packed", "{mode} should fall back to packed for Ed25519");
+        }
+        post("pq-default?format=packed-self", 200);
         control.shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
         drop((shared, control));

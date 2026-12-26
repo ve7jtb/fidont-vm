@@ -134,6 +134,7 @@ pub struct AuthenticatorSnapshot {
     pub factory_min_pin_length: u8,
     pub factory_always_uv: bool,
     pub pq_default: AttestationFormat,
+    pub tpm_aik_rsa: Option<bool>,
     pub enterprise_default: AttestationFormat,
     pub rsa_public_exponent: u32,
     pub rsa_modulus_mode: u16,
@@ -160,6 +161,7 @@ impl Default for AuthenticatorSnapshot {
             factory_min_pin_length: 4,
             factory_always_uv: false,
             pq_default: AttestationFormat::Packed,
+            tpm_aik_rsa: None,
             enterprise_default: AttestationFormat::Packed,
             rsa_public_exponent: 65537,
             rsa_modulus_mode: 0,
@@ -339,20 +341,29 @@ fn parse_rsa_modulus_mode(value: &str) -> Option<u16> {
     }
 }
 
-fn parse_format(name: &str) -> Option<AttestationFormat> {
+fn parse_format(name: &str) -> Option<(AttestationFormat, &'static str)> {
     match name {
-        "packed" => Some(AttestationFormat::Packed),
-        "packed-self" | "self" => Some(AttestationFormat::PackedSelf),
-        "none" => Some(AttestationFormat::NoneFormat),
-        "mtc" => Some(AttestationFormat::Mtc),
+        "packed" => Some((AttestationFormat::Packed, "packed")),
+        "packed-self" | "self" => Some((AttestationFormat::PackedSelf, "packed-self")),
+        "tpm" | "tpm-es256" => Some((AttestationFormat::Tpm, "tpm-es256")),
+        "tpm-rs256" => Some((AttestationFormat::Tpm, "tpm-rs256")),
+        "none" => Some((AttestationFormat::NoneFormat, "none")),
+        "mtc" => Some((AttestationFormat::Mtc, "mtc")),
         _ => None,
     }
 }
 
-fn format_name(value: AttestationFormat) -> &'static str {
+fn format_name(value: AttestationFormat, tpm_aik_rsa: Option<bool>) -> &'static str {
     match value {
         AttestationFormat::Packed => "packed",
         AttestationFormat::PackedSelf => "packed-self",
+        AttestationFormat::Tpm => {
+            if tpm_aik_rsa == Some(true) {
+                "tpm-rs256"
+            } else {
+                "tpm-es256"
+            }
+        }
         AttestationFormat::NoneFormat => "none",
         AttestationFormat::Mtc => "mtc",
     }
@@ -363,6 +374,12 @@ fn effective_batch_profile(
 ) -> &crate::attestation::BatchProfile {
     if state.snapshot.pq_default == AttestationFormat::PackedSelf {
         &crate::attestation::BatchProfile::Surrogate
+    } else if state.snapshot.pq_default == AttestationFormat::Tpm {
+        if state.snapshot.tpm_aik_rsa == Some(true) {
+            &crate::attestation::BatchProfile::TpmRs256
+        } else {
+            &crate::attestation::BatchProfile::TpmEs256
+        }
     } else {
         &state.profile
     }
@@ -1555,10 +1572,10 @@ impl ControlState {
             if enterprise && (!state.snapshot.enterprise_enabled || state.snapshot.enterprise_cert_bytes == 0) {
                 return Err((409, "Enable enterprise attestation first"));
             }
-            let value = query_param(target, "format").and_then(parse_format)
-                .ok_or((400, "Choose packed, packed-self, none or mtc"))?;
-            if enterprise && value == AttestationFormat::PackedSelf {
-                return Err((400, "Enterprise attestation cannot use self-attestation"));
+            let (value, stored_name) = query_param(target, "format").and_then(parse_format)
+                .ok_or((400, "Choose packed, packed-self, tpm-es256, tpm-rs256, none or mtc"))?;
+            if enterprise && matches!(value, AttestationFormat::PackedSelf | AttestationFormat::Tpm) {
+                return Err((400, "Enterprise attestation cannot use self-attestation or TPM"));
             }
             if value == AttestationFormat::Mtc && !state.mtc.validated(usize::from(enterprise)) {
                 return Err((409, "MTC requires a verified anchor for this role"));
@@ -1567,7 +1584,7 @@ impl ControlState {
             if value == AttestationFormat::Packed {
                 env.remove(key)
             } else {
-                env.insert(key, format_name(value).as_bytes())
+                env.insert(key, stored_name.as_bytes())
             }
         };
         result.map_err(|_| (500, "Could not persist attestation settings"))?;
@@ -1767,8 +1784,8 @@ impl ControlState {
         let eff_profile = effective_batch_profile(&state);
         let trust_json = format!(r#"{{"profile":"{}","leaf_sha256":"{}","batch_mtc":{},"enterprise_mtc":{},"pq_default":"{}","enterprise_default":"{}","types":[{}]}}"#,
             eff_profile.name(), state.mtc.leaf_sha256(), state.mtc.validated(0),
-            state.mtc.validated(1), format_name(state.snapshot.pq_default),
-            format_name(state.snapshot.enterprise_default), state.mtc.types(eff_profile));
+            state.mtc.validated(1), format_name(state.snapshot.pq_default, state.snapshot.tpm_aik_rsa),
+            format_name(state.snapshot.enterprise_default, None), state.mtc.types(eff_profile));
         let snap = state.snapshot;
         let uptime_sec = self.boot_instant.elapsed().as_secs();
         let touchly_json = self.touchly().status_json();
@@ -3608,6 +3625,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
           <select id="pqDefault" disabled onchange="saveAttestation(this)">
             <option value="packed">Packed (Batch x5c)</option>
             <option value="packed-self">Packed (Self-Attestation — all algorithms)</option>
+            <option value="tpm-es256">TPM 2.0 (ES256 P-256 AIK)</option>
+            <option value="tpm-rs256">TPM 2.0 (RS256 RSA-2048 AIK)</option>
             <option value="none">None</option>
             <option value="mtc" id="pqMtc">MTC</option>
           </select>

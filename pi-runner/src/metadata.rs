@@ -198,6 +198,7 @@ impl MtcTrust {
         use crate::attestation::BatchProfile::*;
         match profile {
             Surrogate => r#""basic_surrogate""#,
+            TpmEs256 | TpmRs256 => r#""attca""#,
             Unknown if !self.validated(0) => "",
             _ if self.validated(0) && self.1 => r#""basic_full", "basic_surrogate""#,
             _ => r#""basic_full""#,
@@ -566,6 +567,8 @@ pub(crate) fn verified_metadata(
     }
     let packed_root = match profile {
         BatchProfile::Generated(cfg) => Some(root_ca_cert_and_subject(cfg.cert_sig).0),
+        BatchProfile::TpmEs256 => Some(crate::attestation::tpm_aik_attestation(false).2),
+        BatchProfile::TpmRs256 => Some(crate::attestation::tpm_aik_attestation(true).2),
         BatchProfile::External(root) => Some(root.clone()),
         _ => None,
     };
@@ -636,6 +639,8 @@ pub(crate) fn verified_metadata(
             cfg.cert_sig.label()
         ),
         BatchProfile::Surrogate => "Self-attestation".into(),
+        BatchProfile::TpmEs256 => "TPM 2.0 (ES256 AIK)".into(),
+        BatchProfile::TpmRs256 => "TPM 2.0 (RS256 AIK)".into(),
         BatchProfile::External(_) => "External batch".into(),
         BatchProfile::Unknown => "Batch issuer unavailable".into(),
     };

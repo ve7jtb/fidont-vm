@@ -1039,6 +1039,32 @@ pub fn generate_packed_attestation(
     })
 }
 
+/// Returns a deterministic pure P-256 (`ES256`) X.509 DER attestation for U2F (`CTAP1`),
+/// cached by AAGUID so `U2F_REGISTER` never emits MTC or non-P256 batch material.
+pub fn u2f_p256_attestation(aaguid: &[u8; 16]) -> Option<Attestation> {
+    static CACHE: std::sync::Mutex<Option<([u8; 16], Attestation)>> = std::sync::Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap();
+    if let Some((cached_aaguid, att)) = guard.as_ref()
+        && cached_aaguid == aaguid
+    {
+        return Some(att.clone());
+    }
+    let generated = generate_packed_attestation(
+        PackedAttestationConfig {
+            batch_key: BatchKeyAlg::P256,
+            cert_sig: CertSigAlg::P256,
+        },
+        aaguid,
+    )
+    .ok()?;
+    let att = Attestation {
+        wrapped_private_key: generated.ckey_bytes,
+        certificate: generated.leaf_cert_der,
+    };
+    *guard = Some((*aaguid, att.clone()));
+    Some(att)
+}
+
 /// Compare the actual TBSCertificate subjectPublicKeyInfo, never an arbitrary
 /// matching byte sequence elsewhere in the certificate.
 pub fn validate_packed_pair(secret: &[u8], leaf: &[u8]) -> Result<(), String> {

@@ -1013,6 +1013,11 @@ impl Env for PiEnv {
         Some((key, x5c))
     }
 
+    fn u2f_attestation(&self) -> Option<opensk::api::persist::Attestation> {
+        let aaguid = self.aaguid().ok()?;
+        crate::attestation::u2f_p256_attestation(&aaguid)
+    }
+
     type Rng = SystemRng;
     type UserPresence = PiUserPresence;
     type Persist = Self;
@@ -1529,6 +1534,105 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_u2f_register_never_uses_mtc_and_verifies_p256_der_signature() {
+        use opensk::api::persist::{Attestation, AttestationId, Persist};
+        use opensk::ctap::mtc::{
+            MtcAttestationFormat, MtcCertDescriptor, ProvisionedMtcAttestation,
+        };
+        use p256::ecdsa::{DerSignature, VerifyingKey, signature::Verifier};
+
+        let control = Arc::new(ControlState::new(
+            UpMode::Auto,
+            0,
+            false,
+            PathBuf::from("/bin/false"),
+        ));
+        let hid = SharedHid::new(crate::hid::MemoryHidTransport::default());
+        let mut ctap = opensk::Ctap::new(PiEnv::new(None, hid, control).unwrap());
+        let aaguid = ctap.env().aaguid().unwrap();
+
+        // Provision an MTC container with a P-521 key (matching real Touchly2/VM store.bin).
+        let mtc_cbor = ProvisionedMtcAttestation {
+            format: MtcAttestationFormat::Mtc,
+            cert: MtcCertDescriptor {
+                ca_id: vec![0x01, 0x02, 0x03],
+                serial: 42,
+                not_before: 0,
+                not_after: 253_402_300_799,
+                firmware_version: None,
+                mtc_proof: vec![],
+            },
+            x5c: None,
+            classical_key: Some(vec![0x33; 66]),
+            classical_x5c: Some(vec![0x30, 0x03, 0x01, 0x01, 0x00]),
+            key_ref: false,
+        }
+        .to_bytes()
+        .unwrap();
+        ctap.env()
+            .set_attestation(
+                AttestationId::Batch,
+                Some(&Attestation {
+                    wrapped_private_key: vec![0x55; 32],
+                    certificate: mtc_cbor,
+                }),
+            )
+            .unwrap();
+
+        // Also switch attestation mode to MTC / TPM / packed-self / none — U2F must ignore all of them.
+        let expected_u2f = crate::attestation::u2f_p256_attestation(&aaguid).unwrap();
+
+        for profile in ["mtc", "tpm-es256", "tpm-rs256", "packed-self", "none"] {
+            ctap.env().insert(PQ_FORMAT, profile.as_bytes()).unwrap();
+
+            let challenge = [0x11u8; 32];
+            let application = [0x22u8; 32];
+            let mut apdu = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x40];
+            apdu.extend_from_slice(&challenge);
+            apdu.extend_from_slice(&application);
+
+            assert_eq!(
+                ctap.process_ctap1_apdu(&apdu),
+                Err(opensk::ctap::apdu::ApduStatusCode::SW_COND_USE_NOT_SATISFIED)
+            );
+            ctap.u2f_grant_user_presence();
+            let resp = ctap
+                .process_ctap1_apdu(&apdu)
+                .unwrap_or_else(|e| panic!("U2F_REGISTER failed for profile {profile}: {e:?}"));
+
+            assert_eq!(resp[0], 0x05, "missing U2F legacy byte for {profile}");
+            let user_pk = &resp[1..66];
+            assert_eq!(user_pk[0], 0x04);
+            let kh_len = resp[66] as usize;
+            let kh = &resp[67..67 + kh_len];
+            let cert_start = 67 + kh_len;
+            let cert = &resp[cert_start..cert_start + expected_u2f.certificate.len()];
+            assert_eq!(cert[0], 0x30, "U2F cert must be X.509 DER for {profile}");
+            assert_eq!(
+                cert,
+                expected_u2f.certificate.as_slice(),
+                "U2F cert must match P-256 fallback for {profile}"
+            );
+
+            // Verify ECDSA P-256 SHA-256 signature over 0x00 || app || challenge || kh || user_pk
+            let sig_der = &resp[cert_start + expected_u2f.certificate.len()..];
+            let sig = DerSignature::from_bytes(sig_der)
+                .expect("U2F signature must be valid DER ECDSA-P256");
+            let sk = p256::ecdsa::SigningKey::from_slice(&expected_u2f.wrapped_private_key)
+                .expect("valid P-256 key");
+            let vk = VerifyingKey::from(&sk);
+            let mut signed_data = Vec::with_capacity(1 + 32 + 32 + kh_len + 65);
+            signed_data.push(0x00);
+            signed_data.extend_from_slice(&application);
+            signed_data.extend_from_slice(&challenge);
+            signed_data.extend_from_slice(kh);
+            signed_data.extend_from_slice(user_pk);
+            vk.verify(&signed_data, &sig)
+                .unwrap_or_else(|e| panic!("U2F ECDSA-P256 signature verify failed for {profile}: {e}"));
+        }
     }
 }
 

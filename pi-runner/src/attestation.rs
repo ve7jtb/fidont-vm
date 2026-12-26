@@ -676,7 +676,8 @@ fn build_tpm_aik_attestation(use_rsa: bool) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) 
         &spki,
         &exts,
     ]);
-    let sig_bits = sign_tbs(CertSigAlg::P256, &tbs);
+    let sig = sign_tbs(CertSigAlg::P256, &tbs);
+    let sig_bits = der_bit_string(&sig);
     let aik_cert_der = der_seq(&[&tbs, &sig_alg, &sig_bits]);
     (wrapped_key, vec![aik_cert_der], root_der)
 }

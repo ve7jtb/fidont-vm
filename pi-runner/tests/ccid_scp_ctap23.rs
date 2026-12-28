@@ -1873,6 +1873,85 @@ fn dashboard_composite_half_corrupt_and_up_false_negative_tests() {
     post("mode=der", "HTTP/1.1 200");
     assert_eq!(rig.control.signature_test.status(), "der");
 
+    // 4. Assertion & Registration BE/BS backup-flag transitions (stage-scoped, valid signatures)
+    let rp_bs = "backup-flags.example";
+    let extract_mc_auth = |mc: &[u8]| -> Vec<u8> {
+        let fields = extract_map(opensk::ctap::cbor_read(&mc[1..]).unwrap()).unwrap();
+        fields
+            .into_iter()
+            .find(|(k, _)| *k == cbor_int!(2))
+            .map(|(_, v)| extract_byte_string(v).unwrap())
+            .unwrap()
+    };
+
+    // Assert-only `once` mode must NOT affect or be consumed by MakeCredential
+    post("mode=once&fault=assert_be1_bs0", "HTTP/1.1 200");
+    assert_eq!(rig.control.signature_test.status(), "assert_be1_bs0_once");
+    let mc_bs = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_bs, -7));
+    assert_eq!(mc_bs[0], 0);
+    assert_eq!(extract_mc_auth(&mc_bs)[32] & 0x18, 0x00, "MakeCredential must keep BE=0, BS=0");
+    assert_eq!(
+        rig.control.signature_test.status(),
+        "assert_be1_bs0_once",
+        "MakeCredential must not consume assertion-only once mode"
+    );
+
+    let cred_id_bs = extract_cred_id(&mc_bs[1..]);
+    let pk_bs = extract_cose_pk(&mc_bs);
+    let bs_x = pk_bs
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-2))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    let bs_y = pk_bs
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(-3))
+        .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+        .unwrap();
+    let mut bs_sec1 = vec![0x04];
+    bs_sec1.extend_from_slice(&bs_x);
+    bs_sec1.extend_from_slice(&bs_y);
+    let bs_vk = P256Vk::from_sec1_bytes(&bs_sec1).unwrap();
+    let ga_cmd_bs = build_get_assertion(rp_bs, &cred_id_bs);
+
+    let check_assert_bits = |fault: &str, expected_bits: u8| {
+        post(&format!("mode=once&fault={fault}"), "HTTP/1.1 200");
+        let (auth, sig) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_bs));
+        assert_eq!(auth[32] & 0x18, expected_bits, "fault={fault}");
+        assert_eq!(rig.control.signature_test.status(), "der", "fault={fault} must auto-disarm");
+        let mut msg = auth;
+        msg.extend_from_slice(&cdh);
+        bs_vk
+            .verify(&msg, &P256DerSig::from_bytes(&sig).unwrap())
+            .unwrap_or_else(|e| panic!("signature over {fault} authData must verify: {e}"));
+    };
+
+    // Consume armed assert_be1_bs0_once directly
+    let (a1, s1) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_bs));
+    assert_eq!(a1[32] & 0x18, 0x08);
+    assert_eq!(rig.control.signature_test.status(), "der");
+    let mut m1 = a1;
+    m1.extend_from_slice(&cdh);
+    bs_vk.verify(&m1, &P256DerSig::from_bytes(&s1).unwrap()).unwrap();
+    assert!(rig.control.logs_json(0).contains("BACKUP FLAG MUTATION"));
+
+    // Illegal BE=0, BS=1 and BE=1, BS=1 on assertion
+    check_assert_bits("assert_be0_bs1", 0x10);
+    check_assert_bits("assert_be1_bs1", 0x18);
+
+    // Two-stage BE: 1 -> 0 downgrade test: Register BE=1, BS=0 then Assert BE=0, BS=0
+    post("mode=once&fault=reg_be1_bs0", "HTTP/1.1 200");
+    let mc_be1 = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp_bs, -7));
+    assert_eq!(mc_be1[0], 0);
+    assert_eq!(extract_mc_auth(&mc_be1)[32] & 0x18, 0x08, "reg_be1_bs0 must set BE=1, BS=0");
+    assert_eq!(rig.control.signature_test.status(), "der");
+    check_assert_bits("assert_be0_bs0", 0x00);
+
+    // Restore valid -> normal BE=0, BS=0
+    post("mode=der", "HTTP/1.1 200");
+    let (a_norm, _) = parse_auth_and_sig(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd_bs));
+    assert_eq!(a_norm[32] & 0x18, 0x00);
+
     rig.control.shutdown.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }

@@ -14,6 +14,13 @@ pub enum FaultKind {
     Malformed,
     UpFalse,
     CompressedEcKey,
+    AssertBe0Bs1,
+    AssertBe1Bs0,
+    AssertBe1Bs1,
+    AssertBe0Bs0,
+    RegBe1Bs0,
+    RegBe1Bs1,
+    RegBe0Bs1,
 }
 
 #[derive(Default)]
@@ -46,6 +53,13 @@ fn parse_fault(s: &str) -> Option<FaultKind> {
         "malformed" => Some(FaultKind::Malformed),
         "up_false" => Some(FaultKind::UpFalse),
         "compressed_ec_key" => Some(FaultKind::CompressedEcKey),
+        "assert_be0_bs1" | "be0_bs1" => Some(FaultKind::AssertBe0Bs1),
+        "assert_be1_bs0" | "be1_bs0" => Some(FaultKind::AssertBe1Bs0),
+        "assert_be1_bs1" | "be1_bs1" => Some(FaultKind::AssertBe1Bs1),
+        "assert_be0_bs0" | "be0_bs0" => Some(FaultKind::AssertBe0Bs0),
+        "reg_be1_bs0" => Some(FaultKind::RegBe1Bs0),
+        "reg_be1_bs1" => Some(FaultKind::RegBe1Bs1),
+        "reg_be0_bs1" => Some(FaultKind::RegBe0Bs1),
         _ => None,
     }
 }
@@ -76,6 +90,20 @@ impl SignatureTest {
             Mode::All(FaultKind::UpFalse) => "up_false_all",
             Mode::Once(FaultKind::CompressedEcKey, ..) => "compressed_ec_key_once",
             Mode::All(FaultKind::CompressedEcKey) => "compressed_ec_key_all",
+            Mode::Once(FaultKind::AssertBe0Bs1, ..) => "assert_be0_bs1_once",
+            Mode::All(FaultKind::AssertBe0Bs1) => "assert_be0_bs1_all",
+            Mode::Once(FaultKind::AssertBe1Bs0, ..) => "assert_be1_bs0_once",
+            Mode::All(FaultKind::AssertBe1Bs0) => "assert_be1_bs0_all",
+            Mode::Once(FaultKind::AssertBe1Bs1, ..) => "assert_be1_bs1_once",
+            Mode::All(FaultKind::AssertBe1Bs1) => "assert_be1_bs1_all",
+            Mode::Once(FaultKind::AssertBe0Bs0, ..) => "assert_be0_bs0_once",
+            Mode::All(FaultKind::AssertBe0Bs0) => "assert_be0_bs0_all",
+            Mode::Once(FaultKind::RegBe1Bs0, ..) => "reg_be1_bs0_once",
+            Mode::All(FaultKind::RegBe1Bs0) => "reg_be1_bs0_all",
+            Mode::Once(FaultKind::RegBe1Bs1, ..) => "reg_be1_bs1_once",
+            Mode::All(FaultKind::RegBe1Bs1) => "reg_be1_bs1_all",
+            Mode::Once(FaultKind::RegBe0Bs1, ..) => "reg_be0_bs1_once",
+            Mode::All(FaultKind::RegBe0Bs1) => "reg_be0_bs1_all",
         }
     }
 
@@ -129,29 +157,36 @@ impl SignatureTest {
         true
     }
 
-    /// Adjusts `authData[32]` flags before signing when `FaultKind::UpFalse` is armed,
-    /// clearing `UP_FLAG` (`0x01`) while leaving the signature cryptographically valid.
+    /// Adjusts `authData[32]` flags before signing for `UP = false` and stage-scoped
+    /// `BE` (`0x08`) / `BS` (`0x10`) backup-flag transition tests while leaving signatures
+    /// cryptographically valid. Wrong-stage calls leave `flags` unchanged and never consume `Once`.
     pub fn auth_data_flags(
         &self,
-        _is_assertion: bool,
+        is_assertion: bool,
         rp_id_hash: Option<&[u8]>,
         flags: u8,
     ) -> u8 {
         let mut mode = self.current();
         match &*mode {
-            Mode::Once(FaultKind::UpFalse, Some(hash), _) => {
+            Mode::Once(fault, Some(hash), _) => {
                 if rp_id_hash != Some(hash.as_slice()) {
                     return flags;
                 }
+                let Some(next) = apply_backup_flags(*fault, is_assertion, flags) else {
+                    return flags;
+                };
                 *mode = Mode::Der;
-                flags & !0x01
+                next
             }
-            Mode::Once(FaultKind::UpFalse, None, _) => {
+            Mode::Once(fault, None, _) => {
+                let Some(next) = apply_backup_flags(*fault, is_assertion, flags) else {
+                    return flags;
+                };
                 *mode = Mode::Der;
-                flags & !0x01
+                next
             }
-            Mode::All(FaultKind::UpFalse) => flags & !0x01,
-            _ => flags,
+            Mode::All(fault) => apply_backup_flags(*fault, is_assertion, flags).unwrap_or(flags),
+            Mode::Der => flags,
         }
     }
 
@@ -372,7 +407,29 @@ pub(crate) fn apply_fault(fault: FaultKind, alg: i64, bytes: &[u8]) -> Option<Ve
                 Some(vec![0x00])
             }
         }
-        FaultKind::UpFalse | FaultKind::CompressedEcKey => None,
+        FaultKind::UpFalse
+        | FaultKind::CompressedEcKey
+        | FaultKind::AssertBe0Bs1
+        | FaultKind::AssertBe1Bs0
+        | FaultKind::AssertBe1Bs1
+        | FaultKind::AssertBe0Bs0
+        | FaultKind::RegBe1Bs0
+        | FaultKind::RegBe1Bs1
+        | FaultKind::RegBe0Bs1 => None,
+    }
+}
+
+fn apply_backup_flags(fault: FaultKind, is_assertion: bool, flags: u8) -> Option<u8> {
+    match fault {
+        FaultKind::UpFalse => Some(flags & !0x01),
+        FaultKind::AssertBe0Bs1 if is_assertion => Some((flags & !0x18) | 0x10),
+        FaultKind::AssertBe1Bs0 if is_assertion => Some((flags & !0x18) | 0x08),
+        FaultKind::AssertBe1Bs1 if is_assertion => Some((flags & !0x18) | 0x18),
+        FaultKind::AssertBe0Bs0 if is_assertion => Some(flags & !0x18),
+        FaultKind::RegBe1Bs0 if !is_assertion => Some((flags & !0x18) | 0x08),
+        FaultKind::RegBe1Bs1 if !is_assertion => Some((flags & !0x18) | 0x18),
+        FaultKind::RegBe0Bs1 if !is_assertion => Some((flags & !0x18) | 0x10),
+        _ => None,
     }
 }
 
@@ -609,6 +666,56 @@ mod tests {
         assert!(test.compress_ec_public_key(&rp));
         assert!(test.compress_ec_public_key(&rp));
         assert_eq!(test.status(), "compressed_ec_key_all");
+
+        // 8. Assertion BE/BS backup-flag transitions (stage-scoped, signatures untouched)
+        for (fault, alias, expected_bits) in [
+            ("assert_be0_bs1", "be0_bs1", 0x10u8),
+            ("assert_be1_bs0", "be1_bs0", 0x08),
+            ("assert_be1_bs1", "be1_bs1", 0x18),
+            ("assert_be0_bs0", "be0_bs0", 0x00),
+        ] {
+            for name in [fault, alias] {
+                assert!(test.set(&format!("/api/signature-test?mode=once&fault={name}"), None));
+                assert_eq!(test.status(), format!("{fault}_once"));
+                assert_eq!(test.encode(-7, Some(&rp), DER.to_vec()), DER);
+                // Registration stage must NOT mutate or consume assertion-only once mode
+                assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x45);
+                assert_eq!(test.status(), format!("{fault}_once"));
+                // Assertion stage mutates only BE/BS (0x18), preserving UP/UV/AT/ED bits (0xC5)
+                assert_eq!(
+                    test.auth_data_flags(true, Some(&rp), 0xC5 | 0x08),
+                    0xC5 | expected_bits
+                );
+                assert_eq!(test.status(), "der");
+            }
+            assert!(test.set(&format!("/api/signature-test?mode=all&fault={fault}"), None));
+            assert_eq!(test.status(), format!("{fault}_all"));
+            assert_eq!(test.auth_data_flags(false, Some(&rp), 0x41), 0x41);
+            assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x05 | expected_bits);
+            assert_eq!(test.auth_data_flags(true, Some(&rp), 0x19), 0x01 | expected_bits);
+            assert_eq!(test.status(), format!("{fault}_all"));
+        }
+
+        // 9. Registration BE/BS backup flags (stage-scoped to MakeCredential)
+        for (fault, expected_bits) in [
+            ("reg_be1_bs0", 0x08u8),
+            ("reg_be1_bs1", 0x18),
+            ("reg_be0_bs1", 0x10),
+        ] {
+            assert!(test.set(&format!("/api/signature-test?mode=once&fault={fault}"), None));
+            assert_eq!(test.status(), format!("{fault}_once"));
+            // Assertion stage must NOT mutate or consume registration-only once mode
+            assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x05);
+            assert_eq!(test.status(), format!("{fault}_once"));
+            assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x45 | expected_bits);
+            assert_eq!(test.status(), "der");
+
+            assert!(test.set(&format!("/api/signature-test?mode=all&fault={fault}"), None));
+            assert_eq!(test.status(), format!("{fault}_all"));
+            assert_eq!(test.auth_data_flags(true, Some(&rp), 0x01), 0x01);
+            assert_eq!(test.auth_data_flags(false, Some(&rp), 0x41), 0x41 | expected_bits);
+            assert_eq!(test.status(), format!("{fault}_all"));
+        }
 
         assert!(test.set("/api/signature-test?mode=der", None));
         assert_eq!(test.status(), "der");

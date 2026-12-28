@@ -2405,6 +2405,10 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
                 control.record_event(&format!(
                     "WEBAUTHN VIOLATION (Negative Test): Compressed EC2 public key (y:bool) armed ({st}) — violates WebAuthn §6.5.1.1 / CTAP2"
                 ));
+            } else if st.starts_with("assert_be") || st.starts_with("reg_be") {
+                control.record_event(&format!(
+                    "BACKUP FLAG MUTATION (Negative Test): BE/BS authData flag override armed ({st})"
+                ));
             } else {
                 control.record_event(&format!("Assertion signature fault armed: {st} (INVALID — negative testing)"));
             }
@@ -3611,6 +3615,24 @@ const INDEX_HTML: &str = r#"<!doctype html>
             <option value="compressed_ec_key_once">Compressed EC2 public key (y:bool) — next MakeCredential (WEBAUTHN VIOLATION)</option>
             <option value="compressed_ec_key_all">Compressed EC2 public key (y:bool) — all MakeCredentials (WEBAUTHN VIOLATION)</option>
           </optgroup>
+          <optgroup label="Assertion BE/BS Backup-Flag Transitions (Negative Testing)">
+            <option value="assert_be0_bs1_once">Assert BE=0, BS=1 (illegal BS without BE) — next assertion (INVALID)</option>
+            <option value="assert_be0_bs1_all">Assert BE=0, BS=1 (illegal BS without BE) — all assertions (INVALID)</option>
+            <option value="assert_be1_bs0_once">Assert BE=1, BS=0 (BE 0→1 flip) — next assertion (INVALID)</option>
+            <option value="assert_be1_bs0_all">Assert BE=1, BS=0 (BE 0→1 flip) — all assertions (INVALID)</option>
+            <option value="assert_be1_bs1_once">Assert BE=1, BS=1 (BE 0→1, BS 0→1) — next assertion (INVALID)</option>
+            <option value="assert_be1_bs1_all">Assert BE=1, BS=1 (BE 0→1, BS 0→1) — all assertions (INVALID)</option>
+            <option value="assert_be0_bs0_once">Assert BE=0, BS=0 (force single-device / BE 1→0) — next assertion</option>
+            <option value="assert_be0_bs0_all">Assert BE=0, BS=0 (force single-device / BE 1→0) — all assertions</option>
+          </optgroup>
+          <optgroup label="Registration BE/BS Backup Flags (Transition Setup / Negative)">
+            <option value="reg_be1_bs0_once">Register BE=1, BS=0 (backup-eligible) — next MakeCredential</option>
+            <option value="reg_be1_bs0_all">Register BE=1, BS=0 (backup-eligible) — all MakeCredentials</option>
+            <option value="reg_be1_bs1_once">Register BE=1, BS=1 (backed up) — next MakeCredential</option>
+            <option value="reg_be1_bs1_all">Register BE=1, BS=1 (backed up) — all MakeCredentials</option>
+            <option value="reg_be0_bs1_once">Register BE=0, BS=1 (illegal BS without BE) — next MakeCredential (INVALID)</option>
+            <option value="reg_be0_bs1_all">Register BE=0, BS=1 (illegal BS without BE) — all MakeCredentials (INVALID)</option>
+          </optgroup>
         </select>
         <span id="sigFaultWarn" style="display:none;padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:#7f1d1d;color:#fecaca;border:1px solid #ef4444">INVALID (Negative Test)</span>
       </div>
@@ -4119,6 +4141,20 @@ const SIG_FAULT_LABELS = {
   up_false_all: 'INVALID UP = false flag active for all ceremonies',
   compressed_ec_key_once: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) armed for next ECDSA MakeCredential (2 min)',
   compressed_ec_key_all: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) active for all ECDSA MakeCredentials',
+  assert_be0_bs1_once: 'BACKUP FLAG TEST (INVALID): Assert BE=0, BS=1 armed for next GetAssertion (2 min)',
+  assert_be0_bs1_all: 'BACKUP FLAG TEST (INVALID): Assert BE=0, BS=1 active for all GetAssertions',
+  assert_be1_bs0_once: 'BACKUP FLAG TEST (INVALID): Assert BE=1, BS=0 armed for next GetAssertion (2 min)',
+  assert_be1_bs0_all: 'BACKUP FLAG TEST (INVALID): Assert BE=1, BS=0 active for all GetAssertions',
+  assert_be1_bs1_once: 'BACKUP FLAG TEST (INVALID): Assert BE=1, BS=1 armed for next GetAssertion (2 min)',
+  assert_be1_bs1_all: 'BACKUP FLAG TEST (INVALID): Assert BE=1, BS=1 active for all GetAssertions',
+  assert_be0_bs0_once: 'BACKUP FLAG TEST: Assert BE=0, BS=0 armed for next GetAssertion (2 min)',
+  assert_be0_bs0_all: 'BACKUP FLAG TEST: Assert BE=0, BS=0 active for all GetAssertions',
+  reg_be1_bs0_once: 'BACKUP FLAG TEST: Register BE=1, BS=0 armed for next MakeCredential (2 min)',
+  reg_be1_bs0_all: 'BACKUP FLAG TEST: Register BE=1, BS=0 active for all MakeCredentials',
+  reg_be1_bs1_once: 'BACKUP FLAG TEST: Register BE=1, BS=1 armed for next MakeCredential (2 min)',
+  reg_be1_bs1_all: 'BACKUP FLAG TEST: Register BE=1, BS=1 active for all MakeCredentials',
+  reg_be0_bs1_once: 'BACKUP FLAG TEST (INVALID): Register BE=0, BS=1 armed for next MakeCredential (2 min)',
+  reg_be0_bs1_all: 'BACKUP FLAG TEST (INVALID): Register BE=0, BS=1 active for all MakeCredentials',
 };
 function showSignatureTest(mode) {
   const active = Boolean(mode && mode !== 'der');
@@ -4135,9 +4171,15 @@ function showSignatureTest(mode) {
     const warn = document.getElementById('sigFaultWarn');
     if (warn) {
       warn.style.display = isFault ? 'inline-block' : 'none';
-      warn.textContent = (mode && mode.startsWith('compressed_ec_key_'))
-        ? 'WEBAUTHN VIOLATION (Negative Test)'
-        : 'INVALID (Negative Test)';
+      if (mode && mode.startsWith('compressed_ec_key_')) {
+        warn.textContent = 'WEBAUTHN VIOLATION (Negative Test)';
+      } else if (mode && (mode.startsWith('assert_be0_bs1_') || mode.startsWith('reg_be0_bs1_'))) {
+        warn.textContent = 'INVALID (Negative Test)';
+      } else if (mode && (mode.startsWith('assert_be') || mode.startsWith('reg_be'))) {
+        warn.textContent = 'BACKUP FLAG TEST';
+      } else {
+        warn.textContent = 'INVALID (Negative Test)';
+      }
     }
   }
 }

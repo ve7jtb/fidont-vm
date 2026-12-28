@@ -995,9 +995,26 @@ impl Env for PiEnv {
         rp_id_hash: Option<&[u8]>,
         flags: u8,
     ) -> u8 {
-        self.control
+        let before_status = self.control.signature_test.status();
+        let next = self
+            .control
             .signature_test
-            .auth_data_flags(is_assertion, rp_id_hash, flags)
+            .auth_data_flags(is_assertion, rp_id_hash, flags);
+        if (before_status.starts_with("assert_be") && is_assertion)
+            || (before_status.starts_with("reg_be") && !is_assertion)
+        {
+            let stage = if is_assertion {
+                "GetAssertion"
+            } else {
+                "MakeCredential"
+            };
+            let be = usize::from((next & 0x08) != 0);
+            let bs = usize::from((next & 0x10) != 0);
+            self.control.record_event(&format!(
+                "BACKUP FLAG MUTATION (Negative Test): {stage} authData flags 0x{flags:02x} -> 0x{next:02x} (BE={be}, BS={bs}, mode={before_status})"
+            ));
+        }
+        next
     }
 
     fn compress_ec_credential_public_key(&self, algorithm: i64, rp_id_hash: &[u8]) -> bool {

@@ -508,6 +508,7 @@ fn main() {
     let mut store_out: Option<PathBuf> = None;
     let mut ckey_cbor_path: Option<PathBuf> = None;
     let mut cx5c_der_path: Option<PathBuf> = None;
+    let mut ent_x5c_der_path: Option<PathBuf> = None;
 
     let mut it = args.iter();
     let mut seen = std::collections::HashSet::new();
@@ -528,9 +529,10 @@ fn main() {
             "--out" => store_out = path(),
             "--classical-key-cbor" => ckey_cbor_path = path(),
             "--classical-cert-der" => cx5c_der_path = path(),
+            "--enterprise-cert-der" => ent_x5c_der_path = path(),
             _ => {
                 eprintln!(
-                    "Usage: fidont-provision-store --store <store.bin> [--out <out.bin>] [--root-pem <root.pem>] [--migrate-store | --prepare-deployment] [--classical-key-cbor <ckey.cbor> --classical-cert-der <cert.der>]"
+                    "Usage: fidont-provision-store --store <store.bin> [--out <out.bin>] [--root-pem <root.pem>] [--migrate-store | --prepare-deployment] [--classical-key-cbor <ckey.cbor> --classical-cert-der <cert.der>] [--enterprise-cert-der <cert.der>]"
                 );
                 std::process::exit(2);
             }
@@ -542,7 +544,8 @@ fn main() {
         std::process::exit(2);
     });
 
-    let editing_store = migrate || issuer.is_some() || ckey_cbor_path.is_some();
+    let editing_store =
+        migrate || issuer.is_some() || ckey_cbor_path.is_some() || ent_x5c_der_path.is_some();
     if ckey_cbor_path.is_some() != cx5c_der_path.is_some()
         || (migrate && store_out.is_none())
         || (prepare && seen.iter().any(|arg| arg.as_str() == "--migrate-store"))
@@ -584,7 +587,7 @@ fn main() {
         ent.as_ref().map(|e| e.certificate.len()).unwrap_or(0),
     );
 
-    let editing = issuer.is_some() || ckey_cbor_path.is_some();
+    let editing = issuer.is_some() || ckey_cbor_path.is_some() || ent_x5c_der_path.is_some();
     if let (Some(ckey_p), Some(cx5c_p)) = (ckey_cbor_path, cx5c_der_path) {
         let ckey_bytes = fs::read(&ckey_p).expect("Failed to read --classical-key-cbor");
         let cx5c_bytes = fs::read(&cx5c_p).expect("Failed to read --classical-cert-der");
@@ -641,6 +644,56 @@ fn main() {
             "[after]  batch={}",
             describe_batch(&verify_batch.certificate)
         );
+    }
+    if let Some(ent_x5c_p) = ent_x5c_der_path {
+        let ent_x5c_bytes = fs::read(&ent_x5c_p).expect("Failed to read --enterprise-cert-der");
+        let current_ent = ent.expect("Store has no Enterprise attestation to update!");
+        fidont_pi::attestation::validate_packed_identity(
+            &current_ent.wrapped_private_key,
+            &ent_x5c_bytes,
+            &store.aaguid().expect("invalid AAGUID"),
+        )
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid enterprise certificate: {err}");
+            std::process::exit(1);
+        });
+        let updated_cert = if current_ent.certificate.first() == Some(&0x30) {
+            ent_x5c_bytes
+        } else {
+            let decoded = cbor_read(&current_ent.certificate)
+                .expect("Existing Enterprise attestation certificate is not a CBOR MTC bundle");
+            let mut entries = decoded
+                .extract_map()
+                .expect("Expected CBOR Map for Enterprise ProvisionedMtcAttestation");
+            entries.retain(|(k, _)| {
+                k.clone()
+                    .extract_text_string()
+                    .is_none_or(|s| s != "x5c")
+            });
+            entries.push((
+                Value::text_string("x5c".to_string()),
+                Value::byte_string(ent_x5c_bytes),
+            ));
+            let mut encoded = Vec::new();
+            cbor_write(Value::map(entries), &mut encoded)
+                .expect("Failed to encode updated Enterprise ProvisionedMtcAttestation CBOR");
+            encoded
+        };
+        let updated_ent = Attestation {
+            wrapped_private_key: current_ent.wrapped_private_key,
+            certificate: updated_cert,
+        };
+        store
+            .set_attestation(AttestationId::Enterprise, None)
+            .expect("Failed to clear old Enterprise attestation");
+        store
+            .set_attestation(AttestationId::Enterprise, Some(&updated_ent))
+            .expect("Failed to write updated Enterprise attestation");
+        let verify_ent = store
+            .get_attestation(AttestationId::Enterprise)
+            .unwrap()
+            .unwrap();
+        println!("[after]  enterprise={}B", verify_ent.certificate.len());
     }
     if let Some(root) = issuer {
         assert!(pages >= 16, "Pi profile requires a Pi store");

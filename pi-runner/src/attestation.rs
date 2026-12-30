@@ -1015,8 +1015,11 @@ pub fn generate_packed_attestation(
     // FIDO id-fido-gen-ce-aaguid (1.3.6.1.4.1.45724.1.1.4): OCTET STRING(16-byte aaguid)
     let aaguid_val = der_octet_string(aaguid);
     let ext_aaguid = der_extension(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4], false, &aaguid_val);
+    // FIDO id-fido-gen-ce-fw-version (1.3.6.1.4.1.45724.1.1.5): non-critical ASN.1 INTEGER
+    let fw_val = der_int_be(&crate::env::OPENSK_FIRMWARE_VERSION.to_be_bytes());
+    let ext_fw = der_extension(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 5], false, &fw_val);
 
-    let exts_seq = der_seq(&[&ext_bc, &ext_ku, &ext_aaguid]);
+    let exts_seq = der_seq(&[&ext_bc, &ext_ku, &ext_aaguid, &ext_fw]);
     let exts = der_explicit(3, &exts_seq);
 
     let tbs = der_seq(&[
@@ -1392,5 +1395,120 @@ mod tests {
             }
             assert!(found_fmt && found_ckey && found_cx5c);
         }
+    }
+
+    #[test]
+    fn test_packed_attestation_embeds_fido_fw_version_oid_5_as_integer() {
+        use der::{AnyRef, Decode, Encode, Reader, SliceReader, Tag, Tagged};
+
+        fn check_cert_fw_ext(leaf: &[u8], label: &str) {
+            let expected_oid = der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 5]);
+            let legacy_oid = der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 3]);
+            let expected_fw = der_int_be(&crate::env::OPENSK_FIRMWARE_VERSION.to_be_bytes());
+
+            let cert = AnyRef::from_der(leaf).unwrap();
+            cert.tag().assert_eq(Tag::Sequence).unwrap();
+            let mut fields = SliceReader::new(cert.value()).unwrap();
+            let tbs: AnyRef = fields.decode().unwrap();
+            tbs.tag().assert_eq(Tag::Sequence).unwrap();
+            let mut body = SliceReader::new(tbs.value()).unwrap();
+            if matches!(Tag::peek(&body).unwrap(), Tag::ContextSpecific { .. }) {
+                body.decode::<AnyRef>().unwrap();
+            }
+            for tag in [
+                Tag::Integer,
+                Tag::Sequence,
+                Tag::Sequence,
+                Tag::Sequence,
+                Tag::Sequence,
+                Tag::Sequence, // subjectPublicKeyInfo
+            ] {
+                body.decode::<AnyRef>().unwrap().tag().assert_eq(tag).unwrap();
+            }
+            let mut fw_values = Vec::new();
+            while !body.is_finished() {
+                let field: AnyRef = body.decode().unwrap();
+                if !matches!(
+                    field.tag(),
+                    Tag::ContextSpecific {
+                        number: der::TagNumber(3),
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                let sequence = AnyRef::from_der(field.value()).unwrap();
+                sequence.tag().assert_eq(Tag::Sequence).unwrap();
+                let mut extensions = SliceReader::new(sequence.value()).unwrap();
+                while !extensions.is_finished() {
+                    let entry: AnyRef = extensions.decode().unwrap();
+                    entry.tag().assert_eq(Tag::Sequence).unwrap();
+                    let mut parts = SliceReader::new(entry.value()).unwrap();
+                    let oid = parts.decode::<AnyRef>().unwrap().to_der().unwrap();
+                    assert_ne!(oid, legacy_oid, "{label}: legacy OID .3 must not be present");
+                    if oid != expected_oid {
+                        continue;
+                    }
+                    assert_ne!(
+                        Tag::peek(&parts).unwrap(),
+                        Tag::Boolean,
+                        "{label}: id-fido-gen-ce-fw-version MUST NOT be critical"
+                    );
+                    let value: AnyRef = parts.decode().unwrap();
+                    value.tag().assert_eq(Tag::OctetString).unwrap();
+                    parts.finish().unwrap();
+                    fw_values.push(value.value().to_vec());
+                }
+            }
+            assert_eq!(
+                fw_values.len(),
+                1,
+                "{label}: expected exactly one 1.3.6.1.4.1.45724.1.1.5 extension"
+            );
+            assert_eq!(fw_values[0][0], 0x02, "{label}: fw-version must be ASN.1 INTEGER");
+            assert_eq!(fw_values[0], expected_fw, "{label}: unexpected fw-version DER");
+            if crate::env::OPENSK_FIRMWARE_VERSION == 260 {
+                assert_eq!(
+                    fw_values[0],
+                    vec![0x02, 0x02, 0x01, 0x04],
+                    "{label}: expected DER INTEGER 260"
+                );
+            }
+        }
+
+        let aaguid = [
+            0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+            0x00, 0x00,
+        ];
+        let batches = [
+            BatchKeyAlg::P256,
+            BatchKeyAlg::P384,
+            BatchKeyAlg::P521,
+            BatchKeyAlg::MlDsa65,
+            BatchKeyAlg::MlDsa87,
+        ];
+        let sigs = [
+            CertSigAlg::P256,
+            CertSigAlg::P384,
+            CertSigAlg::P521,
+            CertSigAlg::Rsa4096,
+            CertSigAlg::MlDsa65,
+            CertSigAlg::MlDsa87,
+        ];
+        for &b in &batches {
+            for &s in &sigs {
+                let generated = generate_packed_attestation(
+                    PackedAttestationConfig {
+                        batch_key: b,
+                        cert_sig: s,
+                    },
+                    &aaguid,
+                )
+                .unwrap();
+                check_cert_fw_ext(&generated.leaf_cert_der, &format!("({b:?}, {s:?})"));
+            }
+        }
+        let u2f = u2f_p256_attestation(&aaguid).unwrap();
+        check_cert_fw_ext(&u2f.certificate, "u2f_p256_attestation");
     }
 }

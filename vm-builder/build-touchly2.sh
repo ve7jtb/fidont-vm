@@ -260,7 +260,12 @@ for ARCH in arm64 amd64; do
   sudo "$helper" --export-release-store "$guest_store" "$guest_store.clean"
   sudo mv -T "$guest_store.clean" "$guest_store"
   echo seeded | sudo tee "$MNT/var/lib/fidont/store.initialize" >/dev/null
-  sudo "$helper" --store "$guest_store" --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem
+  sudo "$helper" --store "$guest_store" \
+    --classical-key-cbor ../crypto_data_p521/ckey.cbor \
+    --classical-cert-der ../crypto_data_p521/fidont_cert.der \
+    --batch-cert-der ../crypto_data_mldsa87/fidont_cert.der \
+    --enterprise-cert-der ../crypto_data_enterprise/fidont_cert.der \
+    --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem
   sudo "$helper" --vm-mtc "$guest_store" > "$run/$ARCH.mtc"
   sudo "$helper" --vm-metadata "$guest_store" | python3 -B scripts/vm_metadata.py --mtc-evidence "$run/$ARCH.mtc"
   GUEST_KVER=$(ls -1 "$MNT/lib/modules" 2>/dev/null | head -n 1 || echo "unknown")

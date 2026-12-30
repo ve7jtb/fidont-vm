@@ -53,7 +53,8 @@ def management_files(root, rev, pi):
                    "ca/root-ca.pem", "ca/signing-ca.pem", "ecparams.pem", "mtc_trust_anchor.json"}
         if group == "enterprise":
             allowed = {"enterprise_root_ca.pem", "enterprise_root_ca_es384.pem",
-                       "enterprise_root_ca_rsa4096.pem", "gen_enterprise_key.py", "fidont_ext.cnf"}
+                       "enterprise_root_ca_rsa4096.pem", "fidont_cert.der",
+                       "gen_enterprise_key.py", "fidont_ext.cnf"}
         tracked = subprocess.check_output(["git", "-C", repo, "ls-tree", "-r", "--name-only",
                                            rev, "--", folder], text=True).splitlines()
         for name in tracked:

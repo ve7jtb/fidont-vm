@@ -665,8 +665,11 @@ fn build_tpm_aik_attestation(use_rsa: bool) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) 
     // ExtendedKeyUsage: tcg-kp-AIKCertificate (2.23.133.8.3)
     let eku_oid = der_oid(&[2, 23, 133, 8, 3]);
     let eku_ext = der_extension(&[2, 5, 29, 37], false, &der_seq(&[&eku_oid]));
+    // FIDO id-fido-gen-ce-fw-version (1.3.6.1.4.1.45724.1.1.5): non-critical ASN.1 INTEGER
+    let fw_val = der_int_be(&crate::env::OPENSK_FIRMWARE_VERSION.to_be_bytes());
+    let fw_ext = der_extension(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 5], false, &fw_val);
 
-    let exts = der_explicit(3, &der_seq(&[&bc_ext, &san_ext, &eku_ext]));
+    let exts = der_explicit(3, &der_seq(&[&bc_ext, &san_ext, &eku_ext, &fw_ext]));
     let tbs = der_seq(&[
         &version,
         &serial,
@@ -1404,6 +1407,7 @@ mod tests {
         fn check_cert_fw_ext(leaf: &[u8], label: &str) {
             let expected_oid = der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 5]);
             let legacy_oid = der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 3]);
+            let serial_oid = der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2]);
             let expected_fw = der_int_be(&crate::env::OPENSK_FIRMWARE_VERSION.to_be_bytes());
 
             let cert = AnyRef::from_der(leaf).unwrap();
@@ -1446,6 +1450,10 @@ mod tests {
                     let mut parts = SliceReader::new(entry.value()).unwrap();
                     let oid = parts.decode::<AnyRef>().unwrap().to_der().unwrap();
                     assert_ne!(oid, legacy_oid, "{label}: legacy OID .3 must not be present");
+                    assert_ne!(
+                        oid, serial_oid,
+                        "{label}: enterprise serial OID .2 must not be present"
+                    );
                     if oid != expected_oid {
                         continue;
                     }
@@ -1510,5 +1518,9 @@ mod tests {
         }
         let u2f = u2f_p256_attestation(&aaguid).unwrap();
         check_cert_fw_ext(&u2f.certificate, "u2f_p256_attestation");
+        let (_, tpm_es256_x5c, _) = tpm_aik_attestation(false);
+        check_cert_fw_ext(&tpm_es256_x5c[0], "tpm_aik_attestation(es256)");
+        let (_, tpm_rs256_x5c, _) = tpm_aik_attestation(true);
+        check_cert_fw_ext(&tpm_rs256_x5c[0], "tpm_aik_attestation(rs256)");
     }
 }

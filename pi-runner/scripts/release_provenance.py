@@ -49,7 +49,7 @@ def management_files(root, rev, pi):
     for group in ("mldsa44_p256", "p521", "mldsa44", "mldsa65", "mldsa87", "enterprise"):
         folder = "crypto_data_" + group
         allowed = {"aaguid.txt", "fidont.key", "fidont_cert.pem", "fidont_cert.der",
-                   "fidont_lms_cert.pem", "fidont_mldsa87ca_cert.pem", "fidont_ext.cnf",
+                   "fidont_mldsa87ca_cert.pem", "fidont_ext.cnf",
                    "ca/root-ca.pem", "ca/signing-ca.pem", "ecparams.pem", "mtc_trust_anchor.json"}
         if group == "enterprise":
             allowed = {"enterprise_root_ca.pem", "enterprise_root_ca_es384.pem",

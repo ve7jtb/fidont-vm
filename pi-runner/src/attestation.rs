@@ -1073,6 +1073,527 @@ pub fn u2f_p256_attestation(aaguid: &[u8; 16]) -> Option<Attestation> {
     Some(att)
 }
 
+// ============================================================================
+// Volatile Negative X.509 & Enterprise Attestation Profiles (P-256)
+// ============================================================================
+
+/// Volatile negative X.509 / enterprise packed attestation certificate profile.
+/// Generated purely in memory without mutating persistent store material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NegativeX509Kind {
+    ExpiredLeaf,
+    FutureLeaf,
+    ExpiredInter,
+    MisorderedChain,
+    RootInX5c,
+    UntrustedRoot,
+    LeafCaTrue,
+    LeafMissingBc,
+    InterCaFalse,
+    InterNoKeyCertSign,
+    PathLenExceeded,
+    LeafBadOu,
+    LeafAaguidMismatch,
+    SpoofedIssuerDn,
+    DuplicatedCert,
+    SsrfCanary,
+    SernumDirect,
+    SernumEnterpriseOu,
+    SernumCritical,
+    SernumEmpty,
+    SernumBadType,
+}
+
+fn der_validity_range(not_before_utc: &[u8], not_after_utc: &[u8]) -> Vec<u8> {
+    let nb = der_tlv(0x17, not_before_utc);
+    let na = der_tlv(0x17, not_after_utc);
+    der_seq(&[&nb, &na])
+}
+
+fn der_bc_ca(path_len: Option<u8>) -> Vec<u8> {
+    let ca_true = [0x01, 0x01, 0xFF];
+    match path_len {
+        Some(n) => {
+            let pl = der_int_be(&[n]);
+            der_seq(&[&ca_true, &pl])
+        }
+        None => der_seq(&[&ca_true]),
+    }
+}
+
+fn der_ku_ca() -> Vec<u8> {
+    // keyCertSign (bit 5) | cRLSign (bit 6) => 0x06, unused = 1
+    der_bit_string_unused(1, &[0x06])
+}
+
+fn der_ku_digsig() -> Vec<u8> {
+    // digitalSignature (bit 0) => 0x80, unused = 7
+    der_bit_string_unused(7, &[0x80])
+}
+
+fn der_cdp_extension(uri: &str) -> Vec<u8> {
+    let ia5 = der_tlv(0x86, uri.as_bytes());
+    let full_name = der_tlv(0xA0, &ia5);
+    let dp_name = der_tlv(0xA0, &full_name);
+    let dp = der_seq(&[&dp_name]);
+    let val = der_seq(&[&dp]);
+    der_extension(&[2, 5, 29, 31], false, &val)
+}
+
+fn der_aia_ca_issuers_extension(uri: &str) -> Vec<u8> {
+    let method = der_oid(&[1, 3, 6, 1, 5, 5, 7, 48, 2]);
+    let loc = der_tlv(0x86, uri.as_bytes());
+    let ad = der_seq(&[&method, &loc]);
+    let val = der_seq(&[&ad]);
+    der_extension(&[1, 3, 6, 1, 5, 5, 7, 1, 1], false, &val)
+}
+
+fn sign_p256(sk: &p256::ecdsa::SigningKey, tbs: &[u8]) -> Vec<u8> {
+    use p256::ecdsa::signature::Signer as _;
+    let sig: p256::ecdsa::Signature = sk.sign(tbs);
+    sig.to_der().as_bytes().to_vec()
+}
+
+fn build_p256_cert(
+    serial_seed: &[u8],
+    issuer_der: &[u8],
+    signer: &p256::ecdsa::SigningKey,
+    subject_der: &[u8],
+    spki_der: &[u8],
+    validity_der: &[u8],
+    exts: &[Vec<u8>],
+) -> Vec<u8> {
+    let version = der_explicit(0, &der_int_be(&[0x02]));
+    let sh = Sha256::digest(serial_seed);
+    let mut serial = [0u8; 16];
+    serial.copy_from_slice(&sh[..16]);
+    serial[0] &= 0x7F;
+    serial[0] |= 0x01;
+    let serial_der = der_int_be(&serial);
+    let alg_der = sig_alg_id(CertSigAlg::P256);
+
+    let ext_refs: Vec<&[u8]> = exts.iter().map(|e| e.as_slice()).collect();
+    let exts_seq = der_seq(&ext_refs);
+    let exts_tlv = der_explicit(3, &exts_seq);
+
+    let tbs = der_seq(&[
+        &version,
+        &serial_der,
+        &alg_der,
+        issuer_der,
+        validity_der,
+        subject_der,
+        spki_der,
+        &exts_tlv,
+    ]);
+    let sig = sign_p256(signer, &tbs);
+    let sig_bits = der_bit_string(&sig);
+    der_seq(&[&tbs, &alg_der, &sig_bits])
+}
+
+/// Generates a deterministic `(wrapped_cbor_private_key, x5c_chain)` pair for a volatile
+/// negative X.509 or enterprise-attestation packed test profile.
+pub fn generate_negative_packed_attestation(
+    kind: NegativeX509Kind,
+    aaguid: &[u8; 16],
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let root_sk = derive_p256_sk(b"root-ca-p256");
+    let (root_cert_der, root_subj_der) = root_ca_cert_and_subject(CertSigAlg::P256);
+
+    let rogue_sk = derive_p256_sk(b"neg-rogue-ca-p256");
+    let rogue_subj_der = der_name("CA", "FIDOnt Rogue", "Test CA", "FIDOnt Rogue Root CA");
+
+    let inter1_sk = derive_p256_sk(b"neg-inter1-p256");
+    let inter1_spki = spki_ec(
+        &[1, 2, 840, 10045, 3, 1, 7],
+        inter1_sk.verifying_key().to_sec1_point(false).as_bytes(),
+    );
+    let inter1_subj = der_name("CA", "FIDOnt", "Test CA", "FIDOnt Negative Inter 1");
+
+    let inter2_sk = derive_p256_sk(b"neg-inter2-p256");
+    let inter2_spki = spki_ec(
+        &[1, 2, 840, 10045, 3, 1, 7],
+        inter2_sk.verifying_key().to_sec1_point(false).as_bytes(),
+    );
+    let inter2_subj = der_name("CA", "FIDOnt", "Test CA", "FIDOnt Negative Inter 2");
+
+    let leaf_sk = derive_p256_sk(b"neg-leaf-p256");
+    let leaf_spki = spki_ec(
+        &[1, 2, 840, 10045, 3, 1, 7],
+        leaf_sk.verifying_key().to_sec1_point(false).as_bytes(),
+    );
+    let mut ckey = Vec::new();
+    cbor_write(
+        Value::array(vec![
+            Value::integer(-7),
+            Value::byte_string(leaf_sk.to_bytes().to_vec()),
+        ]),
+        &mut ckey,
+    )
+    .expect("CBOR encode negative P-256 leaf key");
+
+    let valid_val = der_validity();
+    let expired_val = der_validity_range(b"200101000000Z", b"210101000000Z");
+    let future_val = der_validity_range(b"400101000000Z", b"460101000000Z");
+
+    let leaf_bc_false = der_extension(&[2, 5, 29, 19], true, &der_seq(&[]));
+    let leaf_bc_true = der_extension(&[2, 5, 29, 19], true, &der_bc_ca(None));
+    let leaf_ku = der_extension(&[2, 5, 29, 15], true, &der_ku_digsig());
+    let ca_ku = der_extension(&[2, 5, 29, 15], true, &der_ku_ca());
+    let ext_aaguid = der_extension(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4], false, &der_octet_string(aaguid));
+    let fw_val = der_int_be(&crate::env::OPENSK_FIRMWARE_VERSION.to_be_bytes());
+    let ext_fw = der_extension(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 5], false, &fw_val);
+    let base_leaf_exts = || vec![leaf_bc_false.clone(), leaf_ku.clone(), ext_aaguid.clone(), ext_fw.clone()];
+    let leaf_subj = |ou: &str, cn: &str| der_name("CA", "FIDOnt", ou, cn);
+    let std_leaf_subj = leaf_subj("Authenticator Attestation", "FIDOnt Negative Leaf");
+    let seed = |tag: &str| {
+        let mut s = tag.as_bytes().to_vec();
+        s.extend_from_slice(aaguid);
+        s
+    };
+
+    let x5c = match kind {
+        NegativeX509Kind::ExpiredLeaf => vec![build_p256_cert(
+            &seed("neg-expired-leaf"),
+            &root_subj_der,
+            &root_sk,
+            &std_leaf_subj,
+            &leaf_spki,
+            &expired_val,
+            &base_leaf_exts(),
+        )],
+        NegativeX509Kind::FutureLeaf => vec![build_p256_cert(
+            &seed("neg-future-leaf"),
+            &root_subj_der,
+            &root_sk,
+            &std_leaf_subj,
+            &leaf_spki,
+            &future_val,
+            &base_leaf_exts(),
+        )],
+        NegativeX509Kind::ExpiredInter => {
+            let inter_exts = vec![
+                der_extension(&[2, 5, 29, 19], true, &der_bc_ca(None)),
+                ca_ku.clone(),
+            ];
+            let inter = build_p256_cert(
+                &seed("neg-expired-inter"),
+                &root_subj_der,
+                &root_sk,
+                &inter1_subj,
+                &inter1_spki,
+                &expired_val,
+                &inter_exts,
+            );
+            let leaf = build_p256_cert(
+                &seed("neg-expired-inter-leaf"),
+                &inter1_subj,
+                &inter1_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            vec![leaf, inter]
+        }
+        NegativeX509Kind::MisorderedChain => {
+            let inter_exts = vec![
+                der_extension(&[2, 5, 29, 19], true, &der_bc_ca(None)),
+                ca_ku.clone(),
+            ];
+            let inter = build_p256_cert(
+                &seed("neg-misordered-inter"),
+                &root_subj_der,
+                &root_sk,
+                &inter1_subj,
+                &inter1_spki,
+                &valid_val,
+                &inter_exts,
+            );
+            let leaf = build_p256_cert(
+                &seed("neg-misordered-leaf"),
+                &inter1_subj,
+                &inter1_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            // Deliberately reversed: [inter, leaf]
+            vec![inter, leaf]
+        }
+        NegativeX509Kind::RootInX5c => {
+            let leaf = build_p256_cert(
+                &seed("neg-root-in-x5c"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            vec![leaf, root_cert_der]
+        }
+        NegativeX509Kind::UntrustedRoot => vec![build_p256_cert(
+            &seed("neg-untrusted-root"),
+            &rogue_subj_der,
+            &rogue_sk,
+            &std_leaf_subj,
+            &leaf_spki,
+            &valid_val,
+            &base_leaf_exts(),
+        )],
+        NegativeX509Kind::LeafCaTrue => vec![build_p256_cert(
+            &seed("neg-leaf-ca-true"),
+            &root_subj_der,
+            &root_sk,
+            &std_leaf_subj,
+            &leaf_spki,
+            &valid_val,
+            &[leaf_bc_true, leaf_ku, ext_aaguid, ext_fw],
+        )],
+        NegativeX509Kind::LeafMissingBc => vec![build_p256_cert(
+            &seed("neg-leaf-missing-bc"),
+            &root_subj_der,
+            &root_sk,
+            &std_leaf_subj,
+            &leaf_spki,
+            &valid_val,
+            &[leaf_ku, ext_aaguid, ext_fw],
+        )],
+        NegativeX509Kind::InterCaFalse => {
+            let bad_inter = build_p256_cert(
+                &seed("neg-inter-ca-false"),
+                &root_subj_der,
+                &root_sk,
+                &inter1_subj,
+                &inter1_spki,
+                &valid_val,
+                &[leaf_bc_false.clone(), ca_ku.clone()],
+            );
+            let leaf = build_p256_cert(
+                &seed("neg-inter-ca-false-leaf"),
+                &inter1_subj,
+                &inter1_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            vec![leaf, bad_inter]
+        }
+        NegativeX509Kind::InterNoKeyCertSign => {
+            let bad_inter = build_p256_cert(
+                &seed("neg-inter-no-kcs"),
+                &root_subj_der,
+                &root_sk,
+                &inter1_subj,
+                &inter1_spki,
+                &valid_val,
+                &[
+                    der_extension(&[2, 5, 29, 19], true, &der_bc_ca(None)),
+                    leaf_ku.clone(), // digitalSignature only — omits keyCertSign
+                ],
+            );
+            let leaf = build_p256_cert(
+                &seed("neg-inter-no-kcs-leaf"),
+                &inter1_subj,
+                &inter1_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            vec![leaf, bad_inter]
+        }
+        NegativeX509Kind::PathLenExceeded => {
+            let inter1 = build_p256_cert(
+                &seed("neg-pathlen-inter1"),
+                &root_subj_der,
+                &root_sk,
+                &inter1_subj,
+                &inter1_spki,
+                &valid_val,
+                &[
+                    der_extension(&[2, 5, 29, 19], true, &der_bc_ca(Some(0))),
+                    ca_ku.clone(),
+                ],
+            );
+            let inter2 = build_p256_cert(
+                &seed("neg-pathlen-inter2"),
+                &inter1_subj,
+                &inter1_sk,
+                &inter2_subj,
+                &inter2_spki,
+                &valid_val,
+                &[
+                    der_extension(&[2, 5, 29, 19], true, &der_bc_ca(None)),
+                    ca_ku.clone(),
+                ],
+            );
+            let leaf = build_p256_cert(
+                &seed("neg-pathlen-leaf"),
+                &inter2_subj,
+                &inter2_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            vec![leaf, inter2, inter1]
+        }
+        NegativeX509Kind::LeafBadOu => vec![build_p256_cert(
+            &seed("neg-leaf-bad-ou"),
+            &root_subj_der,
+            &root_sk,
+            &leaf_subj("Not Authenticator Attestation", "FIDOnt Negative Leaf"),
+            &leaf_spki,
+            &valid_val,
+            &base_leaf_exts(),
+        )],
+        NegativeX509Kind::LeafAaguidMismatch => {
+            let mut wrong_guid = *aaguid;
+            wrong_guid[0] ^= 0xff;
+            let wrong_ext = der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4],
+                false,
+                &der_octet_string(&wrong_guid),
+            );
+            vec![build_p256_cert(
+                &seed("neg-leaf-aaguid-mismatch"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &[leaf_bc_false, leaf_ku, wrong_ext, ext_fw],
+            )]
+        }
+        NegativeX509Kind::SpoofedIssuerDn => vec![build_p256_cert(
+            &seed("neg-spoofed-issuer"),
+            &root_subj_der, // Copies FIDOnt root Subject DN
+            &rogue_sk,      // Signed by rogue key
+            &std_leaf_subj,
+            &leaf_spki,
+            &valid_val,
+            &base_leaf_exts(),
+        )],
+        NegativeX509Kind::DuplicatedCert => {
+            let rogue_leaf = build_p256_cert(
+                &seed("neg-dup-cert"),
+                &rogue_subj_der,
+                &rogue_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
+            );
+            vec![rogue_leaf.clone(), rogue_leaf]
+        }
+        NegativeX509Kind::SsrfCanary => {
+            let mut exts = base_leaf_exts();
+            exts.push(der_cdp_extension("http://127.0.0.1:1/fidont-cdp.crl"));
+            exts.push(der_aia_ca_issuers_extension("http://127.0.0.1:1/fidont-aia.crt"));
+            vec![build_p256_cert(
+                &seed("neg-ssrf-canary"),
+                &rogue_subj_der,
+                &rogue_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &exts,
+            )]
+        }
+        NegativeX509Kind::SernumDirect => {
+            let mut exts = base_leaf_exts();
+            exts.push(der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2],
+                false,
+                &der_octet_string(b"EA-0001-TEST"),
+            ));
+            vec![build_p256_cert(
+                &seed("neg-sernum-direct"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &exts,
+            )]
+        }
+        NegativeX509Kind::SernumEnterpriseOu => {
+            let mut exts = base_leaf_exts();
+            exts.push(der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2],
+                false,
+                &der_octet_string(b"EA-0001-TEST"),
+            ));
+            vec![build_p256_cert(
+                &seed("neg-sernum-enterprise-ou"),
+                &root_subj_der,
+                &root_sk,
+                &leaf_subj("Enterprise Attestation", "FIDOnt Enterprise Leaf"),
+                &leaf_spki,
+                &valid_val,
+                &exts,
+            )]
+        }
+        NegativeX509Kind::SernumCritical => {
+            let mut exts = base_leaf_exts();
+            exts.push(der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2],
+                true,
+                &der_octet_string(b"EA-0001-TEST"),
+            ));
+            vec![build_p256_cert(
+                &seed("neg-sernum-critical"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &exts,
+            )]
+        }
+        NegativeX509Kind::SernumEmpty => {
+            let mut exts = base_leaf_exts();
+            exts.push(der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2],
+                false,
+                &der_octet_string(b""),
+            ));
+            vec![build_p256_cert(
+                &seed("neg-sernum-empty"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &exts,
+            )]
+        }
+        NegativeX509Kind::SernumBadType => {
+            let mut exts = base_leaf_exts();
+            exts.push(der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2],
+                false,
+                &[0x02, 0x01, 0x07], // INTEGER 7 instead of OCTET STRING
+            ));
+            vec![build_p256_cert(
+                &seed("neg-sernum-bad-type"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &exts,
+            )]
+        }
+    };
+
+    (ckey, x5c)
+}
+
 /// Compare the actual TBSCertificate subjectPublicKeyInfo, never an arbitrary
 /// matching byte sequence elsewhere in the certificate.
 pub fn validate_packed_pair(secret: &[u8], leaf: &[u8]) -> Result<(), String> {
@@ -1522,5 +2043,154 @@ mod tests {
         check_cert_fw_ext(&tpm_es256_x5c[0], "tpm_aik_attestation(es256)");
         let (_, tpm_rs256_x5c, _) = tpm_aik_attestation(true);
         check_cert_fw_ext(&tpm_rs256_x5c[0], "tpm_aik_attestation(rs256)");
+    }
+
+    #[test]
+    fn test_all_21_negative_x509_profiles_der_signatures_and_oids() {
+        use der::{AnyRef, Decode, Encode, Reader, SliceReader, Tag, Tagged};
+        use p256::ecdsa::{
+            DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+        };
+
+        fn parse_cert(cert: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+            let outer = AnyRef::from_der(cert).unwrap();
+            outer.tag().assert_eq(Tag::Sequence).unwrap();
+            let mut top = SliceReader::new(outer.value()).unwrap();
+            let tbs: AnyRef = top.decode().unwrap();
+            let tbs_der = tbs.to_der().unwrap();
+            top.decode::<AnyRef>().unwrap().tag().assert_eq(Tag::Sequence).unwrap();
+            let sig_bs: AnyRef = top.decode().unwrap();
+            sig_bs.tag().assert_eq(Tag::BitString).unwrap();
+            let sig = sig_bs.value()[1..].to_vec();
+            top.finish().unwrap();
+
+            let mut body = SliceReader::new(tbs.value()).unwrap();
+            if matches!(Tag::peek(&body).unwrap(), Tag::ContextSpecific { .. }) {
+                body.decode::<AnyRef>().unwrap();
+            }
+            body.decode::<AnyRef>().unwrap().tag().assert_eq(Tag::Integer).unwrap();
+            body.decode::<AnyRef>().unwrap().tag().assert_eq(Tag::Sequence).unwrap();
+            body.decode::<AnyRef>().unwrap().tag().assert_eq(Tag::Sequence).unwrap(); // issuer
+            body.decode::<AnyRef>().unwrap().tag().assert_eq(Tag::Sequence).unwrap(); // validity
+            body.decode::<AnyRef>().unwrap().tag().assert_eq(Tag::Sequence).unwrap(); // subject
+            let spki: AnyRef = body.decode().unwrap();
+            spki.tag().assert_eq(Tag::Sequence).unwrap();
+            let mut spki_r = SliceReader::new(spki.value()).unwrap();
+            spki_r.decode::<AnyRef>().unwrap();
+            let pk_bs: AnyRef = spki_r.decode().unwrap();
+            let pk_sec1 = pk_bs.value()[1..].to_vec();
+
+            let mut ext_oids = Vec::new();
+            while !body.is_finished() {
+                let f: AnyRef = body.decode().unwrap();
+                if matches!(
+                    f.tag(),
+                    Tag::ContextSpecific {
+                        number: der::TagNumber(3),
+                        ..
+                    }
+                ) {
+                    let seq = AnyRef::from_der(f.value()).unwrap();
+                    let mut er = SliceReader::new(seq.value()).unwrap();
+                    while !er.is_finished() {
+                        let e: AnyRef = er.decode().unwrap();
+                        let mut pr = SliceReader::new(e.value()).unwrap();
+                        ext_oids.push(pr.decode::<AnyRef>().unwrap().to_der().unwrap());
+                    }
+                }
+            }
+            (tbs_der, sig, pk_sec1, ext_oids)
+        }
+
+        let aaguid = [0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 0, 0];
+        let (root_der, _) = root_ca_cert_and_subject(CertSigAlg::P256);
+        let (_, _, root_pk, _) = parse_cert(&root_der);
+        let root_vk = P256Vk::from_sec1_bytes(&root_pk).unwrap();
+        let oid_bc = der_oid(&[2, 5, 29, 19]);
+        let oid_cdp = der_oid(&[2, 5, 29, 31]);
+        let oid_aia = der_oid(&[1, 3, 6, 1, 5, 5, 7, 1, 1]);
+        let oid_sernum = der_oid(&[1, 3, 6, 1, 4, 1, 45724, 1, 1, 2]);
+
+        use NegativeX509Kind::*;
+        let cases: Vec<(NegativeX509Kind, usize, bool)> = vec![
+            (ExpiredLeaf, 1, true),
+            (FutureLeaf, 1, true),
+            (ExpiredInter, 2, true),
+            (MisorderedChain, 2, false),
+            (RootInX5c, 2, true),
+            (UntrustedRoot, 1, false),
+            (LeafCaTrue, 1, true),
+            (LeafMissingBc, 1, true),
+            (InterCaFalse, 2, true),
+            (InterNoKeyCertSign, 2, true),
+            (PathLenExceeded, 3, true),
+            (LeafBadOu, 1, true),
+            (LeafAaguidMismatch, 1, true),
+            (SpoofedIssuerDn, 1, false),
+            (DuplicatedCert, 2, false),
+            (SsrfCanary, 1, false),
+            (SernumDirect, 1, true),
+            (SernumEnterpriseOu, 1, true),
+            (SernumCritical, 1, true),
+            (SernumEmpty, 1, true),
+            (SernumBadType, 1, true),
+        ];
+        assert_eq!(cases.len(), 21);
+
+        for (kind, expected_len, anchored_on_root) in cases {
+            let (ckey, x5c) = generate_negative_packed_attestation(kind, &aaguid);
+            assert!(!ckey.is_empty());
+            assert_eq!(x5c.len(), expected_len, "{kind:?} chain len");
+
+            // Every cert parses cleanly as DER X.509
+            let parsed: Vec<_> = x5c.iter().map(|c| parse_cert(c)).collect();
+
+            // Verify chain signature ordering where expected
+            if kind == MisorderedChain {
+                // Reversed: x5c[0] is inter (signed by root), x5c[1] is leaf (signed by inter)
+                root_vk
+                    .verify(&parsed[0].0, &P256DerSig::from_bytes(&parsed[0].1).unwrap())
+                    .unwrap();
+                let inter_vk = P256Vk::from_sec1_bytes(&parsed[0].2).unwrap();
+                inter_vk
+                    .verify(&parsed[1].0, &P256DerSig::from_bytes(&parsed[1].1).unwrap())
+                    .unwrap();
+            } else if anchored_on_root {
+                for w in parsed.windows(2) {
+                    let parent_vk = P256Vk::from_sec1_bytes(&w[1].2).unwrap();
+                    parent_vk
+                        .verify(&w[0].0, &P256DerSig::from_bytes(&w[0].1).unwrap())
+                        .unwrap_or_else(|e| panic!("{kind:?} child->parent verify failed: {e}"));
+                }
+                let top = parsed.last().unwrap();
+                root_vk
+                    .verify(&top.0, &P256DerSig::from_bytes(&top.1).unwrap())
+                    .unwrap_or_else(|e| panic!("{kind:?} top->root verify failed: {e}"));
+            } else {
+                assert!(
+                    root_vk
+                        .verify(&parsed[0].0, &P256DerSig::from_bytes(&parsed[0].1).unwrap())
+                        .is_err(),
+                    "{kind:?} must NOT verify under FIDOnt root"
+                );
+            }
+
+            if kind == LeafMissingBc {
+                assert!(!parsed[0].3.contains(&oid_bc));
+            }
+            if kind == SsrfCanary {
+                assert!(parsed[0].3.contains(&oid_cdp));
+                assert!(parsed[0].3.contains(&oid_aia));
+            }
+            if kind == DuplicatedCert {
+                assert_eq!(x5c[0], x5c[1]);
+            }
+            if matches!(
+                kind,
+                SernumDirect | SernumEnterpriseOu | SernumCritical | SernumEmpty | SernumBadType
+            ) {
+                assert!(parsed[0].3.contains(&oid_sernum), "{kind:?} missing .2 OID");
+            }
+        }
     }
 }

@@ -1,8 +1,11 @@
 //! Volatile negative testing of relying-party signature decoders and verifiers.
+use crate::attestation::NegativeX509Kind;
 use der::{Decode, Reader, SliceReader, asn1::UintRef};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+const MAX_TRACKED_RPS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FaultKind {
@@ -13,6 +16,22 @@ pub enum FaultKind {
     InvalidClassical,
     Malformed,
     UpFalse,
+    UvFalse,
+    RegUvFalse,
+    AssertUvFalse,
+    RegAt0WithCredData,
+    RegEd1MissingExt,
+    AssertEd1MissingExt,
+    RegTrailingAuthData,
+    AssertTrailingAuthData,
+    AssertOversizedEd1,
+    RegBadRpIdHash,
+    AssertBadRpIdHash,
+    CounterRollback,
+    CounterEqual,
+    CounterZero,
+    RegCounterHigh,
+    RegCounterZero,
     CompressedEcKey,
     AssertBe0Bs1,
     AssertBe1Bs0,
@@ -21,6 +40,7 @@ pub enum FaultKind {
     RegBe1Bs0,
     RegBe1Bs1,
     RegBe0Bs1,
+    X509(NegativeX509Kind),
 }
 
 #[derive(Default)]
@@ -32,7 +52,13 @@ enum Mode {
 }
 
 #[derive(Default)]
-pub struct SignatureTest(Mutex<Mode>);
+struct SigTestState {
+    mode: Mode,
+    last_sign_count: Vec<([u8; 32], u32)>,
+}
+
+#[derive(Default)]
+pub struct SignatureTest(Mutex<SigTestState>);
 
 fn valid_rp_id(name: &str) -> bool {
     name.len() <= 253
@@ -45,6 +71,7 @@ fn valid_rp_id(name: &str) -> bool {
 }
 
 fn parse_fault(s: &str) -> Option<FaultKind> {
+    use NegativeX509Kind::*;
     match s {
         "raw" => Some(FaultKind::Raw),
         "invalid" => Some(FaultKind::Invalid),
@@ -52,6 +79,22 @@ fn parse_fault(s: &str) -> Option<FaultKind> {
         "invalid_classical" => Some(FaultKind::InvalidClassical),
         "malformed" => Some(FaultKind::Malformed),
         "up_false" => Some(FaultKind::UpFalse),
+        "uv_false" => Some(FaultKind::UvFalse),
+        "reg_uv_false" => Some(FaultKind::RegUvFalse),
+        "assert_uv_false" => Some(FaultKind::AssertUvFalse),
+        "reg_at0_with_cred_data" => Some(FaultKind::RegAt0WithCredData),
+        "reg_ed1_missing_ext" => Some(FaultKind::RegEd1MissingExt),
+        "assert_ed1_missing_ext" => Some(FaultKind::AssertEd1MissingExt),
+        "reg_trailing_authdata" => Some(FaultKind::RegTrailingAuthData),
+        "assert_trailing_authdata" => Some(FaultKind::AssertTrailingAuthData),
+        "assert_oversized_ed1" => Some(FaultKind::AssertOversizedEd1),
+        "reg_bad_rpid_hash" => Some(FaultKind::RegBadRpIdHash),
+        "assert_bad_rpid_hash" => Some(FaultKind::AssertBadRpIdHash),
+        "counter_rollback" => Some(FaultKind::CounterRollback),
+        "counter_equal" => Some(FaultKind::CounterEqual),
+        "counter_zero" => Some(FaultKind::CounterZero),
+        "reg_counter_high" => Some(FaultKind::RegCounterHigh),
+        "reg_counter_zero" => Some(FaultKind::RegCounterZero),
         "compressed_ec_key" => Some(FaultKind::CompressedEcKey),
         "assert_be0_bs1" | "be0_bs1" => Some(FaultKind::AssertBe0Bs1),
         "assert_be1_bs0" | "be1_bs0" => Some(FaultKind::AssertBe1Bs0),
@@ -60,50 +103,166 @@ fn parse_fault(s: &str) -> Option<FaultKind> {
         "reg_be1_bs0" => Some(FaultKind::RegBe1Bs0),
         "reg_be1_bs1" => Some(FaultKind::RegBe1Bs1),
         "reg_be0_bs1" => Some(FaultKind::RegBe0Bs1),
+        "x509_expired_leaf" => Some(FaultKind::X509(ExpiredLeaf)),
+        "x509_future_leaf" => Some(FaultKind::X509(FutureLeaf)),
+        "x509_expired_inter" => Some(FaultKind::X509(ExpiredInter)),
+        "x509_misordered_chain" => Some(FaultKind::X509(MisorderedChain)),
+        "x509_root_in_x5c" => Some(FaultKind::X509(RootInX5c)),
+        "x509_untrusted_root" => Some(FaultKind::X509(UntrustedRoot)),
+        "x509_leaf_ca_true" => Some(FaultKind::X509(LeafCaTrue)),
+        "x509_leaf_missing_bc" => Some(FaultKind::X509(LeafMissingBc)),
+        "x509_inter_ca_false" => Some(FaultKind::X509(InterCaFalse)),
+        "x509_inter_no_keycertsign" => Some(FaultKind::X509(InterNoKeyCertSign)),
+        "x509_pathlen_exceeded" => Some(FaultKind::X509(PathLenExceeded)),
+        "x509_leaf_bad_ou" => Some(FaultKind::X509(LeafBadOu)),
+        "x509_leaf_aaguid_mismatch" => Some(FaultKind::X509(LeafAaguidMismatch)),
+        "x509_spoofed_issuer_dn" => Some(FaultKind::X509(SpoofedIssuerDn)),
+        "x509_duplicated_cert" => Some(FaultKind::X509(DuplicatedCert)),
+        "x509_ssrf_canary" => Some(FaultKind::X509(SsrfCanary)),
+        "x509_sernum_direct" => Some(FaultKind::X509(SernumDirect)),
+        "x509_sernum_enterprise_ou" => Some(FaultKind::X509(SernumEnterpriseOu)),
+        "x509_sernum_critical" => Some(FaultKind::X509(SernumCritical)),
+        "x509_sernum_empty" => Some(FaultKind::X509(SernumEmpty)),
+        "x509_sernum_bad_type" => Some(FaultKind::X509(SernumBadType)),
         _ => None,
     }
 }
 
+fn status_name(fault: FaultKind, once: bool) -> &'static str {
+    use NegativeX509Kind::*;
+    match (fault, once) {
+        (FaultKind::Raw, true) => "once",
+        (FaultKind::Raw, false) => "all",
+        (FaultKind::Invalid, true) => "invalid_once",
+        (FaultKind::Invalid, false) => "invalid_all",
+        (FaultKind::InvalidPq, true) => "invalid_pq_once",
+        (FaultKind::InvalidPq, false) => "invalid_pq_all",
+        (FaultKind::InvalidClassical, true) => "invalid_classical_once",
+        (FaultKind::InvalidClassical, false) => "invalid_classical_all",
+        (FaultKind::Malformed, true) => "malformed_once",
+        (FaultKind::Malformed, false) => "malformed_all",
+        (FaultKind::UpFalse, true) => "up_false_once",
+        (FaultKind::UpFalse, false) => "up_false_all",
+        (FaultKind::UvFalse, true) => "uv_false_once",
+        (FaultKind::UvFalse, false) => "uv_false_all",
+        (FaultKind::RegUvFalse, true) => "reg_uv_false_once",
+        (FaultKind::RegUvFalse, false) => "reg_uv_false_all",
+        (FaultKind::AssertUvFalse, true) => "assert_uv_false_once",
+        (FaultKind::AssertUvFalse, false) => "assert_uv_false_all",
+        (FaultKind::RegAt0WithCredData, true) => "reg_at0_with_cred_data_once",
+        (FaultKind::RegAt0WithCredData, false) => "reg_at0_with_cred_data_all",
+        (FaultKind::RegEd1MissingExt, true) => "reg_ed1_missing_ext_once",
+        (FaultKind::RegEd1MissingExt, false) => "reg_ed1_missing_ext_all",
+        (FaultKind::AssertEd1MissingExt, true) => "assert_ed1_missing_ext_once",
+        (FaultKind::AssertEd1MissingExt, false) => "assert_ed1_missing_ext_all",
+        (FaultKind::RegTrailingAuthData, true) => "reg_trailing_authdata_once",
+        (FaultKind::RegTrailingAuthData, false) => "reg_trailing_authdata_all",
+        (FaultKind::AssertTrailingAuthData, true) => "assert_trailing_authdata_once",
+        (FaultKind::AssertTrailingAuthData, false) => "assert_trailing_authdata_all",
+        (FaultKind::AssertOversizedEd1, true) => "assert_oversized_ed1_once",
+        (FaultKind::AssertOversizedEd1, false) => "assert_oversized_ed1_all",
+        (FaultKind::RegBadRpIdHash, true) => "reg_bad_rpid_hash_once",
+        (FaultKind::RegBadRpIdHash, false) => "reg_bad_rpid_hash_all",
+        (FaultKind::AssertBadRpIdHash, true) => "assert_bad_rpid_hash_once",
+        (FaultKind::AssertBadRpIdHash, false) => "assert_bad_rpid_hash_all",
+        (FaultKind::CounterRollback, true) => "counter_rollback_once",
+        (FaultKind::CounterRollback, false) => "counter_rollback_all",
+        (FaultKind::CounterEqual, true) => "counter_equal_once",
+        (FaultKind::CounterEqual, false) => "counter_equal_all",
+        (FaultKind::CounterZero, true) => "counter_zero_once",
+        (FaultKind::CounterZero, false) => "counter_zero_all",
+        (FaultKind::RegCounterHigh, true) => "reg_counter_high_once",
+        (FaultKind::RegCounterHigh, false) => "reg_counter_high_all",
+        (FaultKind::RegCounterZero, true) => "reg_counter_zero_once",
+        (FaultKind::RegCounterZero, false) => "reg_counter_zero_all",
+        (FaultKind::CompressedEcKey, true) => "compressed_ec_key_once",
+        (FaultKind::CompressedEcKey, false) => "compressed_ec_key_all",
+        (FaultKind::AssertBe0Bs1, true) => "assert_be0_bs1_once",
+        (FaultKind::AssertBe0Bs1, false) => "assert_be0_bs1_all",
+        (FaultKind::AssertBe1Bs0, true) => "assert_be1_bs0_once",
+        (FaultKind::AssertBe1Bs0, false) => "assert_be1_bs0_all",
+        (FaultKind::AssertBe1Bs1, true) => "assert_be1_bs1_once",
+        (FaultKind::AssertBe1Bs1, false) => "assert_be1_bs1_all",
+        (FaultKind::AssertBe0Bs0, true) => "assert_be0_bs0_once",
+        (FaultKind::AssertBe0Bs0, false) => "assert_be0_bs0_all",
+        (FaultKind::RegBe1Bs0, true) => "reg_be1_bs0_once",
+        (FaultKind::RegBe1Bs0, false) => "reg_be1_bs0_all",
+        (FaultKind::RegBe1Bs1, true) => "reg_be1_bs1_once",
+        (FaultKind::RegBe1Bs1, false) => "reg_be1_bs1_all",
+        (FaultKind::RegBe0Bs1, true) => "reg_be0_bs1_once",
+        (FaultKind::RegBe0Bs1, false) => "reg_be0_bs1_all",
+        (FaultKind::X509(ExpiredLeaf), true) => "x509_expired_leaf_once",
+        (FaultKind::X509(ExpiredLeaf), false) => "x509_expired_leaf_all",
+        (FaultKind::X509(FutureLeaf), true) => "x509_future_leaf_once",
+        (FaultKind::X509(FutureLeaf), false) => "x509_future_leaf_all",
+        (FaultKind::X509(ExpiredInter), true) => "x509_expired_inter_once",
+        (FaultKind::X509(ExpiredInter), false) => "x509_expired_inter_all",
+        (FaultKind::X509(MisorderedChain), true) => "x509_misordered_chain_once",
+        (FaultKind::X509(MisorderedChain), false) => "x509_misordered_chain_all",
+        (FaultKind::X509(RootInX5c), true) => "x509_root_in_x5c_once",
+        (FaultKind::X509(RootInX5c), false) => "x509_root_in_x5c_all",
+        (FaultKind::X509(UntrustedRoot), true) => "x509_untrusted_root_once",
+        (FaultKind::X509(UntrustedRoot), false) => "x509_untrusted_root_all",
+        (FaultKind::X509(LeafCaTrue), true) => "x509_leaf_ca_true_once",
+        (FaultKind::X509(LeafCaTrue), false) => "x509_leaf_ca_true_all",
+        (FaultKind::X509(LeafMissingBc), true) => "x509_leaf_missing_bc_once",
+        (FaultKind::X509(LeafMissingBc), false) => "x509_leaf_missing_bc_all",
+        (FaultKind::X509(InterCaFalse), true) => "x509_inter_ca_false_once",
+        (FaultKind::X509(InterCaFalse), false) => "x509_inter_ca_false_all",
+        (FaultKind::X509(InterNoKeyCertSign), true) => "x509_inter_no_keycertsign_once",
+        (FaultKind::X509(InterNoKeyCertSign), false) => "x509_inter_no_keycertsign_all",
+        (FaultKind::X509(PathLenExceeded), true) => "x509_pathlen_exceeded_once",
+        (FaultKind::X509(PathLenExceeded), false) => "x509_pathlen_exceeded_all",
+        (FaultKind::X509(LeafBadOu), true) => "x509_leaf_bad_ou_once",
+        (FaultKind::X509(LeafBadOu), false) => "x509_leaf_bad_ou_all",
+        (FaultKind::X509(LeafAaguidMismatch), true) => "x509_leaf_aaguid_mismatch_once",
+        (FaultKind::X509(LeafAaguidMismatch), false) => "x509_leaf_aaguid_mismatch_all",
+        (FaultKind::X509(SpoofedIssuerDn), true) => "x509_spoofed_issuer_dn_once",
+        (FaultKind::X509(SpoofedIssuerDn), false) => "x509_spoofed_issuer_dn_all",
+        (FaultKind::X509(DuplicatedCert), true) => "x509_duplicated_cert_once",
+        (FaultKind::X509(DuplicatedCert), false) => "x509_duplicated_cert_all",
+        (FaultKind::X509(SsrfCanary), true) => "x509_ssrf_canary_once",
+        (FaultKind::X509(SsrfCanary), false) => "x509_ssrf_canary_all",
+        (FaultKind::X509(SernumDirect), true) => "x509_sernum_direct_once",
+        (FaultKind::X509(SernumDirect), false) => "x509_sernum_direct_all",
+        (FaultKind::X509(SernumEnterpriseOu), true) => "x509_sernum_enterprise_ou_once",
+        (FaultKind::X509(SernumEnterpriseOu), false) => "x509_sernum_enterprise_ou_all",
+        (FaultKind::X509(SernumCritical), true) => "x509_sernum_critical_once",
+        (FaultKind::X509(SernumCritical), false) => "x509_sernum_critical_all",
+        (FaultKind::X509(SernumEmpty), true) => "x509_sernum_empty_once",
+        (FaultKind::X509(SernumEmpty), false) => "x509_sernum_empty_all",
+        (FaultKind::X509(SernumBadType), true) => "x509_sernum_bad_type_once",
+        (FaultKind::X509(SernumBadType), false) => "x509_sernum_bad_type_all",
+    }
+}
+
+fn record_rp_sign_count(list: &mut Vec<([u8; 32], u32)>, rp_hash: [u8; 32], count: u32) {
+    if let Some(pos) = list.iter().position(|(h, _)| *h == rp_hash) {
+        list.remove(pos);
+    } else if list.len() >= MAX_TRACKED_RPS {
+        list.remove(0);
+    }
+    list.push((rp_hash, count));
+}
+
+fn lookup_rp_sign_count(list: &[([u8; 32], u32)], rp_hash: &[u8; 32]) -> Option<u32> {
+    list.iter().find(|(h, _)| h == rp_hash).map(|(_, c)| *c)
+}
+
 impl SignatureTest {
-    fn current(&self) -> std::sync::MutexGuard<'_, Mode> {
-        let mut mode = self.0.lock().unwrap();
-        if matches!(*mode, Mode::Once(_, _, deadline) if Instant::now() >= deadline) {
-            *mode = Mode::Der;
+    fn current(&self) -> std::sync::MutexGuard<'_, SigTestState> {
+        let mut st = self.0.lock().unwrap();
+        if matches!(st.mode, Mode::Once(_, _, deadline) if Instant::now() >= deadline) {
+            st.mode = Mode::Der;
         }
-        mode
+        st
     }
 
     pub fn status(&self) -> &'static str {
-        match *self.current() {
+        match self.current().mode {
             Mode::Der => "der",
-            Mode::Once(FaultKind::Raw, ..) => "once",
-            Mode::All(FaultKind::Raw) => "all",
-            Mode::Once(FaultKind::Invalid, ..) => "invalid_once",
-            Mode::All(FaultKind::Invalid) => "invalid_all",
-            Mode::Once(FaultKind::InvalidPq, ..) => "invalid_pq_once",
-            Mode::All(FaultKind::InvalidPq) => "invalid_pq_all",
-            Mode::Once(FaultKind::InvalidClassical, ..) => "invalid_classical_once",
-            Mode::All(FaultKind::InvalidClassical) => "invalid_classical_all",
-            Mode::Once(FaultKind::Malformed, ..) => "malformed_once",
-            Mode::All(FaultKind::Malformed) => "malformed_all",
-            Mode::Once(FaultKind::UpFalse, ..) => "up_false_once",
-            Mode::All(FaultKind::UpFalse) => "up_false_all",
-            Mode::Once(FaultKind::CompressedEcKey, ..) => "compressed_ec_key_once",
-            Mode::All(FaultKind::CompressedEcKey) => "compressed_ec_key_all",
-            Mode::Once(FaultKind::AssertBe0Bs1, ..) => "assert_be0_bs1_once",
-            Mode::All(FaultKind::AssertBe0Bs1) => "assert_be0_bs1_all",
-            Mode::Once(FaultKind::AssertBe1Bs0, ..) => "assert_be1_bs0_once",
-            Mode::All(FaultKind::AssertBe1Bs0) => "assert_be1_bs0_all",
-            Mode::Once(FaultKind::AssertBe1Bs1, ..) => "assert_be1_bs1_once",
-            Mode::All(FaultKind::AssertBe1Bs1) => "assert_be1_bs1_all",
-            Mode::Once(FaultKind::AssertBe0Bs0, ..) => "assert_be0_bs0_once",
-            Mode::All(FaultKind::AssertBe0Bs0) => "assert_be0_bs0_all",
-            Mode::Once(FaultKind::RegBe1Bs0, ..) => "reg_be1_bs0_once",
-            Mode::All(FaultKind::RegBe1Bs0) => "reg_be1_bs0_all",
-            Mode::Once(FaultKind::RegBe1Bs1, ..) => "reg_be1_bs1_once",
-            Mode::All(FaultKind::RegBe1Bs1) => "reg_be1_bs1_all",
-            Mode::Once(FaultKind::RegBe0Bs1, ..) => "reg_be0_bs1_once",
-            Mode::All(FaultKind::RegBe0Bs1) => "reg_be0_bs1_all",
+            Mode::Once(fault, ..) => status_name(fault, true),
+            Mode::All(fault) => status_name(fault, false),
         }
     }
 
@@ -153,40 +312,132 @@ impl SignatureTest {
             }
             _ => return false,
         };
-        *self.current() = next;
+        self.current().mode = next;
         true
     }
 
-    /// Adjusts `authData[32]` flags before signing for `UP = false` and stage-scoped
-    /// `BE` (`0x08`) / `BS` (`0x10`) backup-flag transition tests while leaving signatures
-    /// cryptographically valid. Wrong-stage calls leave `flags` unchanged and never consume `Once`.
+    /// Adjusts `authData[32]` flags before signing for `UP = false`, `UV = false`, `AT = 0`,
+    /// `ED = 1` (missing extensions), and stage-scoped `BE`/`BS` backup-flag transitions while
+    /// leaving signatures cryptographically valid. Wrong-stage calls never consume `Once`.
     pub fn auth_data_flags(
         &self,
         is_assertion: bool,
         rp_id_hash: Option<&[u8]>,
         flags: u8,
     ) -> u8 {
-        let mut mode = self.current();
-        match &*mode {
-            Mode::Once(fault, Some(hash), _) => {
-                if rp_id_hash != Some(hash.as_slice()) {
+        let mut st = self.current();
+        match &st.mode {
+            Mode::Once(fault, rp_filter, _) => {
+                if let Some(hash) = rp_filter
+                    && rp_id_hash != Some(hash.as_slice())
+                {
                     return flags;
                 }
-                let Some(next) = apply_backup_flags(*fault, is_assertion, flags) else {
+                let Some(next) = apply_auth_data_flags(*fault, is_assertion, flags) else {
                     return flags;
                 };
-                *mode = Mode::Der;
+                st.mode = Mode::Der;
                 next
             }
-            Mode::Once(fault, None, _) => {
-                let Some(next) = apply_backup_flags(*fault, is_assertion, flags) else {
-                    return flags;
-                };
-                *mode = Mode::Der;
-                next
-            }
-            Mode::All(fault) => apply_backup_flags(*fault, is_assertion, flags).unwrap_or(flags),
+            Mode::All(fault) => apply_auth_data_flags(*fault, is_assertion, flags).unwrap_or(flags),
             Mode::Der => flags,
+        }
+    }
+
+    /// Overrides `authData[33..37]` (`signCount`) before signing while tracking the last
+    /// non-faulted / registration-override count per RP so `counter_rollback` and
+    /// `counter_equal` work cleanly in live multi-ceremony sequences.
+    pub fn sign_count(
+        &self,
+        is_assertion: bool,
+        rp_id_hash: Option<&[u8]>,
+        current: u32,
+    ) -> u32 {
+        let rp_arr = rp_id_hash.and_then(|s| <[u8; 32]>::try_from(s).ok());
+        let mut st = self.current();
+        let prev = rp_arr
+            .as_ref()
+            .and_then(|h| lookup_rp_sign_count(&st.last_sign_count, h));
+
+        let applied = match &st.mode {
+            Mode::Once(fault, rp_filter, _) => {
+                let rp_ok = match rp_filter {
+                    Some(hash) => rp_id_hash == Some(hash.as_slice()),
+                    None => true,
+                };
+                if rp_ok {
+                    apply_sign_count(*fault, is_assertion, prev, current).map(|(v, save)| {
+                        st.mode = Mode::Der;
+                        (v, save)
+                    })
+                } else {
+                    None
+                }
+            }
+            Mode::All(fault) => apply_sign_count(*fault, is_assertion, prev, current),
+            Mode::Der => None,
+        };
+
+        if let Some((next_sc, save)) = applied {
+            if save
+                && let Some(h) = rp_arr
+            {
+                record_rp_sign_count(&mut st.last_sign_count, h, next_sc);
+            }
+            return next_sc;
+        }
+        if let Some(h) = rp_arr {
+            record_rp_sign_count(&mut st.last_sign_count, h, current);
+        }
+        current
+    }
+
+    /// Mutates the assembled `authData` buffer immediately before signing for trailing-byte,
+    /// oversized `ED=1` extension, and bad `rpIdHash` negative/interop tests.
+    pub fn auth_data(
+        &self,
+        is_assertion: bool,
+        rp_id_hash: Option<&[u8]>,
+        mut auth_data: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut st = self.current();
+        match &st.mode {
+            Mode::Once(fault, rp_filter, _) => {
+                if let Some(hash) = rp_filter
+                    && rp_id_hash != Some(hash.as_slice())
+                {
+                    return auth_data;
+                }
+                if apply_auth_data_mutation(*fault, is_assertion, &mut auth_data) {
+                    st.mode = Mode::Der;
+                }
+                auth_data
+            }
+            Mode::All(fault) => {
+                apply_auth_data_mutation(*fault, is_assertion, &mut auth_data);
+                auth_data
+            }
+            Mode::Der => auth_data,
+        }
+    }
+
+    /// Returns the armed volatile negative X.509 / enterprise packed attestation profile
+    /// for `MakeCredential`, consuming `Once` mode on match.
+    pub fn negative_x509(&self, rp_id_hash: &[u8]) -> Option<NegativeX509Kind> {
+        let mut st = self.current();
+        match &st.mode {
+            Mode::Once(FaultKind::X509(kind), rp_filter, _) => {
+                if let Some(hash) = rp_filter
+                    && rp_id_hash != hash.as_slice()
+                {
+                    return None;
+                }
+                let kind = *kind;
+                st.mode = Mode::Der;
+                Some(kind)
+            }
+            Mode::All(FaultKind::X509(kind)) => Some(*kind),
+            _ => None,
         }
     }
 
@@ -194,17 +445,17 @@ impl SignatureTest {
     /// causing EC2 (ECDSA) public keys to be encoded with RFC 9053 point compression (`-3: bool`).
     /// This intentionally violates WebAuthn §6.5.1.1 / CTAP2 for negative testing.
     pub fn compress_ec_public_key(&self, rp_id_hash: &[u8]) -> bool {
-        let mut mode = self.current();
-        match &*mode {
+        let mut st = self.current();
+        match &st.mode {
             Mode::Once(FaultKind::CompressedEcKey, Some(hash), _) => {
                 if rp_id_hash != hash.as_slice() {
                     return false;
                 }
-                *mode = Mode::Der;
+                st.mode = Mode::Der;
                 true
             }
             Mode::Once(FaultKind::CompressedEcKey, None, _) => {
-                *mode = Mode::Der;
+                st.mode = Mode::Der;
                 true
             }
             Mode::All(FaultKind::CompressedEcKey) => true,
@@ -213,8 +464,8 @@ impl SignatureTest {
     }
 
     pub fn encode(&self, alg: i64, assertion_rp: Option<&[u8]>, mut sig: Vec<u8>) -> Vec<u8> {
-        let mut mode = self.current();
-        let fault = match &*mode {
+        let mut st = self.current();
+        let fault = match &st.mode {
             Mode::Der => return sig,
             Mode::Once(fault, Some(hash), _) => {
                 if assertion_rp != Some(hash.as_slice()) {
@@ -240,8 +491,8 @@ impl SignatureTest {
             return sig;
         };
         sig = out;
-        if matches!(*mode, Mode::Once(..)) {
-            *mode = Mode::Der;
+        if matches!(st.mode, Mode::Once(..)) {
+            st.mode = Mode::Der;
         }
         sig
     }
@@ -407,21 +658,19 @@ pub(crate) fn apply_fault(fault: FaultKind, alg: i64, bytes: &[u8]) -> Option<Ve
                 Some(vec![0x00])
             }
         }
-        FaultKind::UpFalse
-        | FaultKind::CompressedEcKey
-        | FaultKind::AssertBe0Bs1
-        | FaultKind::AssertBe1Bs0
-        | FaultKind::AssertBe1Bs1
-        | FaultKind::AssertBe0Bs0
-        | FaultKind::RegBe1Bs0
-        | FaultKind::RegBe1Bs1
-        | FaultKind::RegBe0Bs1 => None,
+        _ => None,
     }
 }
 
-fn apply_backup_flags(fault: FaultKind, is_assertion: bool, flags: u8) -> Option<u8> {
+fn apply_auth_data_flags(fault: FaultKind, is_assertion: bool, flags: u8) -> Option<u8> {
     match fault {
         FaultKind::UpFalse => Some(flags & !0x01),
+        FaultKind::UvFalse => Some(flags & !0x04),
+        FaultKind::RegUvFalse if !is_assertion => Some(flags & !0x04),
+        FaultKind::AssertUvFalse if is_assertion => Some(flags & !0x04),
+        FaultKind::RegAt0WithCredData if !is_assertion => Some(flags & !0x40),
+        FaultKind::RegEd1MissingExt if !is_assertion => Some(flags | 0x80),
+        FaultKind::AssertEd1MissingExt if is_assertion => Some(flags | 0x80),
         FaultKind::AssertBe0Bs1 if is_assertion => Some((flags & !0x18) | 0x10),
         FaultKind::AssertBe1Bs0 if is_assertion => Some((flags & !0x18) | 0x08),
         FaultKind::AssertBe1Bs1 if is_assertion => Some((flags & !0x18) | 0x18),
@@ -430,6 +679,88 @@ fn apply_backup_flags(fault: FaultKind, is_assertion: bool, flags: u8) -> Option
         FaultKind::RegBe1Bs1 if !is_assertion => Some((flags & !0x18) | 0x18),
         FaultKind::RegBe0Bs1 if !is_assertion => Some((flags & !0x18) | 0x10),
         _ => None,
+    }
+}
+
+fn apply_sign_count(
+    fault: FaultKind,
+    is_assertion: bool,
+    prev: Option<u32>,
+    current: u32,
+) -> Option<(u32, bool)> {
+    match fault {
+        FaultKind::CounterRollback if is_assertion => {
+            let v = prev
+                .map(|p| if p > 1 { p - 1 } else { 0 })
+                .unwrap_or_else(|| current.saturating_sub(5).max(1));
+            Some((v, false))
+        }
+        FaultKind::CounterEqual if is_assertion => {
+            let v = prev
+                .filter(|&p| p > 0)
+                .unwrap_or_else(|| current.saturating_sub(1).max(1));
+            Some((v, false))
+        }
+        FaultKind::CounterZero if is_assertion => Some((0, false)),
+        FaultKind::RegCounterHigh if !is_assertion => {
+            let v = if current < 100 {
+                100
+            } else {
+                current.saturating_add(100)
+            };
+            Some((v, true))
+        }
+        FaultKind::RegCounterZero if !is_assertion => Some((0, true)),
+        _ => None,
+    }
+}
+
+fn apply_auth_data_mutation(
+    fault: FaultKind,
+    is_assertion: bool,
+    auth_data: &mut Vec<u8>,
+) -> bool {
+    match fault {
+        FaultKind::RegTrailingAuthData if !is_assertion => {
+            auth_data.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            true
+        }
+        FaultKind::AssertTrailingAuthData if is_assertion => {
+            auth_data.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            true
+        }
+        FaultKind::AssertOversizedEd1 if is_assertion => {
+            if auth_data.len() >= 37 && (auth_data[32] & 0x80) == 0 {
+                auth_data[32] |= 0x80;
+                let mut ext = Vec::new();
+                let map = sk_cbor::Value::map(vec![(
+                    sk_cbor::Value::text_string("pad".to_owned()),
+                    sk_cbor::Value::byte_string(vec![0x41; 200]),
+                )]);
+                if sk_cbor::write(map, &mut ext).is_ok() {
+                    auth_data.extend_from_slice(&ext);
+                    return true;
+                }
+            }
+            false
+        }
+        FaultKind::RegBadRpIdHash if !is_assertion => {
+            if let Some(first) = auth_data.first_mut() {
+                *first ^= 0x01;
+                true
+            } else {
+                false
+            }
+        }
+        FaultKind::AssertBadRpIdHash if is_assertion => {
+            if let Some(first) = auth_data.first_mut() {
+                *first ^= 0x01;
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
 }
 
@@ -499,7 +830,10 @@ mod tests {
             );
         });
         assert_eq!(test.status(), "der");
-        *test.current() = Mode::Once(FaultKind::Raw, Some(rp.into()), Instant::now());
+        *test.current() = SigTestState {
+            mode: Mode::Once(FaultKind::Raw, Some(rp.into()), Instant::now()),
+            last_sign_count: Vec::new(),
+        };
         assert_eq!(test.encode(-7, Some(&rp), DER.to_vec()), DER);
         assert_eq!(test.status(), "der");
     }
@@ -715,6 +1049,146 @@ mod tests {
             assert_eq!(test.auth_data_flags(true, Some(&rp), 0x01), 0x01);
             assert_eq!(test.auth_data_flags(false, Some(&rp), 0x41), 0x41 | expected_bits);
             assert_eq!(test.status(), format!("{fault}_all"));
+        }
+
+        assert!(test.set("/api/signature-test?mode=der", None));
+        assert_eq!(test.status(), "der");
+    }
+
+    #[test]
+    fn flags_sign_count_auth_data_and_negative_x509_modes() {
+        let test = SignatureTest::default();
+        let rp: [u8; 32] = Sha256::digest("batch1.example").into();
+        let other_rp: [u8; 32] = Sha256::digest("other.example").into();
+
+        // UV / AT / ED flag faults (stage-scoped)
+        assert!(test.set("/api/signature-test?mode=once&fault=uv_false", None));
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x01);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_uv_false", None));
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x05);
+        assert_eq!(test.status(), "reg_uv_false_once");
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x41);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=assert_uv_false", None));
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x45);
+        assert_eq!(test.status(), "assert_uv_false_once");
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x01);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_at0_with_cred_data", None));
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x45), 0x45);
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x05);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_ed1_missing_ext", None));
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x05);
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0xC5);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=assert_ed1_missing_ext", None));
+        assert_eq!(test.auth_data_flags(false, Some(&rp), 0x45), 0x45);
+        assert_eq!(test.auth_data_flags(true, Some(&rp), 0x05), 0x85);
+        assert_eq!(test.status(), "der");
+
+        // authData mutations
+        let base_ad = vec![0x11; 37];
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_trailing_authdata", None));
+        assert_eq!(test.auth_data(true, Some(&rp), base_ad.clone()).len(), 37);
+        let mut reg_t = test.auth_data(false, Some(&rp), base_ad.clone());
+        assert_eq!(reg_t.len(), 41);
+        assert_eq!(&reg_t[37..], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=assert_trailing_authdata", None));
+        assert_eq!(test.auth_data(false, Some(&rp), base_ad.clone()).len(), 37);
+        reg_t = test.auth_data(true, Some(&rp), base_ad.clone());
+        assert_eq!(&reg_t[37..], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=assert_oversized_ed1", None));
+        let mut ed_ad = vec![0x22; 32];
+        ed_ad.push(0x05);
+        ed_ad.extend_from_slice(&[0, 0, 0, 1]);
+        let mut_ed = test.auth_data(true, Some(&rp), ed_ad);
+        assert_eq!(mut_ed[32] & 0x80, 0x80);
+        assert!(mut_ed.len() > 240);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_bad_rpid_hash", None));
+        assert_eq!(test.auth_data(true, Some(&rp), base_ad.clone())[0], 0x11);
+        assert_eq!(test.auth_data(false, Some(&rp), base_ad.clone())[0], 0x10);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=assert_bad_rpid_hash", None));
+        assert_eq!(test.auth_data(false, Some(&rp), base_ad.clone())[0], 0x11);
+        assert_eq!(test.auth_data(true, Some(&rp), base_ad.clone())[0], 0x10);
+        assert_eq!(test.status(), "der");
+
+        // signCount overrides with per-RP tracking
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_counter_high", None));
+        assert_eq!(test.sign_count(true, Some(&rp), 5), 5);
+        assert_eq!(test.status(), "reg_counter_high_once");
+        assert_eq!(test.sign_count(false, Some(&rp), 5), 100);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=counter_rollback", None));
+        assert_eq!(test.sign_count(false, Some(&rp), 10), 10);
+        assert_eq!(test.sign_count(true, Some(&rp), 10), 9); // prev=10 -> 9
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=counter_equal", None));
+        assert_eq!(test.sign_count(true, Some(&rp), 12), 10); // prev=10 preserved
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=counter_zero", None));
+        assert_eq!(test.sign_count(true, Some(&rp), 15), 0);
+        assert_eq!(test.status(), "der");
+
+        assert!(test.set("/api/signature-test?mode=once&fault=reg_counter_zero", None));
+        assert_eq!(test.sign_count(false, Some(&rp), 20), 0);
+        assert_eq!(test.status(), "der");
+
+        // Negative X.509 / enterprise cert profiles (all 21 parse, RP-scope, Once consume)
+        for name in [
+            "x509_expired_leaf",
+            "x509_future_leaf",
+            "x509_expired_inter",
+            "x509_misordered_chain",
+            "x509_root_in_x5c",
+            "x509_untrusted_root",
+            "x509_leaf_ca_true",
+            "x509_leaf_missing_bc",
+            "x509_inter_ca_false",
+            "x509_inter_no_keycertsign",
+            "x509_pathlen_exceeded",
+            "x509_leaf_bad_ou",
+            "x509_leaf_aaguid_mismatch",
+            "x509_spoofed_issuer_dn",
+            "x509_duplicated_cert",
+            "x509_ssrf_canary",
+            "x509_sernum_direct",
+            "x509_sernum_enterprise_ou",
+            "x509_sernum_critical",
+            "x509_sernum_empty",
+            "x509_sernum_bad_type",
+        ] {
+            assert!(
+                test.set(&format!("/api/signature-test?mode=once&fault={name}"), Some("batch1.example")),
+                "failed to arm {name}"
+            );
+            assert_eq!(test.status(), format!("{name}_once"));
+            assert!(test.negative_x509(&other_rp).is_none());
+            assert_eq!(test.status(), format!("{name}_once"));
+            assert!(test.negative_x509(&rp).is_some());
+            assert_eq!(test.status(), "der");
+
+            assert!(test.set(&format!("/api/signature-test?mode=all&fault={name}"), None));
+            assert_eq!(test.status(), format!("{name}_all"));
+            assert!(test.negative_x509(&rp).is_some());
+            assert!(test.negative_x509(&other_rp).is_some());
         }
 
         assert!(test.set("/api/signature-test?mode=der", None));

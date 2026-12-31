@@ -1955,3 +1955,279 @@ fn dashboard_composite_half_corrupt_and_up_false_negative_tests() {
     rig.control.shutdown.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+#[test]
+fn dashboard_batch1_flags_authdata_signcount_and_negative_x509() {
+    use der::{AnyRef, Decode, Reader, SliceReader, Tag, Tagged};
+    use opensk::api::persist::{Attestation, AttestationId, Persist};
+    use p256::ecdsa::{
+        DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+    };
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let rig = TestRig::new(UpMode::Auto);
+    let batch_sentinel = vec![0xde, 0xad, 0x01, 0x02];
+    let (u2f_att_ckey, _) = fidont_pi::attestation::generate_negative_packed_attestation(
+        fidont_pi::attestation::NegativeX509Kind::ExpiredLeaf,
+        &[0; 16],
+    );
+    rig.ctap
+        .lock()
+        .unwrap()
+        .env()
+        .set_attestation(
+            AttestationId::Batch,
+            Some(&Attestation {
+                wrapped_private_key: u2f_att_ckey,
+                certificate: batch_sentinel.clone(),
+            }),
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = fidont_pi::control::serve_dashboard(listener, rig.control.clone()).unwrap();
+    let intent = "X-FIDOnt-Test: signature\r\n";
+
+    let post = |query: &str, expected: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        write!(
+            socket,
+            "POST /api/signature-test?{query} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\n{intent}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(expected), "{response}");
+    };
+
+    let parse_mc = |resp: &[u8]| -> (String, Vec<u8>, Vec<u8>, Option<Vec<Vec<u8>>>) {
+        assert_eq!(resp[0], 0);
+        let fields = extract_map(opensk::ctap::cbor_read(&resp[1..]).unwrap()).unwrap();
+        let fmt = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(1))
+            .unwrap()
+            .1
+            .clone()
+            .extract_text_string()
+            .unwrap();
+        let auth_data = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(2))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let att_stmt = extract_map(
+            fields
+                .iter()
+                .find(|(k, _)| *k == cbor_int!(3))
+                .unwrap()
+                .1
+                .clone(),
+        )
+        .unwrap();
+        let sig = att_stmt
+            .iter()
+            .find(|(k, _)| *k == cbor_text!("sig"))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let x5c = att_stmt
+            .iter()
+            .find(|(k, _)| *k == cbor_text!("x5c"))
+            .map(|(_, v)| {
+                v.clone()
+                    .extract_array()
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| extract_byte_string(c).unwrap())
+                    .collect()
+            });
+        (fmt, auth_data, sig, x5c)
+    };
+
+    let parse_ga = |resp: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(resp[0], 0);
+        let fields = extract_map(opensk::ctap::cbor_read(&resp[1..]).unwrap()).unwrap();
+        let auth_data = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(2))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let sig = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(3))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        (auth_data, sig)
+    };
+
+    let leaf_vk_from_der = |leaf: &[u8]| -> P256Vk {
+        let outer = AnyRef::from_der(leaf).unwrap();
+        let mut top = SliceReader::new(outer.value()).unwrap();
+        let tbs: AnyRef = top.decode().unwrap();
+        let mut body = SliceReader::new(tbs.value()).unwrap();
+        if matches!(Tag::peek(&body).unwrap(), Tag::ContextSpecific { .. }) {
+            body.decode::<AnyRef>().unwrap();
+        }
+        for _ in 0..5 {
+            body.decode::<AnyRef>().unwrap();
+        }
+        let spki: AnyRef = body.decode().unwrap();
+        let mut sr = SliceReader::new(spki.value()).unwrap();
+        sr.decode::<AnyRef>().unwrap();
+        let pk_bs: AnyRef = sr.decode().unwrap();
+        pk_bs.tag().assert_eq(Tag::BitString).unwrap();
+        P256Vk::from_sec1_bytes(&pk_bs.value()[1..]).unwrap()
+    };
+
+    let rp = "batch1.example";
+    let mc_cdh: [u8; 32] = Sha256::digest(rp.as_bytes()).into();
+    let ga_cdh: [u8; 32] = Sha256::digest(b"assertion-challenge").into();
+
+    // 1. Flag faults: reg_uv_false, assert_uv_false, reg_at0_with_cred_data, reg/assert_ed1_missing_ext
+    post("mode=once&fault=reg_uv_false", "HTTP/1.1 200");
+    let mc_uv0 = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7));
+    let (_, ad_uv0, _, _) = parse_mc(&mc_uv0);
+    assert_eq!(ad_uv0[32] & 0x04, 0x00);
+    let cred_id = extract_cred_id(&mc_uv0[1..]);
+    let cred_len = u16::from_be_bytes([ad_uv0[53], ad_uv0[54]]) as usize;
+    let pk_map = extract_map(opensk::ctap::cbor_read(&ad_uv0[55 + cred_len..]).unwrap()).unwrap();
+    let x = extract_byte_string(
+        pk_map.iter().find(|(k, _)| *k == cbor_int!(-2)).unwrap().1.clone(),
+    )
+    .unwrap();
+    let y = extract_byte_string(
+        pk_map.iter().find(|(k, _)| *k == cbor_int!(-3)).unwrap().1.clone(),
+    )
+    .unwrap();
+    let mut sec1 = vec![0x04];
+    sec1.extend_from_slice(&x);
+    sec1.extend_from_slice(&y);
+    let cred_vk = P256Vk::from_sec1_bytes(&sec1).unwrap();
+    let ga_cmd = build_get_assertion(rp, &cred_id);
+
+    post("mode=once&fault=assert_uv_false", "HTTP/1.1 200");
+    let (ga_ad, ga_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    assert_eq!(ga_ad[32] & 0x04, 0x00);
+    let mut m = ga_ad;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_sig).unwrap()).unwrap();
+
+    post("mode=once&fault=reg_at0_with_cred_data", "HTTP/1.1 200");
+    let (_, ad_at0, _, _) = parse_mc(&hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7)));
+    assert_eq!(ad_at0[32] & 0x40, 0x00);
+    assert!(ad_at0.len() > 55);
+
+    post("mode=once&fault=reg_ed1_missing_ext", "HTTP/1.1 200");
+    let (_, ad_red, _, _) = parse_mc(&hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7)));
+    assert_eq!(ad_red[32] & 0x80, 0x80);
+
+    post("mode=once&fault=assert_ed1_missing_ext", "HTTP/1.1 200");
+    let (ga_ed, ga_ed_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    assert_eq!(ga_ed[32] & 0x80, 0x80);
+    assert_eq!(ga_ed.len(), 37);
+    let mut m = ga_ed;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_ed_sig).unwrap()).unwrap();
+
+    // 2. authData mutations: trailing bytes, oversized ED=1 (>200 B), bad rpIdHash
+    post("mode=once&fault=reg_trailing_authdata", "HTTP/1.1 200");
+    let (_, ad_rt, _, _) = parse_mc(&hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7)));
+    assert!(ad_rt.ends_with(&[0xde, 0xad, 0xbe, 0xef]));
+
+    post("mode=once&fault=assert_trailing_authdata", "HTTP/1.1 200");
+    let (ga_tr, ga_tr_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    assert_eq!(ga_tr.len(), 41);
+    assert!(ga_tr.ends_with(&[0xde, 0xad, 0xbe, 0xef]));
+    let mut m = ga_tr;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_tr_sig).unwrap()).unwrap();
+
+    post("mode=once&fault=assert_oversized_ed1", "HTTP/1.1 200");
+    let (ga_ov, ga_ov_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    assert_eq!(ga_ov[32] & 0x80, 0x80);
+    assert!(ga_ov.len() > 240);
+    let mut m = ga_ov;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_ov_sig).unwrap()).unwrap();
+
+    post("mode=once&fault=assert_bad_rpid_hash", "HTTP/1.1 200");
+    let expected_rph: [u8; 32] = Sha256::digest(rp.as_bytes()).into();
+    let (ga_bh, ga_bh_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    assert_eq!(ga_bh[0], expected_rph[0] ^ 0x01);
+    let mut m = ga_bh;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_bh_sig).unwrap()).unwrap();
+
+    // 3. signCount overrides: reg_counter_high -> rollback, equal, zero; reg_counter_zero -> 0
+    post("mode=once&fault=reg_counter_high", "HTTP/1.1 200");
+    let (_, ad_hi, _, _) = parse_mc(&hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7)));
+    let reg_sc = u32::from_be_bytes(ad_hi[33..37].try_into().unwrap());
+    assert!(reg_sc >= 100, "reg_sc={reg_sc}");
+
+    post("mode=once&fault=counter_rollback", "HTTP/1.1 200");
+    let (ga_rb, ga_rb_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    let rb_sc = u32::from_be_bytes(ga_rb[33..37].try_into().unwrap());
+    assert!(rb_sc < reg_sc, "rb_sc={rb_sc} must be < reg_sc={reg_sc}");
+    let mut m = ga_rb;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_rb_sig).unwrap()).unwrap();
+
+    post("mode=once&fault=counter_equal", "HTTP/1.1 200");
+    let (ga_eq, ga_eq_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    let eq_sc = u32::from_be_bytes(ga_eq[33..37].try_into().unwrap());
+    assert_eq!(eq_sc, reg_sc);
+    let mut m = ga_eq;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_eq_sig).unwrap()).unwrap();
+
+    post("mode=once&fault=counter_zero", "HTTP/1.1 200");
+    let (ga_z, ga_z_sig) = parse_ga(&hid_cbor(&mut rig.ctap.lock().unwrap(), &ga_cmd));
+    assert_eq!(u32::from_be_bytes(ga_z[33..37].try_into().unwrap()), 0);
+    let mut m = ga_z;
+    m.extend_from_slice(&ga_cdh);
+    cred_vk.verify(&m, &P256DerSig::from_bytes(&ga_z_sig).unwrap()).unwrap();
+
+    post("mode=once&fault=reg_counter_zero", "HTTP/1.1 200");
+    let (_, ad_z, _, _) = parse_mc(&hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7)));
+    assert_eq!(u32::from_be_bytes(ad_z[33..37].try_into().unwrap()), 0);
+
+    // 4. Negative X.509 & enterprise certs (volatile, valid packed sig, persistent Batch untouched)
+    for (fault, expected_len) in [
+        ("x509_expired_leaf", 1usize),
+        ("x509_expired_inter", 2),
+        ("x509_pathlen_exceeded", 3),
+        ("x509_root_in_x5c", 2),
+        ("x509_sernum_direct", 1),
+        ("x509_sernum_bad_type", 1),
+        ("x509_ssrf_canary", 1),
+    ] {
+        post(&format!("mode=once&fault={fault}"), "HTTP/1.1 200");
+        let mc_x = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7));
+        let (fmt, ad, sig, x5c) = parse_mc(&mc_x);
+        assert_eq!(fmt, "packed", "{fault}");
+        let chain = x5c.expect("expected x5c");
+        assert_eq!(chain.len(), expected_len, "{fault} chain len");
+        let vk = leaf_vk_from_der(&chain[0]);
+        let mut msg = ad;
+        msg.extend_from_slice(&mc_cdh);
+        vk.verify(&msg, &P256DerSig::from_bytes(&sig).unwrap())
+            .unwrap_or_else(|e| panic!("{fault} packed sig failed: {e}"));
+        assert_eq!(rig.control.signature_test.status(), "der");
+    }
+
+    let stored = rig
+        .ctap
+        .lock()
+        .unwrap()
+        .env()
+        .get_attestation(AttestationId::Batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.certificate, batch_sentinel);
+
+    rig.control.shutdown.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}

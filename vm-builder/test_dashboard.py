@@ -107,7 +107,33 @@ async function run() {
   check(rows()===1 && !el('credList').textContent.includes(name),'refresh after deletion');
   check(el('batchSettings').contains(el('pqDefault')) && el('batchSettings').contains(el('selBatchKey')),'batch settings');
   check(el('enterpriseSettings').contains(el('enterpriseEnabled')) && el('enterpriseSettings').contains(el('enterpriseTrust')),'enterprise settings');
-  check(el('metadataSettings').querySelectorAll('a').length===2,'metadata controls');
+  check(el('metadataSettings').querySelectorAll('a').length===3 && Boolean(el('metadataSettings').querySelector('a[href="/api/metadata/u2f?download=1"]')),'metadata controls');
+  {
+    const faultOpts = Array.from(el('selSigFault').options).map(o => o.value).filter(v => v !== 'der');
+    check(faultOpts.length > 0 && faultOpts.every(v => (v.endsWith('_once') || v.endsWith('_all')) && Boolean(SIG_FAULT_LABELS[v])),'fault dropdown options and labels');
+    const faultReqs = [];
+    window.fetch = async (url, opts) => {
+      faultReqs.push([url, opts]);
+      return result({ok:true});
+    };
+    const cases = [
+      ['uv_false_once', '/api/signature-test?mode=once&fault=uv_false', 'INVALID (Negative Test)'],
+      ['counter_rollback_once', '/api/signature-test?mode=once&fault=counter_rollback', 'SIGN COUNT TEST'],
+      ['x509_expired_leaf_once', '/api/signature-test?mode=once&fault=x509_expired_leaf', 'NEGATIVE X.509 (Negative Test)'],
+      ['assert_oversized_ed1_once', '/api/signature-test?mode=once&fault=assert_oversized_ed1', 'INTEROP TEST'],
+    ];
+    for (const [mode, expectedUrl, expectedWarn] of cases) {
+      await setAssertionSigFault(mode);
+      const [u, o] = faultReqs.pop();
+      check(u===expectedUrl && o.method==='POST' && o.headers['X-FIDOnt-Test']==='signature','fault post '+mode);
+      check(el('selSigFault').value===mode && !el('sigBanner').hidden && el('sigWarning').textContent===SIG_FAULT_LABELS[mode],'fault banner '+mode);
+      check(el('sigFaultWarn').style.display==='inline-block' && el('sigFaultWarn').textContent===expectedWarn,'fault badge '+mode);
+    }
+    await setAssertionSigFault('der');
+    const [du, do_] = faultReqs.pop();
+    check(du==='/api/signature-test?mode=der' && do_.method==='POST' && do_.headers['X-FIDOnt-Test']==='signature','fault reset');
+    check(el('selSigFault').value==='der' && el('sigBanner').hidden && el('sigFaultWarn').style.display==='none','fault reset ui');
+  }
   check(el('btnConfMode').textContent.includes('external') && el('testPanel').textContent.includes('external test mode off'),'separate testing modes');
   let requests=[], downloads=[];
   const row={runner:'reference',id:'<b>info.hid</b>',status:'passed',ms:17};

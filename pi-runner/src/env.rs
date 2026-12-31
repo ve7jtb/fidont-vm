@@ -1000,9 +1000,7 @@ impl Env for PiEnv {
             .control
             .signature_test
             .auth_data_flags(is_assertion, rp_id_hash, flags);
-        if (before_status.starts_with("assert_be") && is_assertion)
-            || (before_status.starts_with("reg_be") && !is_assertion)
-        {
+        if next != flags {
             let stage = if is_assertion {
                 "GetAssertion"
             } else {
@@ -1010,11 +1008,85 @@ impl Env for PiEnv {
             };
             let be = usize::from((next & 0x08) != 0);
             let bs = usize::from((next & 0x10) != 0);
+            if before_status.starts_with("assert_be") || before_status.starts_with("reg_be") {
+                self.control.record_event(&format!(
+                    "BACKUP FLAG MUTATION (Negative Test): {stage} authData flags 0x{flags:02x} -> 0x{next:02x} (BE={be}, BS={bs}, mode={before_status})"
+                ));
+            } else {
+                self.control.record_event(&format!(
+                    "AUTH DATA FLAG MUTATION (Negative Test): {stage} authData flags 0x{flags:02x} -> 0x{next:02x} (mode={before_status})"
+                ));
+            }
+        }
+        next
+    }
+
+    fn response_sign_count(
+        &self,
+        is_assertion: bool,
+        rp_id_hash: Option<&[u8]>,
+        sign_count: u32,
+    ) -> u32 {
+        let before_status = self.control.signature_test.status();
+        let next = self
+            .control
+            .signature_test
+            .sign_count(is_assertion, rp_id_hash, sign_count);
+        if next != sign_count || before_status.contains("counter_") {
+            let stage = if is_assertion {
+                "GetAssertion"
+            } else {
+                "MakeCredential"
+            };
+            if before_status.contains("counter_") {
+                self.control.record_event(&format!(
+                    "SIGN COUNT OVERRIDE (Negative Test): {stage} signCount {sign_count} -> {next} (mode={before_status})"
+                ));
+            }
+        }
+        next
+    }
+
+    fn response_auth_data(
+        &self,
+        is_assertion: bool,
+        rp_id_hash: Option<&[u8]>,
+        auth_data: Vec<u8>,
+    ) -> Vec<u8> {
+        let before_status = self.control.signature_test.status();
+        let before_len = auth_data.len();
+        let before_b0 = auth_data.first().copied();
+        let next = self
+            .control
+            .signature_test
+            .auth_data(is_assertion, rp_id_hash, auth_data);
+        if next.len() != before_len || next.first().copied() != before_b0 {
+            let stage = if is_assertion {
+                "GetAssertion"
+            } else {
+                "MakeCredential"
+            };
             self.control.record_event(&format!(
-                "BACKUP FLAG MUTATION (Negative Test): {stage} authData flags 0x{flags:02x} -> 0x{next:02x} (BE={be}, BS={bs}, mode={before_status})"
+                "AUTH DATA MUTATION (Negative Test): {stage} authData {before_len} B -> {} B (mode={before_status})",
+                next.len()
             ));
         }
         next
+    }
+
+    fn negative_packed_attestation(
+        &self,
+        rp_id_hash: &[u8],
+    ) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+        let before_status = self.control.signature_test.status();
+        let kind = self.control.signature_test.negative_x509(rp_id_hash)?;
+        let aaguid = self.aaguid().ok()?;
+        self.control.record_event(&format!(
+            "NEGATIVE X.509 ATTESTATION (Negative Test): MakeCredential fmt=packed profile={kind:?} (mode={before_status})"
+        ));
+        Some(crate::attestation::generate_negative_packed_attestation(
+            kind, &aaguid,
+        ))
     }
 
     fn compress_ec_credential_public_key(&self, algorithm: i64, rp_id_hash: &[u8]) -> bool {

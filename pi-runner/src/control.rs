@@ -2409,6 +2409,24 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
                 control.record_event(&format!(
                     "BACKUP FLAG MUTATION (Negative Test): BE/BS authData flag override armed ({st})"
                 ));
+            } else if st.starts_with("x509_") {
+                control.record_event(&format!(
+                    "NEGATIVE X.509 ATTESTATION (Negative Test): Packed certificate profile armed ({st})"
+                ));
+            } else if st.contains("counter_") {
+                control.record_event(&format!(
+                    "SIGN COUNT OVERRIDE (Negative Test): Counter fault armed ({st})"
+                ));
+            } else if st.contains("uv_false")
+                || st.starts_with("reg_at0_")
+                || st.contains("ed1_missing_ext")
+                || st.contains("trailing_authdata")
+                || st.starts_with("assert_oversized_ed1")
+                || st.contains("bad_rpid_hash")
+            {
+                control.record_event(&format!(
+                    "AUTH DATA MUTATION (Negative Test): authData/flag fault armed ({st})"
+                ));
             } else {
                 control.record_event(&format!("Assertion signature fault armed: {st} (INVALID — negative testing)"));
             }
@@ -3610,6 +3628,86 @@ const INDEX_HTML: &str = r#"<!doctype html>
           <optgroup label="Invalid AuthData Flags (Negative Testing)">
             <option value="up_false_once">UP = false — next ceremony (INVALID)</option>
             <option value="up_false_all">UP = false — all ceremonies (INVALID)</option>
+            <option value="uv_false_once">UV = false — next ceremony (INVALID)</option>
+            <option value="uv_false_all">UV = false — all ceremonies (INVALID)</option>
+            <option value="reg_uv_false_once">UV = false — next MakeCredential (INVALID)</option>
+            <option value="reg_uv_false_all">UV = false — all MakeCredentials (INVALID)</option>
+            <option value="assert_uv_false_once">UV = false — next GetAssertion (INVALID)</option>
+            <option value="assert_uv_false_all">UV = false — all GetAssertions (INVALID)</option>
+            <option value="reg_at0_with_cred_data_once">AT = 0 with credData — next MakeCredential (INVALID)</option>
+            <option value="reg_at0_with_cred_data_all">AT = 0 with credData — all MakeCredentials (INVALID)</option>
+            <option value="reg_ed1_missing_ext_once">ED = 1 missing ext — next MakeCredential (INVALID)</option>
+            <option value="reg_ed1_missing_ext_all">ED = 1 missing ext — all MakeCredentials (INVALID)</option>
+            <option value="assert_ed1_missing_ext_once">ED = 1 missing ext — next GetAssertion (INVALID)</option>
+            <option value="assert_ed1_missing_ext_all">ED = 1 missing ext — all GetAssertions (INVALID)</option>
+          </optgroup>
+          <optgroup label="AuthData Framing &amp; rpIdHash (Negative / Interop)">
+            <option value="reg_trailing_authdata_once">Trailing authData bytes — next MakeCredential (INVALID)</option>
+            <option value="reg_trailing_authdata_all">Trailing authData bytes — all MakeCredentials (INVALID)</option>
+            <option value="assert_trailing_authdata_once">Trailing authData bytes — next GetAssertion (INVALID)</option>
+            <option value="assert_trailing_authdata_all">Trailing authData bytes — all GetAssertions (INVALID)</option>
+            <option value="assert_oversized_ed1_once">Oversized ED=1 ext (200 B) — next GetAssertion (INTEROP)</option>
+            <option value="assert_oversized_ed1_all">Oversized ED=1 ext (200 B) — all GetAssertions (INTEROP)</option>
+            <option value="reg_bad_rpid_hash_once">Bad rpIdHash — next MakeCredential (INVALID)</option>
+            <option value="reg_bad_rpid_hash_all">Bad rpIdHash — all MakeCredentials (INVALID)</option>
+            <option value="assert_bad_rpid_hash_once">Bad rpIdHash — next GetAssertion (INVALID)</option>
+            <option value="assert_bad_rpid_hash_all">Bad rpIdHash — all GetAssertions (INVALID)</option>
+          </optgroup>
+          <optgroup label="Signature Counter Overrides (Negative / Clone Testing)">
+            <option value="reg_counter_high_once">Reg signCount +100 — next MakeCredential</option>
+            <option value="reg_counter_high_all">Reg signCount +100 — all MakeCredentials</option>
+            <option value="reg_counter_zero_once">Reg signCount = 0 — next MakeCredential</option>
+            <option value="reg_counter_zero_all">Reg signCount = 0 — all MakeCredentials</option>
+            <option value="counter_rollback_once">Assert signCount rollback — next GetAssertion (INVALID)</option>
+            <option value="counter_rollback_all">Assert signCount rollback — all GetAssertions (INVALID)</option>
+            <option value="counter_equal_once">Assert signCount equal non-zero — next GetAssertion (INVALID)</option>
+            <option value="counter_equal_all">Assert signCount equal non-zero — all GetAssertions (INVALID)</option>
+            <option value="counter_zero_once">Assert signCount = 0 — next GetAssertion</option>
+            <option value="counter_zero_all">Assert signCount = 0 — all GetAssertions</option>
+          </optgroup>
+          <optgroup label="Negative X.509 &amp; Enterprise Attestation (MakeCredential)">
+            <option value="x509_expired_leaf_once">X.509 expired leaf — next reg (INVALID)</option>
+            <option value="x509_expired_leaf_all">X.509 expired leaf — all regs (INVALID)</option>
+            <option value="x509_future_leaf_once">X.509 not-yet-valid leaf — next reg (INVALID)</option>
+            <option value="x509_future_leaf_all">X.509 not-yet-valid leaf — all regs (INVALID)</option>
+            <option value="x509_expired_inter_once">X.509 expired intermediate — next reg (INVALID)</option>
+            <option value="x509_expired_inter_all">X.509 expired intermediate — all regs (INVALID)</option>
+            <option value="x509_misordered_chain_once">X.509 reversed [inter, leaf] — next reg (INVALID)</option>
+            <option value="x509_misordered_chain_all">X.509 reversed [inter, leaf] — all regs (INVALID)</option>
+            <option value="x509_root_in_x5c_once">X.509 root in x5c [leaf, root] — next reg (INFO)</option>
+            <option value="x509_root_in_x5c_all">X.509 root in x5c [leaf, root] — all regs (INFO)</option>
+            <option value="x509_untrusted_root_once">X.509 untrusted rogue root — next reg (INVALID)</option>
+            <option value="x509_untrusted_root_all">X.509 untrusted rogue root — all regs (INVALID)</option>
+            <option value="x509_leaf_ca_true_once">X.509 leaf CA=TRUE — next reg (INVALID)</option>
+            <option value="x509_leaf_ca_true_all">X.509 leaf CA=TRUE — all regs (INVALID)</option>
+            <option value="x509_leaf_missing_bc_once">X.509 leaf missing BasicConstraints — next reg (INVALID)</option>
+            <option value="x509_leaf_missing_bc_all">X.509 leaf missing BasicConstraints — all regs (INVALID)</option>
+            <option value="x509_inter_ca_false_once">X.509 intermediate CA=FALSE — next reg (INVALID)</option>
+            <option value="x509_inter_ca_false_all">X.509 intermediate CA=FALSE — all regs (INVALID)</option>
+            <option value="x509_inter_no_keycertsign_once">X.509 intermediate no keyCertSign — next reg (INVALID)</option>
+            <option value="x509_inter_no_keycertsign_all">X.509 intermediate no keyCertSign — all regs (INVALID)</option>
+            <option value="x509_pathlen_exceeded_once">X.509 pathLen=0 exceeded — next reg (INVALID)</option>
+            <option value="x509_pathlen_exceeded_all">X.509 pathLen=0 exceeded — all regs (INVALID)</option>
+            <option value="x509_leaf_bad_ou_once">X.509 bad packed OU — next reg (INVALID)</option>
+            <option value="x509_leaf_bad_ou_all">X.509 bad packed OU — all regs (INVALID)</option>
+            <option value="x509_leaf_aaguid_mismatch_once">X.509 AAGUID OID mismatch — next reg (INVALID)</option>
+            <option value="x509_leaf_aaguid_mismatch_all">X.509 AAGUID OID mismatch — all regs (INVALID)</option>
+            <option value="x509_spoofed_issuer_dn_once">X.509 spoofed Issuer DN — next reg (INVALID)</option>
+            <option value="x509_spoofed_issuer_dn_all">X.509 spoofed Issuer DN — all regs (INVALID)</option>
+            <option value="x509_duplicated_cert_once">X.509 duplicated [rogue, rogue] — next reg (INVALID)</option>
+            <option value="x509_duplicated_cert_all">X.509 duplicated [rogue, rogue] — all regs (INVALID)</option>
+            <option value="x509_ssrf_canary_once">X.509 loopback CDP/AIA SSRF canary — next reg (INVALID)</option>
+            <option value="x509_ssrf_canary_all">X.509 loopback CDP/AIA SSRF canary — all regs (INVALID)</option>
+            <option value="x509_sernum_direct_once">Enterprise serial (.2) on direct — next reg (INVALID)</option>
+            <option value="x509_sernum_direct_all">Enterprise serial (.2) on direct — all regs (INVALID)</option>
+            <option value="x509_sernum_enterprise_ou_once">Enterprise serial (.2) OU=Enterprise — next reg (STRICT)</option>
+            <option value="x509_sernum_enterprise_ou_all">Enterprise serial (.2) OU=Enterprise — all regs (STRICT)</option>
+            <option value="x509_sernum_critical_once">Enterprise serial (.2) critical=true — next reg (INVALID)</option>
+            <option value="x509_sernum_critical_all">Enterprise serial (.2) critical=true — all regs (INVALID)</option>
+            <option value="x509_sernum_empty_once">Enterprise serial (.2) empty OCTET — next reg (INVALID)</option>
+            <option value="x509_sernum_empty_all">Enterprise serial (.2) empty OCTET — all regs (INVALID)</option>
+            <option value="x509_sernum_bad_type_once">Enterprise serial (.2) INTEGER type — next reg (INVALID)</option>
+            <option value="x509_sernum_bad_type_all">Enterprise serial (.2) INTEGER type — all regs (INVALID)</option>
           </optgroup>
           <optgroup label="Invalid Credential Public Key (WebAuthn Violation)">
             <option value="compressed_ec_key_once">Compressed EC2 public key (y:bool) — next MakeCredential (WEBAUTHN VIOLATION)</option>
@@ -4139,6 +4237,80 @@ const SIG_FAULT_LABELS = {
   malformed_all: 'MALFORMED / truncated assertion signatures active for all assertions',
   up_false_once: 'INVALID UP = false flag armed for next ceremony (2 min)',
   up_false_all: 'INVALID UP = false flag active for all ceremonies',
+  uv_false_once: 'INVALID UV = false flag armed for next ceremony (2 min)',
+  uv_false_all: 'INVALID UV = false flag active for all ceremonies',
+  reg_uv_false_once: 'INVALID UV = false flag armed for next MakeCredential (2 min)',
+  reg_uv_false_all: 'INVALID UV = false flag active for all MakeCredentials',
+  assert_uv_false_once: 'INVALID UV = false flag armed for next GetAssertion (2 min)',
+  assert_uv_false_all: 'INVALID UV = false flag active for all GetAssertions',
+  reg_at0_with_cred_data_once: 'INVALID AT = 0 with credData armed for next MakeCredential (2 min)',
+  reg_at0_with_cred_data_all: 'INVALID AT = 0 with credData active for all MakeCredentials',
+  reg_ed1_missing_ext_once: 'INVALID ED = 1 missing extension CBOR armed for next MakeCredential (2 min)',
+  reg_ed1_missing_ext_all: 'INVALID ED = 1 missing extension CBOR active for all MakeCredentials',
+  assert_ed1_missing_ext_once: 'INVALID ED = 1 missing extension CBOR armed for next GetAssertion (2 min)',
+  assert_ed1_missing_ext_all: 'INVALID ED = 1 missing extension CBOR active for all GetAssertions',
+  reg_trailing_authdata_once: 'INVALID trailing authData bytes armed for next MakeCredential (2 min)',
+  reg_trailing_authdata_all: 'INVALID trailing authData bytes active for all MakeCredentials',
+  assert_trailing_authdata_once: 'INVALID trailing authData bytes armed for next GetAssertion (2 min)',
+  assert_trailing_authdata_all: 'INVALID trailing authData bytes active for all GetAssertions',
+  assert_oversized_ed1_once: 'INTEROP oversized ED=1 (200 B) armed for next GetAssertion (2 min)',
+  assert_oversized_ed1_all: 'INTEROP oversized ED=1 (200 B) active for all GetAssertions',
+  reg_bad_rpid_hash_once: 'INVALID bad rpIdHash armed for next MakeCredential (2 min)',
+  reg_bad_rpid_hash_all: 'INVALID bad rpIdHash active for all MakeCredentials',
+  assert_bad_rpid_hash_once: 'INVALID bad rpIdHash armed for next GetAssertion (2 min)',
+  assert_bad_rpid_hash_all: 'INVALID bad rpIdHash active for all GetAssertions',
+  reg_counter_high_once: 'SIGN COUNT: Register signCount +100 armed for next MakeCredential (2 min)',
+  reg_counter_high_all: 'SIGN COUNT: Register signCount +100 active for all MakeCredentials',
+  reg_counter_zero_once: 'SIGN COUNT: Register signCount = 0 armed for next MakeCredential (2 min)',
+  reg_counter_zero_all: 'SIGN COUNT: Register signCount = 0 active for all MakeCredentials',
+  counter_rollback_once: 'SIGN COUNT (INVALID): Rollback armed for next GetAssertion (2 min)',
+  counter_rollback_all: 'SIGN COUNT (INVALID): Rollback active for all GetAssertions',
+  counter_equal_once: 'SIGN COUNT (INVALID): Equal non-zero armed for next GetAssertion (2 min)',
+  counter_equal_all: 'SIGN COUNT (INVALID): Equal non-zero active for all GetAssertions',
+  counter_zero_once: 'SIGN COUNT: Zero counter armed for next GetAssertion (2 min)',
+  counter_zero_all: 'SIGN COUNT: Zero counter active for all GetAssertions',
+  x509_expired_leaf_once: 'NEGATIVE X.509: Expired leaf cert armed for next MakeCredential (2 min)',
+  x509_expired_leaf_all: 'NEGATIVE X.509: Expired leaf cert active for all MakeCredentials',
+  x509_future_leaf_once: 'NEGATIVE X.509: Not-yet-valid leaf cert armed for next MakeCredential (2 min)',
+  x509_future_leaf_all: 'NEGATIVE X.509: Not-yet-valid leaf cert active for all MakeCredentials',
+  x509_expired_inter_once: 'NEGATIVE X.509: Expired intermediate cert armed for next MakeCredential (2 min)',
+  x509_expired_inter_all: 'NEGATIVE X.509: Expired intermediate cert active for all MakeCredentials',
+  x509_misordered_chain_once: 'NEGATIVE X.509: Reversed [inter, leaf] chain armed for next MakeCredential (2 min)',
+  x509_misordered_chain_all: 'NEGATIVE X.509: Reversed [inter, leaf] chain active for all MakeCredentials',
+  x509_root_in_x5c_once: 'X.509 INFO: Root included in x5c [leaf, root] armed for next MakeCredential (2 min)',
+  x509_root_in_x5c_all: 'X.509 INFO: Root included in x5c [leaf, root] active for all MakeCredentials',
+  x509_untrusted_root_once: 'NEGATIVE X.509: Untrusted rogue root armed for next MakeCredential (2 min)',
+  x509_untrusted_root_all: 'NEGATIVE X.509: Untrusted rogue root active for all MakeCredentials',
+  x509_leaf_ca_true_once: 'NEGATIVE X.509: Leaf BasicConstraints CA=TRUE armed for next MakeCredential (2 min)',
+  x509_leaf_ca_true_all: 'NEGATIVE X.509: Leaf BasicConstraints CA=TRUE active for all MakeCredentials',
+  x509_leaf_missing_bc_once: 'NEGATIVE X.509: Leaf missing BasicConstraints armed for next MakeCredential (2 min)',
+  x509_leaf_missing_bc_all: 'NEGATIVE X.509: Leaf missing BasicConstraints active for all MakeCredentials',
+  x509_inter_ca_false_once: 'NEGATIVE X.509: Intermediate CA=FALSE armed for next MakeCredential (2 min)',
+  x509_inter_ca_false_all: 'NEGATIVE X.509: Intermediate CA=FALSE active for all MakeCredentials',
+  x509_inter_no_keycertsign_once: 'NEGATIVE X.509: Intermediate missing keyCertSign armed for next MakeCredential (2 min)',
+  x509_inter_no_keycertsign_all: 'NEGATIVE X.509: Intermediate missing keyCertSign active for all MakeCredentials',
+  x509_pathlen_exceeded_once: 'NEGATIVE X.509: Intermediate pathLen=0 exceeded armed for next MakeCredential (2 min)',
+  x509_pathlen_exceeded_all: 'NEGATIVE X.509: Intermediate pathLen=0 exceeded active for all MakeCredentials',
+  x509_leaf_bad_ou_once: 'NEGATIVE X.509: Bad packed Subject-OU armed for next MakeCredential (2 min)',
+  x509_leaf_bad_ou_all: 'NEGATIVE X.509: Bad packed Subject-OU active for all MakeCredentials',
+  x509_leaf_aaguid_mismatch_once: 'NEGATIVE X.509: AAGUID OID mismatch armed for next MakeCredential (2 min)',
+  x509_leaf_aaguid_mismatch_all: 'NEGATIVE X.509: AAGUID OID mismatch active for all MakeCredentials',
+  x509_spoofed_issuer_dn_once: 'NEGATIVE X.509: Spoofed Issuer DN armed for next MakeCredential (2 min)',
+  x509_spoofed_issuer_dn_all: 'NEGATIVE X.509: Spoofed Issuer DN active for all MakeCredentials',
+  x509_duplicated_cert_once: 'NEGATIVE X.509: Duplicated [rogue, rogue] x5c armed for next MakeCredential (2 min)',
+  x509_duplicated_cert_all: 'NEGATIVE X.509: Duplicated [rogue, rogue] x5c active for all MakeCredentials',
+  x509_ssrf_canary_once: 'NEGATIVE X.509: Loopback CDP/AIA SSRF canary armed for next MakeCredential (2 min)',
+  x509_ssrf_canary_all: 'NEGATIVE X.509: Loopback CDP/AIA SSRF canary active for all MakeCredentials',
+  x509_sernum_direct_once: 'NEGATIVE X.509: Enterprise serial (.2) on direct armed for next MakeCredential (2 min)',
+  x509_sernum_direct_all: 'NEGATIVE X.509: Enterprise serial (.2) on direct active for all MakeCredentials',
+  x509_sernum_enterprise_ou_once: 'X.509 STRICT: Enterprise serial (.2) OU=Enterprise armed for next MakeCredential (2 min)',
+  x509_sernum_enterprise_ou_all: 'X.509 STRICT: Enterprise serial (.2) OU=Enterprise active for all MakeCredentials',
+  x509_sernum_critical_once: 'NEGATIVE X.509: Critical enterprise serial (.2) armed for next MakeCredential (2 min)',
+  x509_sernum_critical_all: 'NEGATIVE X.509: Critical enterprise serial (.2) active for all MakeCredentials',
+  x509_sernum_empty_once: 'NEGATIVE X.509: Empty enterprise serial (.2) armed for next MakeCredential (2 min)',
+  x509_sernum_empty_all: 'NEGATIVE X.509: Empty enterprise serial (.2) active for all MakeCredentials',
+  x509_sernum_bad_type_once: 'NEGATIVE X.509: INTEGER enterprise serial (.2) armed for next MakeCredential (2 min)',
+  x509_sernum_bad_type_all: 'NEGATIVE X.509: INTEGER enterprise serial (.2) active for all MakeCredentials',
   compressed_ec_key_once: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) armed for next ECDSA MakeCredential (2 min)',
   compressed_ec_key_all: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) active for all ECDSA MakeCredentials',
   assert_be0_bs1_once: 'BACKUP FLAG TEST (INVALID): Assert BE=0, BS=1 armed for next GetAssertion (2 min)',
@@ -4177,6 +4349,12 @@ function showSignatureTest(mode) {
         warn.textContent = 'INVALID (Negative Test)';
       } else if (mode && (mode.startsWith('assert_be') || mode.startsWith('reg_be'))) {
         warn.textContent = 'BACKUP FLAG TEST';
+      } else if (mode && mode.startsWith('x509_')) {
+        warn.textContent = 'NEGATIVE X.509 (Negative Test)';
+      } else if (mode && mode.includes('counter_')) {
+        warn.textContent = 'SIGN COUNT TEST';
+      } else if (mode && mode.startsWith('assert_oversized_ed1_')) {
+        warn.textContent = 'INTEROP TEST';
       } else {
         warn.textContent = 'INVALID (Negative Test)';
       }

@@ -395,6 +395,9 @@ cat > "$ROOTFS/etc/issue" <<'EOF'
 
 EOF
 
+# networkd runs unprivileged. A private build umask must not hide public guest files.
+chmod 0644 "$ROOTFS/etc/hosts" "$ROOTFS/etc/systemd/network/20-wired.network" \
+  "$ROOTFS/etc/systemd/system/"{fidont-pi,fidont-usb-gadget,virtualhere}.service
 chroot "$ROOTFS" systemctl enable \
   systemd-networkd \
   avahi-daemon \

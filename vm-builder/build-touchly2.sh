@@ -292,6 +292,9 @@ for ARCH in arm64 amd64; do
     --exclude=\*.bak --exclude=\*~ --exclude=store.bin --exclude=scp_keys.bin \
     -cf - bin boot etc lib sbin usr var/lib/dpkg var/lib/pam var/lib/systemd "${extra[@]}" \
     | sudo tar --xattrs --acls -C "$stage/root" -xf -
+  # networkd runs unprivileged. A private build umask must not hide public guest files.
+  sudo chmod 0644 "$stage/root/etc/hosts" "$stage/root/etc/systemd/network/20-wired.network" \
+    "$stage/root/etc/systemd/system/"{fidont-pi,fidont-usb-gadget,virtualhere}.service
   sudo install -d -m 0755 "$stage/root"/{dev,home,media,mnt,opt,proc,run,srv,sys,var/{backups,cache,local,log,mail,opt,spool,lib/dbus}}
   sudo install -d -m 0700 "$stage/root/root"
   sudo install -d -m 1777 "$stage/root"/{tmp,var/tmp}

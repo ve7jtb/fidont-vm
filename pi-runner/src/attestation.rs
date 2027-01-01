@@ -1102,6 +1102,24 @@ pub enum NegativeX509Kind {
     SernumCritical,
     SernumEmpty,
     SernumBadType,
+    AaguidExtEmpty,
+    AaguidExtTrailing,
+    AaguidExtWrongLen,
+    AaguidExtCritical,
+    FullAlgMismatch,
+}
+
+/// Returns a deterministic valid on-curve NIST P-384 `(x, y)` coordinate pair
+/// for negative COSE key curve/algorithm-confusion testing.
+pub fn negative_p384_xy() -> ([u8; 48], [u8; 48]) {
+    let sk = derive_p384_sk(b"neg-cose-p384-key");
+    let pt = sk.verifying_key().to_sec1_point(false);
+    let raw = pt.as_bytes();
+    let mut x = [0u8; 48];
+    let mut y = [0u8; 48];
+    x.copy_from_slice(&raw[1..49]);
+    y.copy_from_slice(&raw[49..97]);
+    (x, y)
 }
 
 fn der_validity_range(not_before_utc: &[u8], not_after_utc: &[u8]) -> Vec<u8> {
@@ -1587,6 +1605,93 @@ pub fn generate_negative_packed_attestation(
                 &leaf_spki,
                 &valid_val,
                 &exts,
+            )]
+        }
+        NegativeX509Kind::AaguidExtEmpty => {
+            let bad_ext = der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4],
+                false,
+                &der_octet_string(b""),
+            );
+            vec![build_p256_cert(
+                &seed("neg-aaguid-ext-empty"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &[leaf_bc_false, leaf_ku, bad_ext, ext_fw],
+            )]
+        }
+        NegativeX509Kind::AaguidExtTrailing => {
+            let mut trailing = aaguid.to_vec();
+            trailing.push(0x00);
+            let bad_ext = der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4],
+                false,
+                &der_octet_string(&trailing),
+            );
+            vec![build_p256_cert(
+                &seed("neg-aaguid-ext-trailing"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &[leaf_bc_false, leaf_ku, bad_ext, ext_fw],
+            )]
+        }
+        NegativeX509Kind::AaguidExtWrongLen => {
+            let bad_ext = der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4],
+                false,
+                &der_octet_string(&aaguid[..8]),
+            );
+            vec![build_p256_cert(
+                &seed("neg-aaguid-ext-wrong-len"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &[leaf_bc_false, leaf_ku, bad_ext, ext_fw],
+            )]
+        }
+        NegativeX509Kind::AaguidExtCritical => {
+            let bad_ext = der_extension(
+                &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4],
+                true,
+                &der_octet_string(aaguid),
+            );
+            vec![build_p256_cert(
+                &seed("neg-aaguid-ext-critical"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &[leaf_bc_false, leaf_ku, bad_ext, ext_fw],
+            )]
+        }
+        NegativeX509Kind::FullAlgMismatch => {
+            let sk384 = derive_p384_sk(b"neg-leaf-p384-alg-mismatch");
+            ckey.clear();
+            cbor_write(
+                Value::array(vec![
+                    Value::integer(-35),
+                    Value::byte_string(sk384.to_bytes().to_vec()),
+                ]),
+                &mut ckey,
+            )
+            .expect("CBOR encode negative P-384 mismatch key");
+            vec![build_p256_cert(
+                &seed("neg-full-alg-mismatch"),
+                &root_subj_der,
+                &root_sk,
+                &std_leaf_subj,
+                &leaf_spki,
+                &valid_val,
+                &base_leaf_exts(),
             )]
         }
     };
@@ -2134,8 +2239,13 @@ mod tests {
             (SernumCritical, 1, true),
             (SernumEmpty, 1, true),
             (SernumBadType, 1, true),
+            (AaguidExtEmpty, 1, true),
+            (AaguidExtTrailing, 1, true),
+            (AaguidExtWrongLen, 1, true),
+            (AaguidExtCritical, 1, true),
+            (FullAlgMismatch, 1, true),
         ];
-        assert_eq!(cases.len(), 21);
+        assert_eq!(cases.len(), 26);
 
         for (kind, expected_len, anchored_on_root) in cases {
             let (ckey, x5c) = generate_negative_packed_attestation(kind, &aaguid);
@@ -2191,6 +2301,16 @@ mod tests {
             ) {
                 assert!(parsed[0].3.contains(&oid_sernum), "{kind:?} missing .2 OID");
             }
+            if kind == FullAlgMismatch {
+                let pk = opensk::api::private_key::PrivateKey::<opensk::env::test::TestEnv>::from_attestation_bytes(&ckey)
+                    .expect("OpenSK must parse P-384 cKey");
+                assert_eq!(pk.signature_algorithm() as i64, -35);
+            }
         }
+        let (x384, y384) = negative_p384_xy();
+        let mut sec1_384 = vec![0x04];
+        sec1_384.extend_from_slice(&x384);
+        sec1_384.extend_from_slice(&y384);
+        p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1_384).expect("valid P-384 point");
     }
 }

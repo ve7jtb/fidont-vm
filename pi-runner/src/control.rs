@@ -2405,6 +2405,20 @@ fn handle_client(stream: &mut std::net::TcpStream, control: &Arc<ControlState>, 
                 control.record_event(&format!(
                     "WEBAUTHN VIOLATION (Negative Test): Compressed EC2 public key (y:bool) armed ({st}) — violates WebAuthn §6.5.1.1 / CTAP2"
                 ));
+            } else if st.starts_with("cose_") {
+                control.record_event(&format!(
+                    "WEAK/INVALID COSE KEY (Negative Test): Credential public key fault armed ({st})"
+                ));
+            } else if st.starts_with("packed_self_alg_mismatch_") {
+                control.record_event(&format!(
+                    "ATTESTATION ALG MISMATCH (Negative Test): Packed-self attStmt.alg mismatch armed ({st})"
+                ));
+            } else if st.starts_with("reg_cred_id_")
+                || st.starts_with("reg_nonzero_aaguid_self_")
+            {
+                control.record_event(&format!(
+                    "AUTH DATA MUTATION (Negative Test): Credential ID / self-attestation fault armed ({st})"
+                ));
             } else if st.starts_with("assert_be") || st.starts_with("reg_be") {
                 control.record_event(&format!(
                     "BACKUP FLAG MUTATION (Negative Test): BE/BS authData flag override armed ({st})"
@@ -3708,10 +3722,48 @@ const INDEX_HTML: &str = r#"<!doctype html>
             <option value="x509_sernum_empty_all">Enterprise serial (.2) empty OCTET — all regs (INVALID)</option>
             <option value="x509_sernum_bad_type_once">Enterprise serial (.2) INTEGER type — next reg (INVALID)</option>
             <option value="x509_sernum_bad_type_all">Enterprise serial (.2) INTEGER type — all regs (INVALID)</option>
+            <option value="x509_aaguid_ext_empty_once">AAGUID ext (.4) empty OCTET — next reg (INVALID)</option>
+            <option value="x509_aaguid_ext_empty_all">AAGUID ext (.4) empty OCTET — all regs (INVALID)</option>
+            <option value="x509_aaguid_ext_trailing_once">AAGUID ext (.4) trailing byte — next reg (INVALID)</option>
+            <option value="x509_aaguid_ext_trailing_all">AAGUID ext (.4) trailing byte — all regs (INVALID)</option>
+            <option value="x509_aaguid_ext_wrong_len_once">AAGUID ext (.4) 8-byte len — next reg (INVALID)</option>
+            <option value="x509_aaguid_ext_wrong_len_all">AAGUID ext (.4) 8-byte len — all regs (INVALID)</option>
+            <option value="x509_aaguid_ext_critical_once">AAGUID ext (.4) critical=true — next reg (INVALID)</option>
+            <option value="x509_aaguid_ext_critical_all">AAGUID ext (.4) critical=true — all regs (INVALID)</option>
+            <option value="x509_full_alg_mismatch_once">Packed full attStmt.alg (-35) vs P-256 leaf — next reg (INVALID)</option>
+            <option value="x509_full_alg_mismatch_all">Packed full attStmt.alg (-35) vs P-256 leaf — all regs (INVALID)</option>
           </optgroup>
           <optgroup label="Invalid Credential Public Key (WebAuthn Violation)">
             <option value="compressed_ec_key_once">Compressed EC2 public key (y:bool) — next MakeCredential (WEBAUTHN VIOLATION)</option>
             <option value="compressed_ec_key_all">Compressed EC2 public key (y:bool) — all MakeCredentials (WEBAUTHN VIOLATION)</option>
+            <option value="cose_ed25519_small_order_once">Ed25519 small-order key — next MakeCredential (INVALID)</option>
+            <option value="cose_ed25519_small_order_all">Ed25519 small-order key — all MakeCredentials (INVALID)</option>
+            <option value="cose_okp_x25519_once">OKP X25519 with EdDSA alg — next MakeCredential (INVALID)</option>
+            <option value="cose_okp_x25519_all">OKP X25519 with EdDSA alg — all MakeCredentials (INVALID)</option>
+            <option value="cose_rsa_1024_once">RSA-1024 modulus (&lt;2048b) — next MakeCredential (INVALID)</option>
+            <option value="cose_rsa_1024_all">RSA-1024 modulus (&lt;2048b) — all MakeCredentials (INVALID)</option>
+            <option value="cose_rsa_16392_once">RSA-16392 modulus (&gt;16384b) — next MakeCredential (INVALID)</option>
+            <option value="cose_rsa_16392_all">RSA-16392 modulus (&gt;16384b) — all MakeCredentials (INVALID)</option>
+            <option value="cose_rsa_even_modulus_once">RSA even modulus — next MakeCredential (INVALID)</option>
+            <option value="cose_rsa_even_modulus_all">RSA even modulus — all MakeCredentials (INVALID)</option>
+            <option value="cose_rsa_exp_1_once">RSA exponent e=1 — next MakeCredential (INVALID)</option>
+            <option value="cose_rsa_exp_1_all">RSA exponent e=1 — all MakeCredentials (INVALID)</option>
+            <option value="cose_rsa_exp_over_max_once">RSA exponent e=2^31+1 — next MakeCredential (INVALID)</option>
+            <option value="cose_rsa_exp_over_max_all">RSA exponent e=2^31+1 — all MakeCredentials (INVALID)</option>
+            <option value="cose_ec2_p384_alg_es256_once">EC2 P-384 claiming alg=-7 (ES256) — next MakeCredential (INVALID)</option>
+            <option value="cose_ec2_p384_alg_es256_all">EC2 P-384 claiming alg=-7 (ES256) — all MakeCredentials (INVALID)</option>
+            <option value="cose_ec2_off_curve_once">EC2 P-256 point not on curve — next MakeCredential (INVALID)</option>
+            <option value="cose_ec2_off_curve_all">EC2 P-256 point not on curve — all MakeCredentials (INVALID)</option>
+          </optgroup>
+          <optgroup label="Credential ID &amp; Packed Self Faults (MakeCredential)">
+            <option value="reg_cred_id_over_1023_once">Credential ID 1024 B (&gt;1023 B) — next MakeCredential (INVALID)</option>
+            <option value="reg_cred_id_over_1023_all">Credential ID 1024 B (&gt;1023 B) — all MakeCredentials (INVALID)</option>
+            <option value="reg_cred_id_zero_len_once">Credential ID 0 B (empty) — next MakeCredential (INVALID)</option>
+            <option value="reg_cred_id_zero_len_all">Credential ID 0 B (empty) — all MakeCredentials (INVALID)</option>
+            <option value="reg_nonzero_aaguid_self_once">Non-zero AAGUID on packed-self — next MakeCredential (INVALID)</option>
+            <option value="reg_nonzero_aaguid_self_all">Non-zero AAGUID on packed-self — all MakeCredentials (INVALID)</option>
+            <option value="packed_self_alg_mismatch_once">Packed-self attStmt.alg mismatch (-35 vs -7) — next MakeCredential (INVALID)</option>
+            <option value="packed_self_alg_mismatch_all">Packed-self attStmt.alg mismatch (-35 vs -7) — all MakeCredentials (INVALID)</option>
           </optgroup>
           <optgroup label="Assertion BE/BS Backup-Flag Transitions (Negative Testing)">
             <option value="assert_be0_bs1_once">Assert BE=0, BS=1 (illegal BS without BE) — next assertion (INVALID)</option>
@@ -4311,8 +4363,44 @@ const SIG_FAULT_LABELS = {
   x509_sernum_empty_all: 'NEGATIVE X.509: Empty enterprise serial (.2) active for all MakeCredentials',
   x509_sernum_bad_type_once: 'NEGATIVE X.509: INTEGER enterprise serial (.2) armed for next MakeCredential (2 min)',
   x509_sernum_bad_type_all: 'NEGATIVE X.509: INTEGER enterprise serial (.2) active for all MakeCredentials',
+  x509_aaguid_ext_empty_once: 'NEGATIVE X.509: Empty AAGUID extension (.4) armed for next MakeCredential (2 min)',
+  x509_aaguid_ext_empty_all: 'NEGATIVE X.509: Empty AAGUID extension (.4) active for all MakeCredentials',
+  x509_aaguid_ext_trailing_once: 'NEGATIVE X.509: Trailing byte in AAGUID extension (.4) armed for next MakeCredential (2 min)',
+  x509_aaguid_ext_trailing_all: 'NEGATIVE X.509: Trailing byte in AAGUID extension (.4) active for all MakeCredentials',
+  x509_aaguid_ext_wrong_len_once: 'NEGATIVE X.509: 8-byte AAGUID extension (.4) armed for next MakeCredential (2 min)',
+  x509_aaguid_ext_wrong_len_all: 'NEGATIVE X.509: 8-byte AAGUID extension (.4) active for all MakeCredentials',
+  x509_aaguid_ext_critical_once: 'NEGATIVE X.509: Critical AAGUID extension (.4) armed for next MakeCredential (2 min)',
+  x509_aaguid_ext_critical_all: 'NEGATIVE X.509: Critical AAGUID extension (.4) active for all MakeCredentials',
+  x509_full_alg_mismatch_once: 'NEGATIVE X.509: Packed full attStmt.alg (-35) vs P-256 leaf armed for next MakeCredential (2 min)',
+  x509_full_alg_mismatch_all: 'NEGATIVE X.509: Packed full attStmt.alg (-35) vs P-256 leaf active for all MakeCredentials',
   compressed_ec_key_once: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) armed for next ECDSA MakeCredential (2 min)',
   compressed_ec_key_all: 'WEBAUTHN VIOLATION: Compressed EC2 public key (y:bool) active for all ECDSA MakeCredentials',
+  cose_ed25519_small_order_once: 'WEAK/INVALID COSE KEY: Ed25519 small-order point armed for next MakeCredential (2 min)',
+  cose_ed25519_small_order_all: 'WEAK/INVALID COSE KEY: Ed25519 small-order point active for all MakeCredentials',
+  cose_okp_x25519_once: 'WEAK/INVALID COSE KEY: OKP X25519 with EdDSA alg armed for next MakeCredential (2 min)',
+  cose_okp_x25519_all: 'WEAK/INVALID COSE KEY: OKP X25519 with EdDSA alg active for all MakeCredentials',
+  cose_rsa_1024_once: 'WEAK/INVALID COSE KEY: RSA-1024 modulus (<2048b) armed for next MakeCredential (2 min)',
+  cose_rsa_1024_all: 'WEAK/INVALID COSE KEY: RSA-1024 modulus (<2048b) active for all MakeCredentials',
+  cose_rsa_16392_once: 'WEAK/INVALID COSE KEY: RSA-16392 modulus (>16384b) armed for next MakeCredential (2 min)',
+  cose_rsa_16392_all: 'WEAK/INVALID COSE KEY: RSA-16392 modulus (>16384b) active for all MakeCredentials',
+  cose_rsa_even_modulus_once: 'WEAK/INVALID COSE KEY: RSA even modulus armed for next MakeCredential (2 min)',
+  cose_rsa_even_modulus_all: 'WEAK/INVALID COSE KEY: RSA even modulus active for all MakeCredentials',
+  cose_rsa_exp_1_once: 'WEAK/INVALID COSE KEY: RSA exponent e=1 armed for next MakeCredential (2 min)',
+  cose_rsa_exp_1_all: 'WEAK/INVALID COSE KEY: RSA exponent e=1 active for all MakeCredentials',
+  cose_rsa_exp_over_max_once: 'WEAK/INVALID COSE KEY: RSA exponent e=2^31+1 armed for next MakeCredential (2 min)',
+  cose_rsa_exp_over_max_all: 'WEAK/INVALID COSE KEY: RSA exponent e=2^31+1 active for all MakeCredentials',
+  cose_ec2_p384_alg_es256_once: 'WEAK/INVALID COSE KEY: EC2 P-384 claiming alg=-7 (ES256) armed for next MakeCredential (2 min)',
+  cose_ec2_p384_alg_es256_all: 'WEAK/INVALID COSE KEY: EC2 P-384 claiming alg=-7 (ES256) active for all MakeCredentials',
+  cose_ec2_off_curve_once: 'WEAK/INVALID COSE KEY: Off-curve EC2 P-256 point armed for next MakeCredential (2 min)',
+  cose_ec2_off_curve_all: 'WEAK/INVALID COSE KEY: Off-curve EC2 P-256 point active for all MakeCredentials',
+  reg_cred_id_over_1023_once: 'INVALID: 1024-byte credential ID (>1023 B) armed for next MakeCredential (2 min)',
+  reg_cred_id_over_1023_all: 'INVALID: 1024-byte credential ID (>1023 B) active for all MakeCredentials',
+  reg_cred_id_zero_len_once: 'INVALID: Empty 0-byte credential ID armed for next MakeCredential (2 min)',
+  reg_cred_id_zero_len_all: 'INVALID: Empty 0-byte credential ID active for all MakeCredentials',
+  reg_nonzero_aaguid_self_once: 'INVALID: Non-zero AAGUID on packed-self armed for next MakeCredential (2 min)',
+  reg_nonzero_aaguid_self_all: 'INVALID: Non-zero AAGUID on packed-self active for all MakeCredentials',
+  packed_self_alg_mismatch_once: 'INVALID: Packed-self attStmt.alg mismatch (-35 vs -7) armed for next MakeCredential (2 min)',
+  packed_self_alg_mismatch_all: 'INVALID: Packed-self attStmt.alg mismatch (-35 vs -7) active for all MakeCredentials',
   assert_be0_bs1_once: 'BACKUP FLAG TEST (INVALID): Assert BE=0, BS=1 armed for next GetAssertion (2 min)',
   assert_be0_bs1_all: 'BACKUP FLAG TEST (INVALID): Assert BE=0, BS=1 active for all GetAssertions',
   assert_be1_bs0_once: 'BACKUP FLAG TEST (INVALID): Assert BE=1, BS=0 armed for next GetAssertion (2 min)',
@@ -4345,7 +4433,9 @@ function showSignatureTest(mode) {
       warn.style.display = isFault ? 'inline-block' : 'none';
       if (mode && mode.startsWith('compressed_ec_key_')) {
         warn.textContent = 'WEBAUTHN VIOLATION (Negative Test)';
-      } else if (mode && (mode.startsWith('assert_be0_bs1_') || mode.startsWith('reg_be0_bs1_'))) {
+      } else if (mode && mode.startsWith('cose_')) {
+        warn.textContent = 'WEAK/INVALID COSE KEY';
+      } else if (mode && (mode.startsWith('assert_be0_bs1_') || mode.startsWith('reg_be0_bs1_') || mode.startsWith('reg_cred_id_') || mode.startsWith('reg_nonzero_aaguid_self_') || mode.startsWith('packed_self_alg_mismatch_'))) {
         warn.textContent = 'INVALID (Negative Test)';
       } else if (mode && (mode.startsWith('assert_be') || mode.startsWith('reg_be'))) {
         warn.textContent = 'BACKUP FLAG TEST';
@@ -5341,7 +5431,7 @@ mod build_info_tests {
     #[test]
     fn test_build_info_json_and_status_embed_compiled_identity() {
         assert_eq!(BUILD_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(BUILD_VERSION, "0.2.23");
+        assert_eq!(BUILD_VERSION, "0.2.24");
         assert!(!BUILD_FIDONT_COMMIT.is_empty() && BUILD_FIDONT_COMMIT != "unknown");
         assert!(
             BUILD_OPENSK_COMMIT.len() == 40

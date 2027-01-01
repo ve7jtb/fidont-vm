@@ -103,6 +103,12 @@ impl CtapSmartCardDispatcher {
         if let [op @ (1 | 2), ..] | [op @ 4] = data {
             control.negative.response("ccid", *op, &mut response);
         }
+        if data.first() == Some(&1) && control.signature_test.make_credential_response(&mut response)
+        {
+            control.record_event(
+                "ATTESTATION ALG MISMATCH (Negative Test): MakeCredential attStmt.alg mutated (ccid)",
+            );
+        }
         control.negative.associate(before,"ccid",id);
         crate::ccid_trace::trace("applet", data, &response);
         control.bind_qualification(None);

@@ -829,7 +829,8 @@ fn main() {
                     let negative=&control.negative;
                     let before=negative.count();
                     if packet[4]&0x80!=0 {negative_opcode=packet[7];}
-                    let complete=negative.enabled() && negative_frame.complete_for(&packet,true);
+                    let cbor_complete = negative_frame.complete_for(&packet, true);
+                    let complete = negative.enabled() && cbor_complete;
                     let assertion=complete && negative_opcode==2;
                     let mut out_packets: Vec<[u8; 64]> =
                         hid.with_processing(&packet, &control.waiting_for_up, || {
@@ -837,6 +838,16 @@ fn main() {
                         });
                     if complete && (negative_opcode!=4 || packet[4..8]==[0x90,0,1,4]) {
                         negative.hid_response(&packet,negative_opcode,&mut out_packets);
+                    }
+                    if cbor_complete
+                        && negative_opcode == 1
+                        && control
+                            .signature_test
+                            .hid_make_credential_response(&packet, &mut out_packets)
+                    {
+                        control.record_event(
+                            "ATTESTATION ALG MISMATCH (Negative Test): MakeCredential attStmt.alg mutated (mode=packed_self_alg_mismatch)",
+                        );
                     }
                     negative.associate(before,"hid",u32::from_be_bytes(packet[..4].try_into().unwrap()) as u64);
                     let mut sent=false;

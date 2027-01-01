@@ -121,6 +121,8 @@ async function run() {
       ['counter_rollback_once', '/api/signature-test?mode=once&fault=counter_rollback', 'SIGN COUNT TEST'],
       ['x509_expired_leaf_once', '/api/signature-test?mode=once&fault=x509_expired_leaf', 'NEGATIVE X.509 (Negative Test)'],
       ['assert_oversized_ed1_once', '/api/signature-test?mode=once&fault=assert_oversized_ed1', 'INTEROP TEST'],
+      ['cose_ed25519_small_order_once', '/api/signature-test?mode=once&fault=cose_ed25519_small_order', 'WEAK/INVALID COSE KEY'],
+      ['reg_cred_id_over_1023_once', '/api/signature-test?mode=once&fault=reg_cred_id_over_1023', 'INVALID (Negative Test)'],
     ];
     for (const [mode, expectedUrl, expectedWarn] of cases) {
       await setAssertionSigFault(mode);

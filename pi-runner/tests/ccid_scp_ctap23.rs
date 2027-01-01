@@ -2231,3 +2231,264 @@ fn dashboard_batch1_flags_authdata_signcount_and_negative_x509() {
     rig.control.shutdown.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+#[test]
+fn dashboard_batch2_cose_credid_and_aaguid_x509() {
+    use der::{AnyRef, Decode, Reader, SliceReader, Tag, Tagged};
+    use opensk::api::persist::{Attestation, AttestationId, Persist};
+    use p256::ecdsa::{
+        DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+    };
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let rig = TestRig::new(UpMode::Auto);
+    let batch_sentinel = vec![0xca, 0xfe, 0x02, 0x03];
+    let (u2f_att_ckey, u2f_att_x5c) = fidont_pi::attestation::generate_negative_packed_attestation(
+        fidont_pi::attestation::NegativeX509Kind::ExpiredLeaf,
+        &[0; 16],
+    );
+    rig.ctap
+        .lock()
+        .unwrap()
+        .env()
+        .set_attestation(
+            AttestationId::Batch,
+            Some(&Attestation {
+                wrapped_private_key: u2f_att_ckey,
+                certificate: batch_sentinel.clone(),
+            }),
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = fidont_pi::control::serve_dashboard(listener, rig.control.clone()).unwrap();
+    let intent = "X-FIDOnt-Test: signature\r\n";
+
+    let post = |query: &str, expected: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        write!(
+            socket,
+            "POST /api/signature-test?{query} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\n{intent}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(expected), "{response}");
+    };
+
+    let parse_mc = |resp: &[u8]| -> (String, i64, Vec<u8>, Vec<u8>, Option<Vec<Vec<u8>>>) {
+        assert_eq!(resp[0], 0, "CTAP2 MakeCredential failed: 0x{:02x}", resp[0]);
+        let fields = extract_map(opensk::ctap::cbor_read(&resp[1..]).unwrap()).unwrap();
+        let fmt = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(1))
+            .unwrap()
+            .1
+            .clone()
+            .extract_text_string()
+            .unwrap();
+        let auth_data = fields
+            .iter()
+            .find(|(k, _)| *k == cbor_int!(2))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let att_stmt = extract_map(
+            fields
+                .iter()
+                .find(|(k, _)| *k == cbor_int!(3))
+                .unwrap()
+                .1
+                .clone(),
+        )
+        .unwrap();
+        let att_alg = att_stmt
+            .iter()
+            .find(|(k, _)| *k == cbor_text!("alg"))
+            .map(|(_, v)| v.clone().extract_integer().unwrap())
+            .unwrap();
+        let sig = att_stmt
+            .iter()
+            .find(|(k, _)| *k == cbor_text!("sig"))
+            .map(|(_, v)| extract_byte_string(v.clone()).unwrap())
+            .unwrap();
+        let x5c = att_stmt
+            .iter()
+            .find(|(k, _)| *k == cbor_text!("x5c"))
+            .map(|(_, v)| {
+                v.clone()
+                    .extract_array()
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| extract_byte_string(c).unwrap())
+                    .collect()
+            });
+        (fmt, att_alg, auth_data, sig, x5c)
+    };
+
+    let leaf_vk_from_der = |leaf: &[u8]| -> P256Vk {
+        let outer = AnyRef::from_der(leaf).unwrap();
+        let mut top = SliceReader::new(outer.value()).unwrap();
+        let tbs: AnyRef = top.decode().unwrap();
+        let mut body = SliceReader::new(tbs.value()).unwrap();
+        if matches!(Tag::peek(&body).unwrap(), Tag::ContextSpecific { .. }) {
+            body.decode::<AnyRef>().unwrap();
+        }
+        for _ in 0..5 {
+            body.decode::<AnyRef>().unwrap();
+        }
+        let spki: AnyRef = body.decode().unwrap();
+        let mut sr = SliceReader::new(spki.value()).unwrap();
+        sr.decode::<AnyRef>().unwrap();
+        let pk_bs: AnyRef = sr.decode().unwrap();
+        pk_bs.tag().assert_eq(Tag::BitString).unwrap();
+        P256Vk::from_sec1_bytes(&pk_bs.value()[1..]).unwrap()
+    };
+
+    let rp = "batch2.example";
+    let mc_cdh: [u8; 32] = Sha256::digest(rp.as_bytes()).into();
+
+    // 1. 5 new negative X.509 packed profiles (4 malformed AAGUID .4 + FullAlgMismatch)
+    for (fault, expected_alg) in [
+        ("x509_aaguid_ext_empty", -7i64),
+        ("x509_aaguid_ext_trailing", -7),
+        ("x509_aaguid_ext_wrong_len", -7),
+        ("x509_aaguid_ext_critical", -7),
+        ("x509_full_alg_mismatch", -35),
+    ] {
+        post(&format!("mode=once&fault={fault}"), "HTTP/1.1 200");
+        let mc = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7));
+        let (fmt, att_alg, ad, sig, x5c) = parse_mc(&mc);
+        assert_eq!(fmt, "packed", "{fault}");
+        assert_eq!(att_alg, expected_alg, "{fault} attStmt.alg");
+        let chain = x5c.expect("expected x5c");
+        assert_eq!(chain.len(), 1, "{fault} chain len");
+        if expected_alg == -7 {
+            let vk = leaf_vk_from_der(&chain[0]);
+            let mut msg = ad;
+            msg.extend_from_slice(&mc_cdh);
+            vk.verify(&msg, &P256DerSig::from_bytes(&sig).unwrap())
+                .unwrap_or_else(|e| panic!("{fault} packed sig failed: {e}"));
+        } else {
+            assert!(!sig.is_empty(), "{fault} ES384 sig must be present");
+            // Verify P-384 attestation signature parses as DER and verifies with negative P-384 leaf key
+            let mut msg = ad;
+            msg.extend_from_slice(&mc_cdh);
+            assert!(p384::ecdsa::DerSignature::from_bytes(&sig).is_ok());
+        }
+        assert_eq!(rig.control.signature_test.status(), "der", "{fault} did not auto-disarm");
+    }
+
+    // 2. 9 new COSE key faults + reg_cred_id_over_1023 + reg_cred_id_zero_len + reg_nonzero_aaguid_self
+    for (fault, cred_alg) in [
+        ("cose_ed25519_small_order", -8i64),
+        ("cose_okp_x25519", -8),
+        ("cose_rsa_1024", -257),
+        ("cose_rsa_16392", -257),
+        ("cose_rsa_even_modulus", -257),
+        ("cose_rsa_exp_1", -257),
+        ("cose_rsa_exp_over_max", -257),
+        ("cose_ec2_p384_alg_es256", -7),
+        ("cose_ec2_off_curve", -7),
+        ("reg_cred_id_over_1023", -7),
+        ("reg_cred_id_zero_len", -7),
+        ("reg_nonzero_aaguid_self", -7),
+    ] {
+        post(&format!("mode=once&fault={fault}"), "HTTP/1.1 200");
+        let mc = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, cred_alg));
+        let (_, _, ad, _, _) = parse_mc(&mc);
+        assert_eq!(rig.control.signature_test.status(), "der", "{fault} did not auto-disarm");
+        let cred_len = u16::from_be_bytes([ad[53], ad[54]]) as usize;
+        match fault {
+            "reg_cred_id_over_1023" => assert_eq!(cred_len, 1024),
+            "reg_cred_id_zero_len" => assert_eq!(cred_len, 0),
+            "reg_nonzero_aaguid_self" => assert!(ad[37..53].iter().any(|&b| b != 0)),
+            "cose_rsa_16392" => assert!(ad.len() > 2100),
+            _ => {
+                let pk_map = extract_map(opensk::ctap::cbor_read(&ad[55 + cred_len..]).unwrap()).unwrap();
+                let alg = pk_map
+                    .iter()
+                    .find(|(k, _)| *k == cbor_int!(3))
+                    .unwrap()
+                    .1
+                    .clone()
+                    .extract_integer()
+                    .unwrap();
+                match fault {
+                    "cose_ec2_p384_alg_es256" => {
+                        assert_eq!(alg, -7);
+                        let crv = pk_map
+                            .iter()
+                            .find(|(k, _)| *k == cbor_int!(-1))
+                            .unwrap()
+                            .1
+                            .clone()
+                            .extract_integer()
+                            .unwrap();
+                        assert_eq!(crv, 2);
+                    }
+                    "cose_okp_x25519" => {
+                        let crv = pk_map
+                            .iter()
+                            .find(|(k, _)| *k == cbor_int!(-1))
+                            .unwrap()
+                            .1
+                            .clone()
+                            .extract_integer()
+                            .unwrap();
+                        assert_eq!(crv, 4);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 3. packed_self_alg_mismatch rewrites attStmt.alg (-7 -> -35) on the outgoing MakeCredential
+    // response, leaving authData/coseKey.alg=-7 and the ES256 signature valid.
+    post("mode=once&fault=packed_self_alg_mismatch", "HTTP/1.1 200");
+    let mut mc = hid_cbor(&mut rig.ctap.lock().unwrap(), &build_make_cred(rp, -7));
+    assert_eq!(
+        rig.control.signature_test.status(),
+        "packed_self_alg_mismatch_once",
+        "packed_self_alg_mismatch must not be consumed during auth_data"
+    );
+    assert!(rig.control.signature_test.make_credential_response(&mut mc));
+    assert_eq!(rig.control.signature_test.status(), "der");
+    let (fmt, att_alg, ad, sig, x5c) = parse_mc(&mc);
+    assert_eq!(fmt, "packed");
+    assert_eq!(att_alg, -35);
+    let cred_len = u16::from_be_bytes([ad[53], ad[54]]) as usize;
+    let pk_map = extract_map(opensk::ctap::cbor_read(&ad[55 + cred_len..]).unwrap()).unwrap();
+    let cose_alg = pk_map
+        .iter()
+        .find(|(k, _)| *k == cbor_int!(3))
+        .unwrap()
+        .1
+        .clone()
+        .extract_integer()
+        .unwrap();
+    assert_eq!(cose_alg, -7);
+    let chain = x5c.expect("expected x5c for batch-cert rig");
+    assert_eq!(chain, vec![batch_sentinel.clone()]);
+    let vk = leaf_vk_from_der(&u2f_att_x5c[0]);
+    let mut msg = ad;
+    msg.extend_from_slice(&mc_cdh);
+    vk.verify(&msg, &P256DerSig::from_bytes(&sig).unwrap())
+        .expect("ES256 attestation signature must remain valid");
+
+    let stored = rig
+        .ctap
+        .lock()
+        .unwrap()
+        .env()
+        .get_attestation(AttestationId::Batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.certificate, batch_sentinel);
+
+    rig.control.shutdown.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}

@@ -393,8 +393,16 @@ impl UserPresence for PiUserPresence {
     }
 }
 
+struct StoreLock(fs::File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct PiEnv {
-    store_lock: Option<Arc<fs::File>>,
+    store_lock: Option<Arc<StoreLock>>,
     disk_digest: std::cell::Cell<Option<[u8; 32]>>,
     rng: SystemRng,
     user_presence: PiUserPresence,
@@ -418,13 +426,17 @@ impl PiEnv {
         hid: SharedHid,
         control: Arc<ControlState>,
     ) -> std::io::Result<Self> {
-        let lock = store_path.as_deref().map(crate::lock_store).transpose()?.map(Arc::new);
+        let lock = store_path
+            .as_deref()
+            .map(crate::lock_store)
+            .transpose()?
+            .map(|f| Arc::new(StoreLock(f)));
         Self::load(store_path, hid, control, lock, true)
     }
 
     /// Normal daemon launches never initialize a missing image.
     pub fn open_existing(path: PathBuf, hid: SharedHid, control: Arc<ControlState>) -> std::io::Result<Self> {
-        let lock = Arc::new(crate::lock_store(&path)?);
+        let lock = Arc::new(StoreLock(crate::lock_store(&path)?));
         Self::load(Some(path), hid, control, Some(lock), false)
     }
 
@@ -457,7 +469,7 @@ impl PiEnv {
     }
 
     fn load(store_path: Option<PathBuf>, hid: SharedHid, control: Arc<ControlState>,
-            store_lock: Option<Arc<fs::File>>, initialize: bool) -> std::io::Result<Self> {
+            store_lock: Option<Arc<StoreLock>>, initialize: bool) -> std::io::Result<Self> {
         let (storage, digest) = load_buffer_storage(store_path.as_deref(), initialize)?;
         let store = Store::new(storage).map_err(|(err, _)| {
             std::io::Error::new(

@@ -657,7 +657,9 @@ def write_cyclonedx_sbom(
     fidont_commit: str,
     deps: list[dict],
     generated_at: str,
+    inventories: dict,
 ) -> Path:
+    from urllib.parse import quote
     components = []
     for d in deps:
         name = d["name"]
@@ -673,6 +675,19 @@ def write_cyclonedx_sbom(
         if src and src != "local":
             comp["externalReferences"] = [{"type": "distribution", "url": src}]
         components.append(comp)
+
+    for guest, rows in sorted(inventories.items()):
+        for name, version, arch, source, source_version in rows:
+            purl = f"pkg:deb/debian/{quote(name, safe='')}@{quote(version, safe='')}?arch={arch}&distro=trixie"
+            components.append({
+                "type": "library", "name": name, "version": version, "purl": purl,
+                "bom-ref": f"{guest}:{purl}",
+                "properties": [
+                    {"name": "fidont:guest", "value": guest},
+                    {"name": "debian:source", "value": source},
+                    {"name": "debian:source-version", "value": source_version},
+                ],
+            })
 
     sbom = {
         "bomFormat": "CycloneDX",
@@ -876,7 +891,8 @@ def write_release_manifest(
             }
         )
 
-    sbom_path = write_cyclonedx_sbom(dist_dir, release_version, fidont_commit, deps, generated_at)
+    inventories = (dist_prov or {}).get("debian_packages", {})
+    sbom_path = write_cyclonedx_sbom(dist_dir, release_version, fidont_commit, deps, generated_at, inventories)
     extra_outputs = [sbom_path]
 
     qualified = None
@@ -1012,6 +1028,16 @@ def main() -> int:
             dst_mds = dist_dir / mds_file.name
             shutil.copy2(mds_file, dst_mds)
             release_files.append(dst_mds)
+
+    guests = {infer_target_arch(f.name) for f in release_files if f.name in VM_SOURCES}
+    if guests and not args.allow_missing_provenance:
+        build = json.loads((dist_dir / "BUILD_PROVENANCE.json").read_text())
+        for arch in guests:
+            kernel = build["base_images"][arch]["guest_kernel"]
+            required = {"linux-image-" + kernel, "passwd", "login.defs"}
+            rows = build["debian_packages"][arch]
+            if not required.issubset(row[0] for row in rows):
+                raise RuntimeError(f"Incomplete Debian inventory for {arch}")
 
     manifest, extra_outputs = write_release_manifest(
         repo_root,

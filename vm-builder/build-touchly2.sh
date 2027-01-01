@@ -86,16 +86,17 @@ echo "Build directory: $run"
 if $images; then
   # Freeze all inputs before compiling. The converter reads only these copies.
   mkdir "$run/base"
-  if [[ -f "$root/inputs/BASE_IMAGES.sha256" ]]; then
-    cp "$root/inputs/BASE_IMAGES.sha256" "$run/base/"
+  bases=${FIDONT_BASE_DIR:-$root/inputs}
+  if [[ -f "$bases/BASE_IMAGES.sha256" ]]; then
+    cp "$bases/BASE_IMAGES.sha256" "$run/base/"
     base_verified=true
   elif ! $allow_unverified_base; then
-    echo "ERROR: Missing $root/inputs/BASE_IMAGES.sha256" >&2
+    echo "ERROR: Missing $bases/BASE_IMAGES.sha256" >&2
     exit 1
   fi
   for arch in arm64 amd64; do
     image="fidont-ctap23-$arch.qcow2"
-    cp --reflink=auto "$root/inputs/$image" "$run/base/$image"
+    cp --reflink=auto "$bases/$image" "$run/base/$image"
     chmod 0400 "$run/base/$image"
     if $base_verified; then
       (cd "$run/base" && grep -E "^[0-9a-fA-F]{64} [ *](\./)?fidont-ctap23-${arch}\.qcow2$" BASE_IMAGES.sha256 | sha256sum -c -)
@@ -268,7 +269,8 @@ for ARCH in arm64 amd64; do
     --root-pem ../crypto_data_enterprise/enterprise_root_ca_rsa4096.pem
   sudo "$helper" --vm-mtc "$guest_store" > "$run/$ARCH.mtc"
   sudo "$helper" --vm-metadata "$guest_store" | python3 -B scripts/vm_metadata.py --mtc-evidence "$run/$ARCH.mtc"
-  GUEST_KVER=$(ls -1 "$MNT/lib/modules" 2>/dev/null | head -n 1 || echo "unknown")
+  GUEST_KVER=$(ls -1 "$MNT/lib/modules")
+  bash ../vm-builder/check-trixie.sh "$MNT" "$ARCH" "$GUEST_KVER" --inventory > "$run/$ARCH.packages"
 
   sudo install -m 0755 "$out/fidont-pi-${ARCH}" "$MNT/usr/local/bin/fidont-pi"
   sudo install -m 0755 "$out/fidont-provision-store-linux-${ARCH}" "$MNT/usr/local/bin/fidont-provision-store"
@@ -375,7 +377,12 @@ for f in sorted(out_dir.iterdir()):
 
 with (out_dir.parent / "source.tar.gz").open("rb") as stream:
     source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+packages = {}
+for arch in base_meta:
+    packages[arch] = [row.split("\t")[1:] for row in
+                      (out_dir.parent / f"{arch}.packages").read_text().splitlines()]
 out_prov = {
+    "debian_packages": packages,
     "schema_version": 2,
     "vendor_sha256": prov["vendor_sha256"],
     "source_archive_sha256": source_sha,

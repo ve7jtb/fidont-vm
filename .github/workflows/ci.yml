@@ -85,3 +85,19 @@ jobs:
           cd "$RUNNER_TEMP/fidont-pi-bundle/pi-runner"
           export CARGO_HOME="$RUNNER_TEMP/empty-cargo"
           cargo check --locked --offline --bins --tests
+
+  debian-advisories:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare latest release SBOM with Debian Trixie fixes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-debian
+          gh release download --pattern SBOM.cdx.json
+          /usr/bin/python3 .github/scripts/check-debian.py SBOM.cdx.json

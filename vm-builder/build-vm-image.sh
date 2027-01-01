@@ -109,7 +109,8 @@ mmdebstrap \
   "deb http://deb.debian.org/debian trixie-updates main" \
   "deb http://security.debian.org/debian-security trixie-security main"
 
-KVER="$(ls -1 "$ROOTFS/lib/modules" | head -n 1)"
+KVER="$(ls -1 "$ROOTFS/lib/modules")"
+bash "$(dirname "$0")/check-trixie.sh" "$ROOTFS" "$ARCH" "$KVER"
 echo "==> [${ARCH}] Kernel version: ${KVER}"
 
 # Verify essential USB gadget/IP + multi-VM storage/network modules exist

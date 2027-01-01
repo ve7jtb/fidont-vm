@@ -550,3 +550,14 @@ initialization of the temporary service.
 
 If the machine loses power during the test, check
 the original service and hashes manually before resuming use.
+
+### VM security refresh (0.2.25+)
+
+Both builders require Trixie linux-image >= 6.12.124-1 and passwd and
+login.defs >= 1:4.17.5-0+deb13u1. For a clean refresh use build-vm-image.sh
+on both architectures with a validated release seed, then set FIDONT_BASE_DIR
+to the directory containing the checked QCOW2 pair and BASE_IMAGES.sha256
+when running build-touchly2.sh. The default remains ~/fidont-builds/inputs.
+The combined CycloneDX SBOM identifies Debian packages by guest, binary
+and source version. Scheduled CI checks the latest release for available
+Trixie fixes; package matches require review, not a finding of exploitability.
